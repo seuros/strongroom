@@ -1,0 +1,17 @@
+[server]
+listen = "127.0.0.1:8080"
+
+[database]
+url = "__DATABASE_URL__"
+schema = "__SCHEMA__"
+max_connections = 4
+
+[sessions]
+ttl_seconds = 3600
+
+[cookies]
+name = "strongroom_session"
+secure = true
+http_only = true
+same_site = "lax"
+path = "/"

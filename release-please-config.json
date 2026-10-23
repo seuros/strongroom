@@ -1,0 +1,31 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "packages": {
+    ".": {
+      "release-type": "simple",
+      "package-name": "strongroom",
+      "include-component-in-tag": false,
+      "initial-version": "0.1.0",
+      "bump-minor-pre-major": true,
+      "exclude-paths": ["gems/strongroom-rails"],
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "Cargo.toml"
+        },
+        {
+          "type": "generic",
+          "path": "gems/strongroomd/lib/strongroomd/version.rb"
+        }
+      ]
+    },
+    "gems/strongroom-rails": {
+      "release-type": "ruby",
+      "package-name": "strongroom-rails",
+      "component": "strongroom-rails",
+      "version-file": "lib/strongroom/rails/version.rb",
+      "initial-version": "0.1.0",
+      "bump-minor-pre-major": true
+    }
+  }
+}

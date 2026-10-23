@@ -1,0 +1,150 @@
+use super::*;
+
+#[test]
+fn session_secret_upgrade_uses_only_the_configured_schema() {
+    let sql = SESSION_SECRETS_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
+    assert!(!sql.contains("{{"));
+    assert!(!sql.contains("strongroom."));
+    assert_eq!(
+        sql.matches("another_project.").count(),
+        SESSION_SECRETS_SQL.matches("{{schema}}.").count()
+    );
+    for name in ["sessions", "events", "session_context", "rotate_session", "revoke_session"] {
+        assert!(sql.contains(&format!("another_project.{name}")));
+    }
+}
+
+#[test]
+fn upgrade_registry_matches_the_supported_history() {
+    assert!(UPGRADES.iter().map(|(version, _)| *version).eq(2..=LATEST_VERSION));
+    let history: Vec<i64> = (1..=LATEST_VERSION).collect();
+    assert_eq!(validate_versions(&history).expect("current"), LATEST_VERSION);
+}
+
+/// The served version is this constant alone: no second copy can drift from it.
+#[test]
+fn the_latest_version_is_the_newest_migration_file() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations");
+    let newest = std::fs::read_dir(dir)
+        .expect("migrations directory")
+        .map(|entry| entry.expect("entry").file_name().into_string().expect("utf-8 name"))
+        .filter_map(|name| name.split_once('_').and_then(|(number, _)| number.parse::<i64>().ok()))
+        .max();
+    assert_eq!(newest, Some(LATEST_VERSION), "bump LATEST_VERSION with each migration");
+}
+
+#[test]
+fn renders_every_placeholder_into_the_target_schema() {
+    let schema = SchemaName::new("tenant_a").expect("valid schema");
+    let sql = render_schema(&schema);
+    assert!(!sql.contains("{{"), "unrendered placeholder left behind");
+    // Every schema-qualified name must point at the configured schema, never at a
+    // hardcoded default.
+    assert!(!sql.contains("strongroom."), "hardcoded schema reference");
+    assert!(sql.starts_with("CREATE SCHEMA tenant_a;"));
+    assert_eq!(
+        sql.matches("tenant_a.").count(),
+        INIT_SCHEMA_SQL.matches("{{schema}}.").count(),
+        "qualified references must map one-to-one",
+    );
+}
+
+#[test]
+fn migration_history_must_be_supported_and_contiguous() {
+    // A history reaching past this build is a newer deployment's schema.
+    let newer: Vec<i64> = (1..=LATEST_VERSION + 1).collect();
+    for versions in [&[][..], &[0], &[2], &[1, 3], &newer, &[1, 1], &[-1, 1]] {
+        assert!(validate_versions(versions).is_err(), "{versions:?}");
+    }
+    for latest in 1..=LATEST_VERSION {
+        let history: Vec<i64> = (1..=latest).collect();
+        assert_eq!(validate_versions(&history).expect("supported history"), latest);
+    }
+}
+
+#[test]
+fn provisioning_upgrade_is_scoped_and_not_publicly_executable() {
+    let sql = PROVISIONING_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
+    assert!(!sql.contains("{{"));
+    assert!(!sql.contains("strongroom."));
+    assert!(sql.contains("another_project.provisioning_bindings"));
+    assert!(sql.contains("another_project.provision_password_identity"));
+    assert!(sql.contains("REVOKE ALL ON FUNCTION"));
+    assert!(sql.contains("FROM PUBLIC"));
+}
+
+#[test]
+fn login_app_lock_upgrade_is_scoped_and_preserves_scope_serialization() {
+    let sql = LOGIN_APP_LOCK_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
+    assert!(!sql.contains("{{"));
+    assert!(!sql.contains("strongroom."));
+    assert!(sql.contains("another_project.login_context"));
+    assert!(sql.contains("FOR UPDATE OF u;"));
+    assert!(sql.contains("FOR UPDATE OF i, u, a, ag, c\nFOR SHARE OF app;"));
+}
+
+#[test]
+fn login_hardening_upgrade_is_scoped_and_minimizes_login_locks() {
+    let sql = LOGIN_HARDENING_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
+    assert!(!sql.contains("{{"));
+    assert!(!sql.contains("strongroom."));
+    assert!(sql.contains("another_project.login_context"));
+    assert!(sql.contains("another_project.login_snapshot"));
+    assert!(sql.contains("another_project.identities"));
+    assert!(sql.contains("FOR UPDATE OF u;"));
+    assert!(sql.contains("FOR UPDATE OF u, c\nFOR SHARE OF i, a, ag, app;"));
+    assert!(sql.contains("identities_email_canonical"));
+}
+
+#[test]
+fn session_binding_upgrade_is_scoped_and_keeps_both_credential_selections_identical() {
+    let sql = SESSION_BINDING_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
+    assert!(!sql.contains("{{"));
+    assert!(!sql.contains("strongroom."));
+    for name in [
+        "another_project.sessions",
+        "another_project.session_context",
+        "another_project.rotate_session",
+        "another_project.revoke_session",
+        "another_project.revoke_session_family",
+        "another_project.login_snapshot",
+        "another_project.login_context",
+    ] {
+        assert!(sql.contains(name), "{name}");
+    }
+    // The locked context must still select exactly the credential the lock-free
+    // snapshot did, so a login cannot verify one record and issue against another.
+    let selection = "    SELECT candidate.id
+    FROM another_project.credentials candidate
+    WHERE candidate.user_id = u.id AND candidate.kind = 'password'
+      AND (candidate.identity_id = i.id OR candidate.identity_id IS NULL)
+    ORDER BY (candidate.identity_id IS NOT NULL) DESC,
+             (candidate.state = 'Active') DESC,
+             candidate.updated_at DESC, candidate.id DESC
+    LIMIT 1";
+    assert_eq!(sql.matches(selection).count(), 2, "snapshot and locked selection must match");
+    // The old three-argument rotation must be gone, not merely shadowed.
+    assert!(sql.contains("DROP FUNCTION another_project.rotate_session(bytea, bytea, bigint);"));
+    assert!(sql.contains("FOR UPDATE OF u, c\nFOR SHARE OF i, a, ag, app;"));
+    // The inventory index must match the query login runs character for character.
+    assert!(sql.contains("secret_hash ~ '^\\$2[aby]\\$[0-9]{2}\\$'"));
+    assert!(sql.contains("(((substring(secret_hash from 5 for 2))::int) DESC)"));
+}
+
+#[test]
+fn credential_upgrade_uses_the_configured_schema() {
+    let sql = PASSWORD_CREDENTIALS_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
+    assert!(!sql.contains("{{"));
+    assert!(!sql.contains("strongroom."));
+    assert!(sql.contains("another_project.login_context"));
+}
+
+#[test]
+fn session_upgrade_uses_only_the_configured_schema() {
+    let schema = SchemaName::new("another_project").expect("schema");
+    let sql = SESSION_ACCESS_SQL.replace(SCHEMA_PLACEHOLDER, schema.as_str());
+    assert!(!sql.contains("{{"));
+    assert!(!sql.contains("strongroom."));
+    assert!(sql.contains("another_project.session_context"));
+    assert!(sql.contains("another_project.rotate_session"));
+}

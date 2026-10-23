@@ -1,0 +1,154 @@
+//! JSON responses and the error type every public handler returns.
+
+use std::convert::Infallible;
+use std::error::Error as StdError;
+use std::fmt;
+use std::time::Duration;
+
+use rama::http::header::{self, InvalidHeaderValue};
+use rama::http::service::web::response::{IntoResponse, Json};
+use rama::http::{HeaderValue, Response, StatusCode};
+use serde::ser::{Serialize, SerializeMap, Serializer};
+use strongroom_core::{AuthError, Error};
+
+use super::admission::Limiter;
+
+/// A handler failure, rendered as `{"error": "<message>"}`.
+#[derive(Debug)]
+pub enum ApiError {
+    /// Client error with a fixed message.
+    Rejected(StatusCode, &'static str),
+    /// Admission budget exhausted; independent of account existence or status.
+    Throttled(Limiter, Duration),
+    /// The session rotated too recently for the configured minimum interval.
+    /// Unlike a denial this keeps the presented session usable.
+    RotationThrottled(Duration),
+    /// All in-flight login slots are occupied; never queue another request.
+    Busy,
+    /// Every session-endpoint slot is occupied; never queue another request.
+    Saturated,
+    /// Internal refusal reason; never rendered verbatim to public clients.
+    Auth(AuthError),
+    /// Server-side failure: logged, answered with a generic 500.
+    Core(Error),
+    /// A database wait hit its deadline (pool, lock or statement): retryable 503.
+    Overloaded(Error),
+    /// A `Set-Cookie` value could not be encoded.
+    Header(InvalidHeaderValue),
+}
+
+impl ApiError {
+    pub const FORBIDDEN: Self = Self::Rejected(StatusCode::FORBIDDEN, "request not allowed");
+    pub const INVALID_SESSION: Self = Self::Rejected(StatusCode::UNAUTHORIZED, "invalid session");
+    pub const INVALID_JSON: Self = Self::Rejected(StatusCode::BAD_REQUEST, "invalid json");
+    pub const INVALID_BODY: Self = Self::Rejected(StatusCode::BAD_REQUEST, "invalid request body");
+    pub const INVALID_LOGIN: Self =
+        Self::Rejected(StatusCode::BAD_REQUEST, "invalid login request");
+    pub const BODY_TOO_LARGE: Self =
+        Self::Rejected(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+}
+
+impl From<Error> for ApiError {
+    fn from(err: Error) -> Self {
+        match err {
+            Error::Auth(AuthError::SessionNotFound) => Self::INVALID_SESSION,
+            Error::Auth(auth) => Self::Auth(auth),
+            Error::Db(ref db) if overloaded(db) => Self::Overloaded(err),
+            other => Self::Core(other),
+        }
+    }
+}
+
+/// Pool exhaustion, `lock_not_available` (55P03) or `query_canceled` (57014).
+fn overloaded(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::PoolTimedOut)
+        || err
+            .as_database_error()
+            .and_then(sqlx::error::DatabaseError::code)
+            .is_some_and(|code| code == "55P03" || code == "57014")
+}
+
+impl From<InvalidHeaderValue> for ApiError {
+    fn from(err: InvalidHeaderValue) -> Self {
+        Self::Header(err)
+    }
+}
+
+/// Extractor rejections that cannot happen (`State`, `Request`).
+impl From<Infallible> for ApiError {
+    fn from(never: Infallible) -> Self {
+        match never {}
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Rejected(status, message) => error(status, message),
+            Self::Throttled(_, delay) => {
+                retryable(StatusCode::TOO_MANY_REQUESTS, "login rate limited", delay)
+            }
+            Self::RotationThrottled(delay) => {
+                retryable(StatusCode::TOO_MANY_REQUESTS, "rotation rate limited", delay)
+            }
+            Self::Busy => {
+                retryable(StatusCode::SERVICE_UNAVAILABLE, "login busy", Duration::from_secs(1))
+            }
+            Self::Saturated => {
+                retryable(StatusCode::SERVICE_UNAVAILABLE, "server busy", Duration::from_secs(1))
+            }
+            Self::Auth(_) => error(StatusCode::UNAUTHORIZED, "invalid credentials"),
+            Self::Core(err) => internal(&err),
+            Self::Overloaded(err) => {
+                tracing::warn!(
+                    error = &err as &(dyn StdError + 'static),
+                    "database wait timed out"
+                );
+                retryable(StatusCode::SERVICE_UNAVAILABLE, "server busy", Duration::from_secs(1))
+            }
+            Self::Header(err) => internal(&err),
+        }
+    }
+}
+
+/// Logs a server-side failure and hides its details from the client.
+fn internal(err: &(dyn StdError + 'static)) -> Response {
+    tracing::error!(error = err, "request failed");
+    error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+}
+
+/// JSON response, optionally setting the session cookie.
+pub fn json(status: StatusCode, body: impl Serialize, cookie: Option<HeaderValue>) -> Response {
+    let mut response =
+        (status, cookie.map(|value| [(header::SET_COOKIE, value)]), Json(body)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
+
+fn error(status: StatusCode, message: impl fmt::Display) -> Response {
+    json(status, ErrorBody(message), None)
+}
+
+pub(super) fn retryable(status: StatusCode, message: &'static str, delay: Duration) -> Response {
+    // HTTP delta-seconds must round up, never advertise an early retry.
+    let seconds = delay.as_secs().saturating_add(u64::from(delay.subsec_nanos() != 0)).max(1);
+    let mut response = error(status, message);
+    response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    response
+}
+
+/// `{"error": <message>}`, serialized from `Display` without an intermediate `String`.
+struct ErrorBody<D>(D);
+
+impl<D: fmt::Display> Serialize for ErrorBody<D> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry("error", &format_args!("{}", self.0))?;
+        map.end()
+    }
+}
+
+#[cfg(test)]
+mod tests;

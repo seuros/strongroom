@@ -1,0 +1,14 @@
+# Synthetic Ruby bcrypt vector for 72 ASCII "x" bytes, cost 04.
+# "admin" tests realm isolation only, not actual admin/MFA migration.
+org_id = "00000000-0000-7000-8000-000000000011"
+app_id = "00000000-0000-7000-8000-000000000012"
+source = "rails-fixture-admin"
+external_id = "admin-7"
+identity_kind = "email"
+identity = "imported@example.test"
+account_state = "Active"
+grant_state = "Granted"
+identity_state = "Verified"
+credential_state = "Active"
+mfa_required = false
+password_hash = "$2a$04$5beqVoPhBNlMyvlVZ8OHbeB4GZWaKK0SgRTidzdrrPHzfOQDa40Ma"

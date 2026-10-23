@@ -1,0 +1,79 @@
+use super::*;
+use std::assert_matches;
+
+use usage_rs::test::{self as harness, Outcome};
+
+#[test]
+fn public_daemon_accepts_only_its_own_flags() {
+    let parse = |argv: &[&str]| {
+        let words = harness::argv(argv.iter().copied());
+        harness::parse(Public::spec(), &words.words(), Public::parse_from)
+    };
+    let served = parse(&[]).expect("no arguments serve");
+    assert!(!served.migrate);
+    assert!(parse(&["--migrate"]).expect("dev migrate").migrate);
+    assert_eq!(
+        parse(&["--config", "/etc/a.toml"]).expect("path").config,
+        PathBuf::from("/etc/a.toml")
+    );
+    for argv in [&["serve"][..], &["--bogus"], &["--migrate", "--migrate"], &["-x"]] {
+        assert!(parse(argv).is_err(), "{argv:?} must be refused");
+    }
+}
+
+#[test]
+fn help_and_version_never_reach_the_server() {
+    for argv in [&["--help"][..], &["-h"], &["--version"], &["-V"]] {
+        let words = harness::argv(argv.iter().copied());
+        let outcome = harness::outcome(Public::spec(), &words.words(), Public::parse_from);
+        assert_matches!(outcome, Outcome::Help { .. } | Outcome::Version { .. }, "{argv:?}");
+    }
+}
+
+#[test]
+fn admin_commands_are_explicit() {
+    let parse = |argv: &[&str]| {
+        let words = harness::argv(argv.iter().copied());
+        harness::parse(Admin::spec(), &words.words(), Admin::parse_from)
+    };
+    assert_matches!(parse(&["migrate"]).expect("migrate").command, AdminCommand::Migrate(_));
+    assert_matches!(
+        parse(&["provision", "input.toml"]).expect("preview").command,
+        AdminCommand::Provision(Provision { apply: false, .. })
+    );
+    assert_matches!(
+        parse(&["--config", "c.toml", "provision", "input.toml", "--apply"])
+            .expect("apply")
+            .command,
+        AdminCommand::Provision(Provision { apply: true, .. })
+    );
+    assert_matches!(
+        parse(&["prune"]).expect("prune").command,
+        AdminCommand::Prune(Prune { limit: 10_000 })
+    );
+    assert_matches!(
+        parse(&["prune", "--limit", "25"]).expect("bounded prune").command,
+        AdminCommand::Prune(Prune { limit: 25 })
+    );
+    for argv in [
+        &[][..],
+        &["serve"],
+        &["migrate", "extra"],
+        &["provision"],
+        &["provision", "--apply"],
+        &["provision", "input.toml", "--unknown"],
+        &["provision", "input.toml", "--apply", "--apply"],
+        &["prune", "extra"],
+        &["prune", "--limit"],
+        &["prune", "--limit", "many"],
+    ] {
+        assert!(parse(argv).is_err(), "{argv:?} must be refused");
+    }
+}
+
+#[test]
+fn specs_are_coherent() {
+    for spec in [Public::to_kdl(), Admin::to_kdl()] {
+        assert!(spec.contains("bin "), "{spec}");
+    }
+}

@@ -1,0 +1,270 @@
+name: release
+
+# Two release trains share the release PR that release-please keeps open:
+#   v<version>                  crates + strongroomd gems (6 platform gems + the platformless launcher gem)
+#   strongroom-rails-v<version> the pure-Ruby strongroom-rails gem
+# Merging it cuts each GitHub release whose package changed; the gems are then built
+# (strongroomd natively, installed with no Rust in reach and smoke-tested) and attached
+# with SHA256SUMS by tools/attach_release.sh. Nothing is published from CI:
+#   gems:   rake gems:push_all   (repo root: pulls and verifies both releases, then pushes strongroomd, strongroom-rails)
+#   crates: cargo publish --workspace, from the v<version> tag
+# workflow_dispatch with a tag builds that existing tag and attaches its gems, creating the
+# release when the tag has none; without a tag it builds every gem and releases nothing.
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and attach (v<version> or strongroom-rails-v<version>); empty builds only
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      rails_release_created: ${{ steps.release.outputs['gems/strongroom-rails--release_created'] }}
+      rails_tag_name: ${{ steps.release.outputs['gems/strongroom-rails--tag_name'] }}
+      prs_created: ${{ steps.release.outputs.prs_created }}
+      pr: ${{ steps.release.outputs.pr }}
+    steps:
+      - uses: googleapis/release-please-action@v5
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  # release-please bumps Cargo.toml but not Cargo.lock; the release PR carries both.
+  lock:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.prs_created == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ fromJSON(needs.release-please.outputs.pr).headBranchName }}
+      - uses: dtolnay/rust-toolchain@1.99
+      - run: cargo update --workspace
+      - name: Commit the lock to the release PR
+        run: |
+          git diff --quiet Cargo.lock && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: sync Cargo.lock" Cargo.lock
+          git push
+
+  # Which trains to build, from which ref, and the tag to attach them to (empty: build only).
+  plan:
+    needs: release-please
+    if: ${{ !cancelled() && !failure() }}
+    runs-on: ubuntu-latest
+    outputs:
+      daemon: ${{ steps.plan.outputs.daemon }}
+      daemon_tag: ${{ steps.plan.outputs.daemon_tag }}
+      rails: ${{ steps.plan.outputs.rails }}
+      rails_tag: ${{ steps.plan.outputs.rails_tag }}
+    steps:
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          DAEMON_RELEASED: ${{ needs.release-please.outputs.release_created }}
+          DAEMON_TAG: ${{ needs.release-please.outputs.tag_name }}
+          RAILS_RELEASED: ${{ needs.release-please.outputs.rails_release_created }}
+          RAILS_TAG: ${{ needs.release-please.outputs.rails_tag_name }}
+        run: |
+          daemon=false rails=false daemon_tag="" rails_tag=""
+          if [ "$EVENT" = push ]; then
+            if [ "$DAEMON_RELEASED" = true ]; then daemon=true daemon_tag="$DAEMON_TAG"; fi
+            if [ "$RAILS_RELEASED" = true ]; then rails=true rails_tag="$RAILS_TAG"; fi
+          else
+            case "$INPUT_TAG" in
+              "") daemon=true rails=true ;;
+              strongroom-rails-v*) rails=true rails_tag="$INPUT_TAG" ;;
+              v*) daemon=true daemon_tag="$INPUT_TAG" ;;
+              *) echo "unknown release tag: $INPUT_TAG" >&2; exit 1 ;;
+            esac
+          fi
+          {
+            echo "daemon=$daemon"
+            echo "daemon_tag=$daemon_tag"
+            echo "rails=$rails"
+            echo "rails_tag=$rails_tag"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  rails:
+    name: strongroom-rails gem
+    needs: plan
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.rails == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.rails_tag || github.sha }}
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - name: Build, checking the tag names this version
+        env:
+          TAG: ${{ needs.plan.outputs.rails_tag }}
+        run: |
+          gem install rake --no-document
+          cd gems/strongroom-rails
+          ruby -Ilib -rstrongroom/rails/version -e 'tag = ENV.fetch("TAG"); abort "tag/version mismatch" unless tag.empty? || tag == "strongroom-rails-v#{Strongroom::Rails::VERSION}"'
+          rake gem:build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: strongroom-rails
+          path: gems/strongroom-rails/pkg/*.gem
+          if-no-files-found: error
+
+  ruby:
+    name: strongroomd platformless gem
+    needs: plan
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.daemon == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.daemon_tag || github.sha }}
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - name: Build, checking the tag names this version
+        env:
+          TAG: ${{ needs.plan.outputs.daemon_tag }}
+        run: |
+          gem install rake --no-document
+          cd gems/strongroomd
+          ruby -Ilib -rstrongroomd/version -e 'tag = ENV.fetch("TAG"); abort "tag/version mismatch" unless tag.empty? || tag == "v#{Strongroomd::VERSION}"'
+          rake gem:ruby
+      - uses: actions/upload-artifact@v7
+        with:
+          name: strongroomd-ruby
+          path: gems/strongroomd/pkg/*.gem
+          if-no-files-found: error
+
+  linux:
+    name: ${{ matrix.platform }}
+    needs: plan
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.daemon == 'true' }}
+    runs-on: ${{ matrix.runner }}
+    # Trixie (glibc 2.41) is the gnu baseline; musl binaries are fully static.
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: x86_64-linux-gnu, runner: ubuntu-latest, image: "ruby:4.0-trixie" }
+          - { platform: aarch64-linux-gnu, runner: ubuntu-24.04-arm, image: "ruby:4.0-trixie" }
+          - { platform: x86_64-linux-musl, runner: ubuntu-latest, image: "ruby:4.0-alpine" }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.daemon_tag || github.sha }}
+      - uses: seuros/setup-upkg@master
+      - run: sh tools/build_native_gem.sh ${{ matrix.platform }}
+      - name: Installs without Rust and runs both binaries
+        run: |
+          mv "$HOME/.cargo" "$HOME/.cargo.off"
+          sh tools/smoke_gem.sh gems/strongroomd/pkg/strongroomd-*-${{ matrix.platform }}.gem
+      - uses: actions/upload-artifact@v7
+        with:
+          name: strongroomd-${{ matrix.platform }}
+          path: gems/strongroomd/pkg/*-${{ matrix.platform }}.gem
+          if-no-files-found: error
+
+  # JavaScript actions do not run in Alpine containers on arm64, so this one uses docker run.
+  linux-arm64-musl:
+    name: aarch64-linux-musl
+    needs: plan
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.daemon == 'true' }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.daemon_tag || github.sha }}
+      # The token goes in by name, so it stays off the command line.
+      - run: docker run --rm -e GITHUB_API_TOKEN -v "$PWD:/src" -w /src ruby:4.0-alpine sh tools/build_native_gem.sh aarch64-linux-musl
+        env:
+          GITHUB_API_TOKEN: ${{ github.token }}
+      - name: Installs without Rust and runs both binaries
+        run: docker run --rm -v "$PWD:/src:ro" ruby:4.0-alpine sh -c 'sh /src/tools/smoke_gem.sh /src/gems/strongroomd/pkg/strongroomd-*-aarch64-linux-musl.gem'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: strongroomd-aarch64-linux-musl
+          path: gems/strongroomd/pkg/*-aarch64-linux-musl.gem
+          if-no-files-found: error
+
+  macos:
+    name: ${{ matrix.platform }}
+    needs: plan
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.daemon == 'true' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: arm64-darwin, runner: macos-latest }
+          - { platform: x86_64-darwin, runner: macos-26-intel }
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.daemon_tag || github.sha }}
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - uses: dtolnay/rust-toolchain@1.99
+      - run: gem install rake --no-document && cd gems/strongroomd && rake "gem:native[${{ matrix.platform }}]"
+      - name: Installs without Rust and runs both binaries
+        run: |
+          GEM_HOME="$(mktemp -d)"
+          export GEM_HOME GEM_PATH=
+          PATH="$(dirname "$(which ruby)"):/usr/bin:/bin" sh tools/smoke_gem.sh gems/strongroomd/pkg/strongroomd-*-${{ matrix.platform }}.gem
+      - uses: actions/upload-artifact@v7
+        with:
+          name: strongroomd-${{ matrix.platform }}
+          path: gems/strongroomd/pkg/*-${{ matrix.platform }}.gem
+          if-no-files-found: error
+
+  attach-rails:
+    needs: [plan, rails]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.rails_tag != '' }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: strongroom-rails
+          path: built
+      - run: sh tools/attach_release.sh "${{ needs.plan.outputs.rails_tag }}" built
+
+  attach-daemon:
+    needs: [plan, ruby, linux, linux-arm64-musl, macos]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.daemon_tag != '' }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: built
+          pattern: strongroomd-*
+          merge-multiple: true
+      - run: sh tools/attach_release.sh "${{ needs.plan.outputs.daemon_tag }}" built

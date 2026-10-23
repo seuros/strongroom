@@ -1,0 +1,14 @@
+{
+  "users": {
+    "org_id": "00000000-0000-7000-8000-000000000001",
+    "app_id": "00000000-0000-7000-8000-000000000002",
+    "identity": "imported@example.test",
+    "password": "legacy-pässword"
+  },
+  "admin": {
+    "org_id": "00000000-0000-7000-8000-000000000011",
+    "app_id": "00000000-0000-7000-8000-000000000012",
+    "identity": "imported@example.test",
+    "password": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  }
+}

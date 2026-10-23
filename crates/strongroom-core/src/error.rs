@@ -1,0 +1,46 @@
+//! Errors raised by kernel operations.
+
+use thiserror::Error;
+
+/// Failure of an authentication or session operation.
+#[derive(Debug, Error)]
+pub enum Error {
+    /// The database rejected or failed a query.
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+    /// Detailed refusal for trusted callers; public adapters must mask the reason.
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+    /// A blocking password hashing/verifying task panicked or was cancelled.
+    #[error("password worker task failed")]
+    Verifier(#[from] tokio::task::JoinError),
+    /// Hash generation or its random salt source failed. No secret is exposed.
+    #[error("password hash generation failed")]
+    PasswordHashing,
+    /// OS randomness failed while issuing a session secret.
+    #[error("session token generation failed")]
+    SessionTokenGeneration,
+}
+
+/// Internal reason an authentication attempt or session lookup was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum AuthError {
+    #[error("identity not found")]
+    IdentityNotFound,
+    #[error("app is not active")]
+    AppInactive,
+    #[error("account is not active")]
+    AccountInactive,
+    #[error("app grant is not active")]
+    GrantInactive,
+    #[error("identity is disabled")]
+    IdentityDisabled,
+    #[error("credential is not active")]
+    CredentialInactive,
+    #[error("invalid credential hash")]
+    InvalidCredentialHash,
+    #[error("invalid credentials")]
+    InvalidCredentials,
+    #[error("session not found")]
+    SessionNotFound,
+}

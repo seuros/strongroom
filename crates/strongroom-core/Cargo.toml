@@ -1,0 +1,38 @@
+[package]
+name = "strongroom-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Postgres-first authentication kernel: password verification, opaque sessions, account state and schema migrations"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords = ["authentication", "postgres", "session", "password", "argon2"]
+categories = ["authentication", "database"]
+
+[dependencies]
+argon2.workspace = true
+base64ct.workspace = true
+bcrypt.workspace = true
+getrandom.workspace = true
+jiff.workspace = true
+jiff-sqlx.workspace = true
+serde.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+state-machines.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+tracing.workspace = true
+toml.workspace = true
+uuid = { workspace = true, features = ["serde"] }
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

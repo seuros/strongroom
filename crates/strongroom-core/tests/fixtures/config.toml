@@ -1,0 +1,17 @@
+[server]
+listen = "0.0.0.0:8080"
+
+[database]
+url = "postgres://strongroom:secret@localhost:5432/strongroom"
+schema = "strongroom"
+max_connections = 20
+
+[sessions]
+ttl_seconds = 1209600
+
+[cookies]
+name = "strongroom_session"
+secure = true
+http_only = true
+same_site = "lax"
+path = "/"

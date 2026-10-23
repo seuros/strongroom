@@ -1,0 +1,86 @@
+# Plain HTTP on loopback: put a TLS-terminating proxy in front and let it append
+# the client to X-Forwarded-For. Only peers listed in `trusted_proxies` are
+# believed; without them every client behind the proxy shares one budget.
+[server]
+listen = "127.0.0.1:8080"
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+
+[database]
+# Credentials stay out of this file: set STRONGROOM_DATABASE_URL, or point
+# STRONGROOM_DATABASE_URL_FILE at an owner-only file. An inline `url` here makes
+# Strongroom refuse a world-readable config and warn about a group-readable one.
+#
+# The URL carries the transport requirement. Postgres' default (sslmode=prefer)
+# falls back to plaintext without telling anyone, so require TLS explicitly for
+# any remote database — Strongroom warns at startup when one does not:
+#   postgres://strongroom@db.internal/strongroom?sslmode=verify-full&sslrootcert=/etc/strongroom/rds.pem
+schema = "strongroom"
+max_connections = 20
+# Serving bounds, defaults shown. Each must be at least 1 second: zero is
+# Postgres' "no limit". Schema migrations use their own maintenance bounds.
+statement_timeout_seconds = 15
+lock_timeout_seconds = 10
+idle_in_transaction_timeout_seconds = 60
+acquire_timeout_seconds = 3
+
+[sessions]
+ttl_seconds = 1209600               # 14 days, one token's life
+max_lifetime_seconds = 2592000      # 30 days, the whole family's life
+min_rotation_interval_seconds = 60  # 0 disables the per-session throttle
+
+# `strongroom-admin prune` deletes retired sessions and audit events older than
+# these windows. Nothing deletes them on its own: schedule the command.
+[retention]
+sessions_days = 30
+events_days = 90
+
+# Defaults shown; provisional, per process. A login takes a body-reader slot,
+# then its client's budget (IPv6: per /64), then the router-wide breaker, all
+# before the 2-second, 16 KiB body read. A work slot and the identity budget come
+# only after the body. The global breaker stays well above per-client rates and
+# below the identity store: 4 x (global_burst + rate x identity_period_seconds)
+# must fit in 16 x identity_keys_per_shard.
+[login_limits]
+max_in_flight = 4
+max_body_readers = 64
+client_attempts = 1
+client_period_seconds = 1
+client_burst = 10
+client_keys_per_shard = 1024  # 16 shards, at most 16384 tracked clients
+global_attempts = 20
+global_period_seconds = 1
+global_burst = 40
+identity_period_seconds = 10
+identity_burst = 10
+identity_keys_per_shard = 256 # 16 shards, at most 4096 fixed-size identity keys
+
+# Defaults shown. `__Host-` stops sibling subdomains from overwriting the cookie;
+# it requires `secure = true` and `path = "/"`. `secure = false` is only accepted
+# on a loopback listener. Named accounts append `_{name}`, keeping the prefix.
+[cookies]
+name = "__Host-strongroom_session"
+secure = true
+http_only = true
+same_site = "lax"
+path = "/"
+
+[browser]
+# Exact frontend origins only; leave empty for non-browser API clients.
+allowed_origins = []
+
+# Optional isolated account namespaces. Table names are adapter metadata only.
+# Supply existing, distinct Strongroom org/app bindings before enabling these.
+# With named accounts enabled, use /accounts/{name}/auth/login and /accounts/{name}/me;
+# the old unscoped routes are disabled. See the README, `[accounts.<name>]`.
+#
+# [accounts.users]
+# table = "users"
+# register = true # future policy only; registration is not implemented
+# org_id = "00000000-0000-7000-8000-000000000001"
+# app_id = "00000000-0000-7000-8000-000000000002"
+#
+# [accounts.admin]
+# table = "admin_users"
+# register = false # default when omitted
+# org_id = "00000000-0000-7000-8000-000000000011"
+# app_id = "00000000-0000-7000-8000-000000000012"

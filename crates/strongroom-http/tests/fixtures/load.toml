@@ -1,0 +1,35 @@
+[server]
+listen = "127.0.0.1:0"
+# The harness is the proxy: each simulated client sends its own X-Forwarded-For.
+trusted_proxies = ["127.0.0.1/32"]
+
+[database]
+url = "postgres://strongroom@127.0.0.1:9/strongroom"
+schema = "strongroom"
+max_connections = 20
+
+[sessions]
+ttl_seconds = 3600
+# Explicit policy under test; the harness never rotates.
+min_rotation_interval_seconds = 0
+
+[cookies]
+name = "strongroom_session"
+secure = true
+http_only = true
+same_site = "lax"
+path = "/"
+
+# Explicit policy under test, not an approved production capacity.
+[login_limits]
+max_in_flight = 16
+max_body_readers = 16
+client_attempts = 4
+client_period_seconds = 1
+client_burst = 64
+global_attempts = 4
+global_period_seconds = 1
+global_burst = 16
+identity_period_seconds = 10
+identity_burst = 10
+identity_keys_per_shard = 256

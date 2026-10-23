@@ -1,0 +1,15 @@
+/target
+/.idea
+/.vscode
+.DS_Store
+/references
+*.gem
+/pkg/
+/gems/strongroom-rails/tmp/
+/gems/strongroom-rails/pkg/
+/gems/strongroom-rails/.bundle/
+/gems/strongroom-rails/Gemfile.lock
+/gems/strongroomd/pkg/
+/gems/strongroomd/vendor/
+/gems/strongroomd/.bundle/
+/gems/strongroomd/Gemfile.lock

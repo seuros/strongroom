@@ -1,0 +1,64 @@
+[workspace]
+members = ["crates/strongroom", "crates/strongroom-core", "crates/strongroom-http", "crates/strongroomd"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0" # x-release-please-version
+edition = "2024"
+rust-version = "1.99"
+license = "BSD-3-Clause"
+repository = "https://github.com/seuros/strongroom"
+homepage = "https://github.com/seuros/strongroom"
+readme = "README.md"
+
+[workspace.dependencies]
+strongroom-core = { path = "crates/strongroom-core", version = "0.1.0" } # x-release-please-version
+strongroom-http = { path = "crates/strongroom-http", version = "0.1.0" } # x-release-please-version
+anyhow = "1.0.104"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "getrandom", "password-hash", "zeroize"] }
+base64ct = { version = "1.8.3", features = ["alloc"] }
+bcrypt = "0.19.3"
+getrandom = "0.4.3"
+jiff = { version = "0.2.38", features = ["serde"] }
+jiff-sqlx = { version = "0.2.0", features = ["postgres"] }
+rama = { version = "0.4.0", features = ["http"] }
+rama-http-backend = "0.4.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+sqlx = { version = "0.9.0", default-features = false, features = [
+    "derive",
+    "postgres",
+    "runtime-tokio",
+    # rustls with webpki roots: `sslmode=require` and above must have a TLS
+    # implementation to negotiate, or a connection to a remote database would
+    # quietly stay in plaintext.
+    "tls-rustls-ring-webpki",
+    "uuid",
+] }
+state-machines = "0.32.1"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+throttle-machines = "0.3.1"
+tokio = "1.54.1"
+toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+usage-rs = "7.1.1"
+uuid = "1.29.0"
+url = "2.5.8"
+zeroize = "1.9.1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = "warn"
+nursery = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

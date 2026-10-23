@@ -1,0 +1,24 @@
+# frozen_string_literal: true
+
+$LOAD_PATH.unshift(File.expand_path("lib", __dir__))
+
+desc "Run isolated tests with padded_cell (two workers, 30-second test timeout)"
+task :test do
+  ruby "-Ilib:test", Gem.bin_path("padded_cell", "padded_cell"), "-j", "2", "--timeout", "30"
+end
+
+namespace :test do
+  desc "Build/install a temporary gem and test it in an offline consumer bundle"
+  task :package do
+    ruby "integration/run.rb", "--package-only"
+  end
+
+  desc "Test the packaged gem against real Rust/PostgreSQL (explicit disposable DB required)"
+  task :integration do
+    ruby "integration/run.rb"
+  end
+end
+
+task default: :test
+
+Dir[File.join(__dir__, "tasks", "*.rake")].sort.each { load it }

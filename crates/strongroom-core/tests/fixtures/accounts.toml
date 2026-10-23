@@ -1,0 +1,12 @@
+# Adapter tables only: kernel tables remain unchanged.
+[accounts.users]
+table = "users"
+register = true
+org_id = "00000000-0000-7000-8000-000000000001"
+app_id = "00000000-0000-7000-8000-000000000002"
+
+[accounts.admin]
+table = "admin_users"
+# register defaults to false; this does not create an admin-login subsystem.
+org_id = "00000000-0000-7000-8000-000000000011"
+app_id = "00000000-0000-7000-8000-000000000012"

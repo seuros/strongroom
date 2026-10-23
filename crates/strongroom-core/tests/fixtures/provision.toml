@@ -1,0 +1,13 @@
+# Synthetic fixture only. Ruby bcrypt vector for "legacy-pässword", cost 04.
+org_id = "00000000-0000-7000-8000-000000000001"
+app_id = "00000000-0000-7000-8000-000000000002"
+source = "fixture"
+external_id = "user-42"
+identity_kind = "email"
+identity = "imported@example.test"
+account_state = "Active"
+grant_state = "Granted"
+identity_state = "Verified"
+credential_state = "Active"
+mfa_required = false
+password_hash = "$2a$04$jM0YqAwAWqfbqYRKh4gvG.jwpNuYHxS6OeC/BTT7FGjhk1NxjzfW6"

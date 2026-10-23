@@ -1,0 +1,30 @@
+[server]
+listen = "127.0.0.1:8080"
+
+[database]
+url = "postgres://strongroom@127.0.0.1:9/strongroom"
+schema = "strongroom"
+max_connections = 1
+
+[sessions]
+ttl_seconds = 3600
+# These tests rotate immediately after logging in, which the default
+# sixty-second minimum interval between rotations would refuse.
+min_rotation_interval_seconds = 0
+
+[cookies]
+name = "strongroom_session"
+secure = true
+http_only = true
+same_site = "lax"
+path = "/"
+
+[browser]
+allowed_origins = ["https://app.example.test"]
+
+# Keep auth-contract tests independent of the conservative deployment default.
+[login_limits]
+max_in_flight = 16
+global_attempts = 4
+global_period_seconds = 1
+global_burst = 16

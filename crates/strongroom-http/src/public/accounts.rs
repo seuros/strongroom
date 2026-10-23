@@ -1,0 +1,89 @@
+//! Fixed namespace routes and trusted scope selection. Adapter tables never
+//! reach SQL; registration policy does not install a registration endpoint.
+
+use rama::http::header::InvalidHeaderValue;
+use strongroom_core::auth::session::SessionScope;
+use strongroom_core::config::Config;
+
+use super::{ApiError, LoginBody, SessionCookie};
+use serde::Deserialize;
+use std::borrow::Cow;
+
+/// One set of routes: the unscoped compatibility set or a named namespace.
+#[derive(Debug)]
+pub(super) struct Account {
+    /// Empty for the unscoped routes.
+    name: Box<str>,
+    /// Empty for the unscoped routes, else `/accounts/{name}`.
+    prefix: Box<str>,
+    pub scope: Option<SessionScope>,
+    pub cookie: SessionCookie,
+}
+
+impl Account {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+}
+
+/// Without named accounts, one unscoped set; otherwise only namespaced sets.
+pub(super) fn configure(config: &Config) -> Result<Box<[Account]>, InvalidHeaderValue> {
+    if config.accounts.is_empty() {
+        let cookie = SessionCookie::new(&config.cookies)?;
+        return Ok(Box::new([Account { name: "".into(), prefix: "".into(), scope: None, cookie }]));
+    }
+    config
+        .accounts
+        .iter()
+        .map(|(name, account)| {
+            let mut cookies = config.cookies.clone();
+            cookies.name = format!("{}_{}", cookies.name, name);
+            Ok(Account {
+                name: name.into(),
+                prefix: format!("/accounts/{name}").into(),
+                scope: Some(account.scope()),
+                cookie: SessionCookie::new(&cookies)?,
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamespacedBody<'a> {
+    #[serde(borrow)]
+    identity_kind: Cow<'a, str>,
+    #[serde(borrow)]
+    identity: Cow<'a, str>,
+    #[serde(borrow)]
+    password: Cow<'a, str>,
+}
+
+impl<'a> LoginBody<'a> {
+    pub(super) fn decode(bytes: &'a [u8], scope: Option<SessionScope>) -> Result<Self, ApiError> {
+        let body = if let Some(scope) = scope {
+            let body: NamespacedBody<'a> =
+                serde_json::from_slice(bytes).map_err(|_| ApiError::INVALID_JSON)?;
+            Self {
+                org_id: scope.org_id,
+                app_id: scope.app_id,
+                identity_kind: body.identity_kind,
+                identity: body.identity,
+                password: body.password,
+            }
+        } else {
+            serde_json::from_slice(bytes).map_err(|_| ApiError::INVALID_JSON)?
+        };
+        // PostgreSQL text cannot hold NUL; refuse here instead of failing in SQL.
+        (!body.identity_kind.contains('\0') && !body.identity.contains('\0'))
+            .ok_or(ApiError::INVALID_LOGIN)?;
+        Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod tests;

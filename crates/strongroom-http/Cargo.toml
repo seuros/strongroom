@@ -1,0 +1,37 @@
+[package]
+name = "strongroom-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "HTTP/1.1 adapter for the Strongroom authentication kernel: password login, session rotation and logout, /me and health endpoints"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords = ["authentication", "http", "session", "cookie", "login"]
+categories = ["authentication", "web-programming::http-server"]
+
+[dependencies]
+strongroom-core.workspace = true
+jiff.workspace = true
+rama = { workspace = true, features = ["net", "tcp"] }
+rama-http-backend.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+throttle-machines.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time"] }
+tracing.workspace = true
+uuid = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+argon2.workspace = true
+bcrypt.workspace = true
+rama = { workspace = true, features = ["tcp"] }
+tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time", "test-util"] }
+
+[lints]
+workspace = true

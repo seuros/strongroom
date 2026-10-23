@@ -1,0 +1,44 @@
+# Synthetic correctness fixture, not production admission settings.
+# The harness sets STRONGROOM_ADMIN_LISTEN to a free loopback port per run.
+[server]
+listen = "__LISTEN__"
+
+[database]
+url = "__DATABASE_URL__"
+schema = "__SCHEMA__"
+max_connections = 4
+
+[sessions]
+ttl_seconds = 3600
+# These tests rotate immediately after logging in, which the default
+# sixty-second minimum interval between rotations would refuse.
+min_rotation_interval_seconds = 0
+
+# Every request comes from the one loopback client, so the client budget and the
+# global breaker cover the whole suite. The identity budget is the one the
+# rate-limit test exhausts: it refills once a minute, never during a run.
+[login_limits]
+max_in_flight = 2
+client_attempts = 64
+client_period_seconds = 1
+client_burst = 256
+global_attempts = 64
+global_period_seconds = 1
+global_burst = 256
+identity_period_seconds = 60
+identity_burst = 8
+identity_keys_per_shard = 1024
+
+# No [cookies] table: the kernel's default `__Host-strongroom_session` is what
+# the gem's default `cookie_base` must read.
+
+[accounts.users]
+table = "users"
+register = true # Deliberately still no registration endpoint.
+org_id = "00000000-0000-7000-8000-000000000001"
+app_id = "00000000-0000-7000-8000-000000000002"
+
+[accounts.admin]
+table = "admin_users"
+org_id = "00000000-0000-7000-8000-000000000011"
+app_id = "00000000-0000-7000-8000-000000000012"

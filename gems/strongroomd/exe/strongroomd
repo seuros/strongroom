@@ -1,0 +1,12 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "strongroomd"
+
+begin
+  path = Strongroomd::Binary.path("strongroomd")
+  exec([path, "strongroomd"], *ARGV)
+rescue Strongroomd::BinaryError, SystemCallError => error
+  warn error.message
+  exit 1
+end

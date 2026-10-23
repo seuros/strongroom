@@ -1,0 +1,31 @@
+[package]
+name = "strongroomd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Strongroom daemons: the public authentication API server (strongroomd) and the local operator CLI (strongroom-admin)"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords = ["authentication", "daemon", "postgres", "session", "login"]
+categories = ["authentication", "command-line-utilities", "web-programming::http-server"]
+
+[dependencies]
+strongroom-core.workspace = true
+strongroom-http.workspace = true
+anyhow.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+usage-rs.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+usage-rs = { workspace = true, features = ["test"] }
+
+[lints]
+workspace = true

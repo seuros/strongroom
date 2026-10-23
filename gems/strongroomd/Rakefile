@@ -1,0 +1,14 @@
+# frozen_string_literal: true
+
+require "rake/testtask"
+
+$LOAD_PATH.unshift(File.expand_path("lib", __dir__))
+
+Rake::TestTask.new do |task|
+  task.libs << "test"
+  task.test_files = FileList["test/*_test.rb"]
+end
+
+task default: :test
+
+Dir[File.join(__dir__, "tasks", "*.rake")].sort.each { load it }

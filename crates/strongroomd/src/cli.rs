@@ -1,0 +1,82 @@
+//! Command lines of both binaries. Unknown arguments are errors (exit 2), never
+//! ignored: `strongroomd --help` must not start a server.
+
+use std::path::PathBuf;
+
+use usage_rs::{Args, Cli, Subcommands};
+
+/// Strongroom public daemon: serves `/auth/*` and `/me`, plus health endpoints on
+/// the loopback admin listener. Refuses to start unless the database schema is
+/// exactly the version this build serves.
+#[derive(Cli, Debug)]
+#[usage(bin = "strongroomd", version, unknown_flags = "error", args_override_self = false)]
+pub struct Public {
+    /// Configuration file
+    #[usage(long, env = "STRONGROOM_CONFIG", default = "strongroom.toml", value_name = "PATH")]
+    pub config: PathBuf,
+    /// Apply pending schema migrations before serving. Development only: it
+    /// needs schema-owner credentials in the internet-facing process; use
+    /// `strongroom-admin migrate` in deployments.
+    #[usage(long)]
+    pub migrate: bool,
+}
+
+/// Strongroom operator commands. They use the configured database and never open a
+/// listener.
+#[derive(Cli, Debug)]
+#[usage(bin = "strongroom-admin", version, unknown_flags = "error", args_override_self = false)]
+pub struct Admin {
+    /// Configuration file
+    #[usage(
+        long,
+        global,
+        env = "STRONGROOM_CONFIG",
+        default = "strongroom.toml",
+        value_name = "PATH"
+    )]
+    pub config: PathBuf,
+    #[usage(subcommand)]
+    pub command: AdminCommand,
+}
+
+#[derive(Subcommands, Debug)]
+pub enum AdminCommand {
+    Migrate(Migrate),
+    Provision(Provision),
+    Prune(Prune),
+}
+
+/// Create or upgrade the configured schema. Needs schema-owner credentials;
+/// run it before starting or upgrading `strongroomd`.
+#[derive(Args, Debug)]
+#[usage(effect = "write")]
+pub struct Migrate {}
+
+/// Delete retired sessions and old audit events, bounded by `--limit`.
+///
+/// Sessions past their expiry are recorded as expired first. Run it on a
+/// schedule (cron, systemd timer) and repeat while it still reports work;
+/// the serving daemon never prunes by itself.
+#[derive(Args, Debug)]
+#[usage(effect = "write", args_override_self = false)]
+pub struct Prune {
+    /// Maximum rows per class in one sweep
+    #[usage(long, default = "10000", value_name = "ROWS")]
+    pub limit: u32,
+}
+
+/// Import one pre-hashed account from an owner-only document. Previews and
+/// rolls back unless `--apply` is given.
+#[derive(Args, Debug)]
+#[usage(effect = "write", args_override_self = false)]
+pub struct Provision {
+    /// Provisioning document (TOML, mode 0600)
+    #[usage(arg, value_name = "DOCUMENT")]
+    pub document: PathBuf,
+    /// Commit the import instead of rolling it back
+    #[usage(long)]
+    pub apply: bool,
+}
+
+#[cfg(test)]
+mod tests;

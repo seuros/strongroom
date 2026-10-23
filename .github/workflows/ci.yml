@@ -1,0 +1,163 @@
+name: ci
+
+on:
+  push: { branches: [master] }
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Any warning fails the step, from build, clippy or test alike. Cargo's own
+  # gate rather than RUSTFLAGS=-Dwarnings, which would rebuild every dependency.
+  CARGO_BUILD_WARNINGS: deny
+  # Full debuginfo fills runner disks; line tables keep backtraces.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # Unused preinstalled SDKs.
+      - name: Free disk
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      # mise.toml decides the toolchain, here and locally.
+      - uses: jdx/mise-action@v4
+        with:
+          install_args: rust
+
+      # First: it needs no compile, so a formatting slip fails in seconds.
+      - run: cargo fmt --all --check
+
+      # cargo packages each crate on its own, so each carries a LICENSE copy.
+      - name: LICENSE copies match the root
+        run: for copy in crates/*/LICENSE gems/*/LICENSE; do cmp LICENSE "$copy"; done
+
+      - name: Set up mbx
+        uses: jdx/mr-boxington-action@v1
+        with:
+          backend: github
+          github-cache-mode: target
+          cache-generation: strongroom-ci-${{ hashFiles('Cargo.lock') }}
+
+      - run: mbx clippy --workspace --all-targets --all-features --locked
+      - run: mbx test --workspace --locked
+      - if: always()
+        run: df -h /
+
+  postgres:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        # 18, not latest: the schema relies on uuidv7().
+        image: postgres:18
+        env:
+          POSTGRES_USER: strongroom
+          POSTGRES_PASSWORD: strongroom
+          POSTGRES_DB: strongroom_test
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 20
+        ports: ["5432:5432"]
+    env:
+      # Every test creates and drops its own schema.
+      STRONGROOM_TEST_DATABASE_URL: postgres://strongroom:strongroom@localhost/strongroom_test
+    steps:
+      - uses: actions/checkout@v7
+      - name: Free disk
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: jdx/mise-action@v4
+        with:
+          install_args: rust
+      - name: Set up mbx
+        uses: jdx/mr-boxington-action@v1
+        with:
+          backend: github
+          github-cache-mode: target
+          cache-generation: strongroom-pg-${{ hashFiles('Cargo.lock') }}
+      # The load validation is a separate, opt-in benchmark.
+      - run: mbx test --workspace --locked -- --ignored --test-threads=1 --skip postgres_login_load_validation
+
+  rails:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: gems/strongroom-rails
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v4
+        with:
+          install_args: ruby
+      - run: bundle install --jobs 4
+      # test:package builds the source gem, installs it in a throwaway gem home
+      # and reruns the suite against the installed copy in an offline bundle.
+      - run: bundle exec rake test test:package
+
+  # The launcher gem: platform mapping, manifest guard and the shared release tooling.
+  strongroomd:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: gems/strongroomd
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v4
+        with:
+          install_args: ruby
+      - run: bundle install --jobs 4
+      - run: bundle exec rake test gem:ruby
+
+  # The Rails adapter against the real daemon on Linux, whose nanosecond clock
+  # is what exposes app-clock timestamps that macOS's microseconds hide.
+  integration:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: strongroom
+          POSTGRES_PASSWORD: strongroom
+          POSTGRES_DB: strongroom_integration
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 20
+        ports: ["5432:5432"]
+    env:
+      # The harness creates and drops its own schema.
+      STRONGROOM_TEST_DATABASE_URL: postgres://strongroom:strongroom@localhost/strongroom_integration
+    steps:
+      - uses: actions/checkout@v7
+      - name: Free disk
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: jdx/mise-action@v4
+        with:
+          install_args: rust ruby
+      - name: Set up mbx
+        uses: jdx/mr-boxington-action@v1
+        with:
+          backend: github
+          github-cache-mode: target
+          cache-generation: strongroom-release-${{ hashFiles('Cargo.lock') }}
+      - run: mbx build --release --locked -p strongroomd --bins
+      - working-directory: gems/strongroom-rails
+        run: bundle install --jobs 4
+      - working-directory: gems/strongroom-rails
+        run: bundle exec rake test:integration
+
+  deny:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        checks: [advisories, bans licenses sources]
+    # A new advisory against a dependency must not block unrelated changes.
+    continue-on-error: ${{ matrix.checks == 'advisories' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check ${{ matrix.checks }}
