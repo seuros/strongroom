@@ -2868,14 +2868,14 @@ dependencies = [
 
 [[package]]
 name = "strongroom"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "strongroom-core",
 ]
 
 [[package]]
 name = "strongroom-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "base64ct",
@@ -2899,7 +2899,7 @@ dependencies = [
 
 [[package]]
 name = "strongroom-http"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "bcrypt",
@@ -2921,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "strongroomd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde_json",
