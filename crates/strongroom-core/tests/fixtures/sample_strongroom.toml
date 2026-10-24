@@ -23,6 +23,7 @@ lock_timeout_seconds = 10
 idle_in_transaction_timeout_seconds = 60
 acquire_timeout_seconds = 3
 
+# Required: a token lifetime is a policy choice, so ttl_seconds has no default.
 [sessions]
 ttl_seconds = 1209600               # 14 days, one token's life
 max_lifetime_seconds = 2592000      # 30 days, the whole family's life
