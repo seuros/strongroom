@@ -1,5 +1,6 @@
 use super::*;
 use std::assert_matches;
+use std::path::Path;
 
 use usage_rs::test::{self as harness, Outcome};
 
@@ -48,6 +49,17 @@ fn admin_commands_are_explicit() {
         AdminCommand::Provision(Provision { apply: true, .. })
     );
     assert_matches!(
+        parse(&["replace-password", "input.toml"]).expect("replacement preview").command,
+        AdminCommand::ReplacePassword(ReplacePassword { apply: false, document })
+            if document == Path::new("input.toml")
+    );
+    assert_matches!(
+        parse(&["--config", "c.toml", "replace-password", "input.toml", "--apply"])
+            .expect("replacement apply")
+            .command,
+        AdminCommand::ReplacePassword(ReplacePassword { apply: true, .. })
+    );
+    assert_matches!(
         parse(&["prune"]).expect("prune").command,
         AdminCommand::Prune(Prune { limit: 10_000 })
     );
@@ -63,6 +75,12 @@ fn admin_commands_are_explicit() {
         &["provision", "--apply"],
         &["provision", "input.toml", "--unknown"],
         &["provision", "input.toml", "--apply", "--apply"],
+        &["replace-password"],
+        &["replace-password", "--apply"],
+        &["replace-password", "input.toml", "--unknown"],
+        &["replace-password", "input.toml", "--apply", "--apply"],
+        &["replace-password", "a.toml", "b.toml"],
+        &["replace_password", "input.toml"],
         &["prune", "extra"],
         &["prune", "--limit"],
         &["prune", "--limit", "many"],

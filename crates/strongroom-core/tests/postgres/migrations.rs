@@ -9,21 +9,7 @@ const INSERT_SECRET_SESSION_SQL: &str =
 async fn secret_upgrade_fixture(label: &str) -> (PgPool, SchemaName, Uuid) {
     let (pool, schema) = database(label).await;
     // Build the real version-3 schema independently of the current migrator.
-    let access = include_str!("../../migrations/002_session_access.sql")
-        .replace("{{schema}}", schema.as_str());
-    let credentials = include_str!("../../migrations/003_password_credentials.sql")
-        .replace("{{schema}}", schema.as_str());
-    sqlx::raw_sql(AssertSqlSafe(format!(
-        "{}\n{access}\n{credentials}
-         CREATE TABLE {schema}._strongroom_migrations (
-             version bigint PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
-         );
-         INSERT INTO {schema}._strongroom_migrations (version) VALUES (1), (2), (3)",
-        migrations::render_schema(&schema),
-    )))
-    .execute(&pool)
-    .await
-    .expect("version 3 bootstrap");
+    genuine_version(&pool, &schema, 3).await;
     seed(&pool).await;
     let legacy = sqlx::query_scalar(
         "INSERT INTO sessions (user_id, org_id, app_id, state, expires_at)
@@ -62,7 +48,7 @@ async fn startup_upgrades_version_three_once_without_revoking_new_tokens() {
     .expect("legacy retired bearer");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade version 3"),
-        MigrationOutcome::Upgraded { from: 3, to: 8 }
+        MigrationOutcome::Upgraded { from: 3, to: 9 }
     );
     let states: Vec<String> = sqlx::query_scalar("SELECT state FROM sessions")
         .fetch_all(&pool)
@@ -88,7 +74,7 @@ async fn startup_upgrades_version_three_once_without_revoking_new_tokens() {
             .fetch_all(&pool)
             .await
             .expect("version history");
-    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     cleanup(&pool, &schema).await;
 }
 
@@ -318,7 +304,7 @@ async fn legacy_upgrade_preserves_data_and_patches_session_functions() {
     assert_eq!(legacy_lookup, 1, "legacy lookup ignores suspension");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 1, to: 8 }
+        MigrationOutcome::Upgraded { from: 1, to: 9 }
     );
     let retired: String = sqlx::query_scalar("SELECT state FROM sessions WHERE id = $1")
         .bind(session)

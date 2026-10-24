@@ -1,0 +1,405 @@
+use super::*;
+use strongroom_core::auth::provision::{
+    ProvisionError, ProvisionReceipt, ProvisionRequest, provision_password,
+};
+use strongroom_core::auth::replacement::{
+    PasswordReplacement, ReplacementError, ReplacementOutcome, replace_password,
+};
+
+use super::passwords::{LEGACY, attempt, wait_for_login};
+use super::provision::{FIXTURE as IMPORT, counts, import};
+use super::session_access::denied;
+
+const REPLACEMENT: &str = include_str!("../fixtures/replace_password.toml");
+/// Ruby bcrypt 3.1.22 fixture for "replaced-pässword", as in the document.
+const REPLACED: &str = "$2a$04$rIBiYCHOK6JVlpcC0UDRDuZ82BnD1p6V8uXxMg7KeIme1UV5MLlxi";
+const IMPORTED: &str = "imported@example.test";
+const OLD_PASSWORD: &str = "legacy-pässword";
+const NEW_PASSWORD: &str = "replaced-pässword";
+
+/// Actor and subject types, subject, revoked credential, org and app.
+type AuditRow = (String, String, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>);
+
+async fn replace(
+    pool: &PgPool,
+    document: &str,
+    apply: bool,
+) -> Result<ReplacementOutcome, ReplacementError> {
+    let request = PasswordReplacement::from_toml(document).expect("replacement request");
+    replace_password(pool, &request, apply).await
+}
+
+/// Row counts plus every credential's ID, state and creating transaction: equal
+/// snapshots mean no row was inserted, updated or deleted.
+async fn snapshot(pool: &PgPool) -> ((i64, i64, i64, i64, i64, i64), Vec<(Uuid, String, String)>) {
+    let credentials = sqlx::query_as("SELECT id, state, xmin::text FROM credentials ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .expect("credential rows");
+    (counts(pool).await, credentials)
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn replacement_retires_the_old_password_and_every_session_it_issued() {
+    assert!(REPLACEMENT.contains(REPLACED));
+    let (pool, schema) = seeded_database("replace").await;
+    let receipt = import(&pool, IMPORT, true).await;
+    let first = attempt(&pool, IMPORTED, OLD_PASSWORD).await.expect("imported password");
+    // A rotated successor and a second login: both bound to the same credential.
+    let successor = rotated(rotate_session(&pool, &first.token, sessions()).await.expect("rotate"));
+    let second = attempt(&pool, IMPORTED, OLD_PASSWORD).await.expect("second login");
+    let before = snapshot(&pool).await;
+
+    let preview = replace(&pool, REPLACEMENT, false).await.expect("preview");
+    assert_matches!(
+        preview,
+        ReplacementOutcome::Replaced { user_id, identity_id, revoked_credential_id, .. }
+            if user_id == receipt.user_id && identity_id == receipt.identity_id
+                && revoked_credential_id == receipt.credential_id
+    );
+    assert_eq!(snapshot(&pool).await, before, "a preview rolls back every write");
+    load_session(&pool, &successor.token).await.expect("a preview keeps sessions");
+
+    let applied = replace(&pool, REPLACEMENT, true).await.expect("apply");
+    let ReplacementOutcome::Replaced { user_id, identity_id, credential_id, revoked_credential_id } =
+        applied
+    else {
+        panic!("expected a replacement, got {applied:?}");
+    };
+    assert_eq!(
+        (user_id, identity_id, revoked_credential_id),
+        (receipt.user_id, receipt.identity_id, receipt.credential_id)
+    );
+    assert_ne!(credential_id, receipt.credential_id);
+    let slot: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as(
+        "SELECT id, identity_id, state, secret_hash = $2 FROM credentials
+         WHERE user_id = $1 ORDER BY created_at, id",
+    )
+    .bind(receipt.user_id)
+    .bind(REPLACED)
+    .fetch_all(&pool)
+    .await
+    .expect("password slot");
+    assert_eq!(
+        slot,
+        [
+            (receipt.credential_id, receipt.identity_id, "Revoked".to_owned(), false),
+            (credential_id, receipt.identity_id, "Active".to_owned(), true),
+        ]
+    );
+
+    // Revocation alone ends them: the session rows are not written, and every
+    // read and rotation refuses them because their credential is not Active.
+    for token in [&successor.token, &second.token] {
+        denied(&pool, token).await;
+    }
+    let untouched: Vec<String> =
+        sqlx::query_scalar("SELECT state FROM sessions WHERE id = ANY($1) ORDER BY id")
+            .bind(vec![successor.session.session_id, second.session_id])
+            .fetch_all(&pool)
+            .await
+            .expect("session states");
+    assert_eq!(untouched, ["Issued", "Issued"]);
+    assert_matches!(
+        attempt(&pool, IMPORTED, OLD_PASSWORD).await,
+        Err(Error::Auth(AuthError::InvalidCredentials))
+    );
+    let fresh = attempt(&pool, IMPORTED, NEW_PASSWORD).await.expect("new password logs in");
+    assert_eq!(fresh.user_id, receipt.user_id);
+    load_session(&pool, &fresh.token).await.expect("its session resolves");
+
+    let audit: Vec<AuditRow> = sqlx::query_as(
+        "SELECT actor_type, subject_type, subject_id, (meta->>'revoked_credential_id')::uuid,
+                    org_id, app_id
+             FROM events WHERE event_type = 'PasswordReplace'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("replacement audit");
+    assert_eq!(
+        audit,
+        [(
+            "provisioner".to_owned(),
+            "credential".to_owned(),
+            Some(credential_id),
+            Some(receipt.credential_id),
+            Some(ORG),
+            Some(APP),
+        )]
+    );
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE meta::text LIKE '%$2%' OR meta::text LIKE '%argon%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("secret-free audit");
+    assert_eq!(leaked, 0);
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn same_hash_is_unchanged_and_refusals_write_nothing() {
+    let (pool, schema) = seeded_database("replacenoop").await;
+    let receipt = import(&pool, IMPORT, true).await;
+    // The hash the import stored, before any login upgraded it.
+    let imported = REPLACEMENT.replace(REPLACED, LEGACY);
+    let before = snapshot(&pool).await;
+    for apply in [false, true] {
+        assert_eq!(
+            replace(&pool, &imported, apply).await.expect("same hash"),
+            ReplacementOutcome::Unchanged {
+                user_id: receipt.user_id,
+                identity_id: receipt.identity_id,
+                credential_id: receipt.credential_id,
+            }
+        );
+        assert_eq!(snapshot(&pool).await, before);
+    }
+    let ReplacementOutcome::Replaced { credential_id, .. } =
+        replace(&pool, REPLACEMENT, true).await.expect("replace")
+    else {
+        panic!("a new hash must replace");
+    };
+    let replaced = snapshot(&pool).await;
+    for apply in [false, true] {
+        assert_eq!(
+            replace(&pool, REPLACEMENT, apply).await.expect("retry"),
+            ReplacementOutcome::Unchanged {
+                user_id: receipt.user_id,
+                identity_id: receipt.identity_id,
+                credential_id,
+            },
+            "a retry is idempotent"
+        );
+        assert_eq!(snapshot(&pool).await, replaced);
+    }
+
+    // The binding is the only locator: no fallback through the identity, and the
+    // seeded principal, which was never imported, cannot be reached at all.
+    for document in [
+        REPLACEMENT.replace("user-42", "user-43"),
+        REPLACEMENT.replace("source = \"fixture\"", "source = \"other\""),
+        REPLACEMENT.replace("000000000001\"", "000000000099\""),
+        REPLACEMENT.replace("000000000002\"", "000000000099\""),
+    ] {
+        assert_matches!(
+            replace(&pool, &document, true).await,
+            Err(ReplacementError::UnknownBinding),
+            "{document}"
+        );
+        assert_eq!(snapshot(&pool).await, replaced);
+    }
+
+    // An import whose credential started revoked has nothing to replace, and a
+    // replacement must not quietly enable password login for it.
+    let revoked = IMPORT
+        .replace("user-42", "user-43")
+        .replace("imported@", "revoked@")
+        .replace("credential_state = \"Active\"", "credential_state = \"Revoked\"");
+    import(&pool, &revoked, true).await;
+    let before = snapshot(&pool).await;
+    for apply in [false, true] {
+        assert_matches!(
+            replace(&pool, &REPLACEMENT.replace("user-42", "user-43"), apply).await,
+            Err(ReplacementError::NoActiveCredential)
+        );
+        assert_eq!(snapshot(&pool).await, before);
+    }
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn replaying_the_original_import_after_a_replacement_writes_nothing() {
+    let (pool, schema) = seeded_database("replacereplay").await;
+    let receipt = import(&pool, IMPORT, true).await;
+    replace(&pool, REPLACEMENT, true).await.expect("replace");
+    let replaced = snapshot(&pool).await;
+    // The original receipt, still naming the credential it created, now revoked.
+    for apply in [false, true] {
+        assert_eq!(
+            import(&pool, IMPORT, apply).await,
+            ProvisionReceipt { created: false, ..receipt }
+        );
+        assert_eq!(snapshot(&pool).await, replaced, "a replay neither writes nor resurrects");
+    }
+    // An import carrying the new hash still conflicts: it is never a second way
+    // to replace a password.
+    let changed = ProvisionRequest::from_toml(&IMPORT.replace(LEGACY, REPLACED)).expect("request");
+    assert_matches!(
+        provision_password(&pool, &changed, true).await,
+        Err(ProvisionError::BindingConflict)
+    );
+    assert_eq!(snapshot(&pool).await, replaced);
+    assert_matches!(
+        attempt(&pool, IMPORTED, OLD_PASSWORD).await,
+        Err(Error::Auth(AuthError::InvalidCredentials))
+    );
+    attempt(&pool, IMPORTED, NEW_PASSWORD).await.expect("the replacement survives the replay");
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn replacement_and_login_serialize_on_the_user_in_either_order() {
+    let (pool, schema) = seeded_database("replacelocks").await;
+    let receipt = import(&pool, IMPORT, true).await;
+
+    // A replacement holding its locks: the login verified the old password from
+    // a lock-free snapshot, waits, and must then refuse it rather than issue.
+    let mut replacement = pool.begin().await.expect("replacement");
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *replacement)
+        .await
+        .expect("replacement PID");
+    sqlx::query("SELECT * FROM replace_provisioned_password($1, $2, 'fixture', 'user-42', $3)")
+        .bind(ORG)
+        .bind(APP)
+        .bind(REPLACED)
+        .execute(&mut *replacement)
+        .await
+        .expect("held replacement");
+    let (login, ()) = tokio::join!(attempt(&pool, IMPORTED, OLD_PASSWORD), async {
+        wait_for_login(&pool, blocker).await;
+        replacement.commit().await.expect("commit replacement");
+    });
+    assert_matches!(login, Err(Error::Auth(AuthError::InvalidCredentials)));
+
+    // A login between login_context's two statements: it holds the user row and
+    // has yet to lock the credential. The replacement must queue on the user,
+    // holding nothing the login needs next; taking the credential first would
+    // make this a deadlock.
+    let mut login = pool.begin().await.expect("login");
+    let blocker: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *login).await.expect("PID");
+    sqlx::query(
+        "SELECT u.id FROM identities i JOIN users u ON u.id = i.user_id
+         WHERE i.org_id = $1 AND i.kind = 'email' AND i.value = $2 FOR UPDATE OF u",
+    )
+    .bind(ORG)
+    .bind(IMPORTED)
+    .execute(&mut *login)
+    .await
+    .expect("login's user lock");
+    let token = SessionToken::generate().expect("token");
+    let back = PasswordReplacement::from_toml(&REPLACEMENT.replace(REPLACED, LEGACY))
+        .expect("another replacement");
+    let (replaced, credential) = tokio::join!(replace_password(&pool, &back, true), async {
+        wait_for_login(&pool, blocker).await;
+        let (credential, identity): (Uuid, Uuid) = sqlx::query_as(
+            "SELECT credential_id, identity_id FROM login_context($1, $2, 'email', $3)",
+        )
+        .bind(ORG)
+        .bind(APP)
+        .bind(IMPORTED)
+        .fetch_one(&mut *login)
+        .await
+        .expect("the login's credential lock is free while the replacement waits");
+        sqlx::query(
+            "INSERT INTO sessions (user_id, org_id, app_id, state, token_digest, credential_id,
+                                   identity_id, expires_at)
+             VALUES ($1, $2, $3, 'Issued', $4, $5, $6, clock_timestamp() + interval '1 hour')",
+        )
+        .bind(receipt.user_id)
+        .bind(ORG)
+        .bind(APP)
+        .bind(&token.digest().as_bytes()[..])
+        .bind(credential)
+        .bind(identity)
+        .execute(&mut *login)
+        .await
+        .expect("issue while the replacement waits");
+        login.commit().await.expect("commit login");
+        credential
+    });
+    assert_matches!(
+        replaced,
+        Ok(ReplacementOutcome::Replaced { revoked_credential_id, .. })
+            if revoked_credential_id == credential
+    );
+    denied(&pool, &token).await;
+    attempt(&pool, IMPORTED, OLD_PASSWORD).await.expect("replaced back");
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_failed_audit_rolls_back_the_whole_replacement() {
+    let (pool, schema) = seeded_database("replaceaudit").await;
+    import(&pool, IMPORT, true).await;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE FUNCTION {schema}.fail_replace() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'injected audit failure'; END $$;
+         CREATE TRIGGER fail_replace BEFORE INSERT ON {schema}.events
+         FOR EACH ROW WHEN (NEW.event_type = 'PasswordReplace')
+         EXECUTE FUNCTION {schema}.fail_replace()"
+    )))
+    .execute(&pool)
+    .await
+    .expect("audit failure injection");
+    let before = snapshot(&pool).await;
+    for apply in [false, true] {
+        assert_matches!(
+            replace(&pool, REPLACEMENT, apply).await,
+            Err(ReplacementError::Database(_))
+        );
+        assert_eq!(snapshot(&pool).await, before);
+    }
+    attempt(&pool, IMPORTED, OLD_PASSWORD).await.expect("the old password still holds");
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn version_nine_upgrade_is_atomic_keeps_sessions_and_revokes_public_execution() {
+    let (pool, schema) = database("replaceupgrade").await;
+    genuine_version(&pool, &schema, 8).await;
+    seed(&pool).await;
+    let receipt = import(&pool, IMPORT, true).await;
+    let session = attempt(&pool, IMPORTED, OLD_PASSWORD).await.expect("login at version 8");
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE FUNCTION {schema}.fail_v9() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'injected ledger failure'; END $$;
+         CREATE TRIGGER fail_v9 BEFORE INSERT ON {schema}._strongroom_migrations
+         FOR EACH ROW WHEN (NEW.version = 9) EXECUTE FUNCTION {schema}.fail_v9()"
+    )))
+    .execute(&pool)
+    .await
+    .expect("injected failure");
+    assert!(migrations::run(&pool, &schema).await.is_err());
+    let (version, absent): (i64, bool) = sqlx::query_as(
+        "SELECT (SELECT max(version) FROM _strongroom_migrations),
+                to_regprocedure('replace_provisioned_password(uuid,uuid,text,text,text)') IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("rolled back upgrade");
+    assert_eq!((version, absent), (8, true));
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "DROP TRIGGER fail_v9 ON {schema}._strongroom_migrations; DROP FUNCTION {schema}.fail_v9()"
+    )))
+    .execute(&pool)
+    .await
+    .expect("remove injection");
+    assert_eq!(
+        migrations::run(&pool, &schema).await.expect("upgrade"),
+        MigrationOutcome::Upgraded { from: 8, to: 9 }
+    );
+    assert_eq!(
+        migrations::run(&pool, &schema).await.expect("repeat"),
+        MigrationOutcome::AlreadyPresent
+    );
+    load_session(&pool, &session.token).await.expect("009 leaves sessions alone");
+    assert!(
+        !publicly_executable(&pool, "replace_provisioned_password(uuid,uuid,text,text,text)").await
+    );
+    assert_matches!(
+        replace(&pool, REPLACEMENT, true).await,
+        Ok(ReplacementOutcome::Replaced { revoked_credential_id, .. })
+            if revoked_credential_id == receipt.credential_id
+    );
+    denied(&pool, &session.token).await;
+    cleanup(&pool, &schema).await;
+}

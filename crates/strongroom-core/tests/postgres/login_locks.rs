@@ -1,5 +1,4 @@
 use super::*;
-use std::fmt::Write;
 
 const CONTEXT: &str = "SELECT user_id FROM login_context($1, $2, 'email', $3)";
 
@@ -223,30 +222,11 @@ async fn password_verification_never_holds_row_locks() {
     cleanup(&pool, &schema).await;
 }
 
-async fn version_four(pool: &PgPool, schema: &SchemaName) {
-    let mut sql = migrations::render_schema(schema);
-    for migration in [
-        include_str!("../../migrations/002_session_access.sql"),
-        include_str!("../../migrations/003_password_credentials.sql"),
-        include_str!("../../migrations/004_session_secrets.sql"),
-    ] {
-        sql.push_str(&migration.replace("{{schema}}", schema.as_str()));
-    }
-    write!(
-        sql,
-        "CREATE TABLE {schema}._strongroom_migrations (
-             version bigint PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
-         ); INSERT INTO {schema}._strongroom_migrations (version) VALUES (1),(2),(3),(4)"
-    )
-    .expect("write ledger SQL");
-    sqlx::raw_sql(AssertSqlSafe(sql)).execute(pool).await.expect("genuine version four");
-}
-
 #[tokio::test]
 #[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
 async fn app_lock_upgrade_is_atomic_and_preserves_existing_tokens() {
     let (pool, schema) = database("v5upgrade").await;
-    version_four(&pool, &schema).await;
+    genuine_version(&pool, &schema, 4).await;
     seed(&pool).await;
     let token = preexisting_session(&pool).await;
     sqlx::raw_sql(AssertSqlSafe(format!(
@@ -279,7 +259,7 @@ async fn app_lock_upgrade_is_atomic_and_preserves_existing_tokens() {
     .expect("remove injection");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 4, to: 8 }
+        MigrationOutcome::Upgraded { from: 4, to: 9 }
     );
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("repeat"),

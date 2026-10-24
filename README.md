@@ -18,8 +18,8 @@ It is:
 
 - `strongroomd`, a daemon serving password login, session rotation, logout and
   session lookup over HTTP;
-- `strongroom-admin`, a local operator CLI for schema migrations, retention and importing
-  pre-hashed accounts;
+- `strongroom-admin`, a local operator CLI for schema migrations, retention, importing
+  pre-hashed accounts and replacing their password hashes;
 - two gems: `strongroomd`, whose platform gems bundle both binaries, and
   `strongroom-rails`, a pure-Ruby Rails adapter (login/logout helpers, a request
   resolver, an optional Warden strategy).
@@ -39,7 +39,8 @@ It is not:
   network. Health and metrics are served on a second, unauthenticated listener,
   `server.admin_listen` (loopback by default).
 - **`strongroom-admin`** runs one operator command against the configured database
-  and exits: `migrate`, `provision` or `prune`. It never opens a listener.
+  and exits: `migrate`, `provision`, `replace-password` or `prune`. It never opens a
+  listener.
 - **PostgreSQL 18+** holds all state in one configured schema. `strongroomd` refuses
   to start unless the schema is exactly at the version it serves;
   `strongroom-admin migrate` creates or upgrades it (`strongroomd --migrate` does the
@@ -110,7 +111,7 @@ on your PATH. The steps below use a throwaway password.
 
    ```sh
    strongroom-admin migrate
-   # applied: schema created at version 8
+   # applied: schema created at version 9
    ```
 
 3. Create an org and an app. There is no API for this yet; use SQL:
@@ -169,6 +170,7 @@ on your PATH. The steps below use a throwaway password.
 
    curl -s http://127.0.0.1:8080/me -H 'Authorization: Bearer sr1_...'
    curl -s http://127.0.0.1:8081/admin/ready
+   # {"schema_version":9,"status":"ready"}
    ```
 
 7. Sweep retired sessions and old audit events periodically (cron, systemd
@@ -178,6 +180,64 @@ on your PATH. The steps below use a throwaway password.
    strongroom-admin prune
    # expired 0 sessions, deleted 0 sessions and 0 events (limit 10000 per class)
    ```
+
+## Imported accounts
+
+`strongroom-admin provision DOCUMENT [--apply]` imports one pre-hashed account
+and records its binding: `org_id`, `app_id`, `source` and `external_id`. It only
+ever creates. Replaying the same document answers `already-present` with the
+same receipt; a changed document is refused as a conflict.
+
+When the application that owns the account resets or changes its password, give
+Strongroom the new hash with `strongroom-admin replace-password DOCUMENT [--apply]`:
+
+```sh
+new_hash=$(htpasswd -nbBC 12 '' 'another horse battery' | tr -d ':\n')
+umask 077
+cat > new-password.toml <<EOF
+org_id = "00000000-0000-7000-8000-000000000001"
+app_id = "00000000-0000-7000-8000-000000000002"
+source = "quickstart"
+external_id = "user-1"
+password_hash = "$new_hash"
+EOF
+strongroom-admin replace-password new-password.toml          # dry-run: rolled back
+strongroom-admin replace-password new-password.toml --apply
+```
+
+- The account is found through the binding `provision` recorded, never by
+  identity or email; a binding that was never provisioned is refused.
+- The document follows the import's rules: a regular file with no group or
+  other permissions, at most 16 KiB, every key required and unknown keys
+  refused. The hash must pass the same checks as an import: bcrypt `$2a$`,
+  `$2b$` or `$2y$` at cost 4 to 12, or Argon2id at or above the current policy.
+- In one transaction it revokes the account's active password credential, adds
+  a new one holding the hash and records a `PasswordReplace` audit event that
+  names both credentials, never the hash. Without `--apply` it runs the same way
+  and rolls back.
+- Every session issued with the old credential stops authenticating at once,
+  because each session read and rotation requires its credential to be active.
+  Their rows stay until they expire and `prune` sweeps them.
+- The original import receipt is kept. Replaying the original `provision`
+  document afterwards still answers `already-present` with the original
+  `credential_id`, now the revoked one, and writes nothing: the old password
+  does not come back.
+
+It prints one line, never a hash, in the receipt's `key=uuid` format:
+
+| Output | Meaning |
+| --- | --- |
+| `would-replace: user_id=… identity_id=…` | Preview only; the new credential's ID would be provisional, so it is not shown |
+| `replaced: user_id=… identity_id=… credential_id=<new> revoked_credential_id=<old>` | Applied |
+| `unchanged: user_id=… identity_id=… credential_id=…` | The active credential already holds exactly this hash; nothing was written |
+
+A refusal (unknown binding, an account whose credential is not active, an
+invalid document or hash) exits non-zero with a message on stderr and nothing
+on stdout. `unchanged` compares stored hashes, so a retry right after an
+applied replacement is safe. A successful bcrypt login rewrites the stored hash
+as Argon2id, though: sending the same bcrypt hash again after the user has
+logged in replaces the credential again and ends their sessions. Send one
+replacement per password change.
 
 ## Configuration
 
@@ -352,8 +412,9 @@ suffix.
   token family is revoked and the answer is `401`. Concurrent rotation of one
   token therefore ends the family — callers must coordinate rotation. `/me`
   never revokes anything.
-- A session also ends when the credential it was issued for is revoked or its
-  identity is disabled, with no call to Strongroom needed.
+- A session also ends when the credential it was issued for is revoked (as
+  `strongroom-admin replace-password` does) or its identity is disabled, with no
+  call to Strongroom needed.
 - `POST` and `DELETE` require exactly one `X-Strongroom-Request: 1` header. It
   marks intent; it is not a secret.
 - Errors are `{"error": "<message>"}`: `400` malformed input, `401` invalid
@@ -376,12 +437,15 @@ or cookie.
 ## Not implemented
 
 - Registration and sign-up.
-- Password reset, change or recovery, and email confirmation. Strongroom sends no
-  mail.
+- Password reset or recovery flows, and email confirmation. Strongroom sends no
+  mail and has no self-service reset or change; when the application that owns
+  an imported account changes its password, an operator or adapter hands the
+  new hash over with `strongroom-admin replace-password`.
 - MFA. Imports with `mfa_required = true` are refused.
 - OAuth2, OpenID Connect, JWTs, SSO.
 - A remote admin API. Orgs and apps are created with SQL, accounts are imported
-  one at a time with `strongroom-admin provision`, and there is no endpoint to
+  one at a time with `strongroom-admin provision` (and their password hashes
+  replaced with `strongroom-admin replace-password`), and there is no endpoint to
   disable an account or revoke all of a user's sessions. Revoking a credential
   or disabling an identity in SQL does end its sessions.
 - A scheduler. `strongroom-admin prune` is a command; the daemon never prunes.

@@ -24,6 +24,8 @@ fn help_and_version_exit_cleanly_before_any_side_effect() {
         (public, &["--version"], env!("CARGO_PKG_VERSION")),
         (admin, &["--help"], "provision"),
         (admin, &["migrate", "--help"], "schema-owner"),
+        (admin, &["--help"], "replace-password"),
+        (admin, &["replace-password", "--help"], "--apply"),
         (admin, &["--version"], env!("CARGO_PKG_VERSION")),
     ] {
         let output = run(bin, args);
@@ -43,6 +45,8 @@ fn unknown_arguments_are_refused_with_status_2() {
         (admin, &[]),
         (admin, &["serve"]),
         (admin, &["provision"]),
+        (admin, &["replace-password"]),
+        (admin, &["replace-password", "input.toml", "--bogus"]),
     ] {
         let output = run(bin, args);
         assert_eq!(output.status.code(), Some(2), "{bin} {args:?}: {output:?}");

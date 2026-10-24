@@ -1,7 +1,7 @@
 use super::*;
 
 // Ruby bcrypt 3.1.22 fixture for "legacy-pässword".
-const LEGACY: &str = "$2a$04$jM0YqAwAWqfbqYRKh4gvG.jwpNuYHxS6OeC/BTT7FGjhk1NxjzfW6";
+pub const LEGACY: &str = "$2a$04$jM0YqAwAWqfbqYRKh4gvG.jwpNuYHxS6OeC/BTT7FGjhk1NxjzfW6";
 
 pub async fn attempt(
     pool: &PgPool,

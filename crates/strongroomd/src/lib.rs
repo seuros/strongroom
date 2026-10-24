@@ -22,7 +22,9 @@ use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 
 pub mod cli;
+mod document;
 mod provision;
+mod replace_password;
 
 /// Pool shutdown after the drain; connections still out by then are abandoned.
 const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -180,7 +182,8 @@ fn termination() -> std::io::Result<impl Future<Output = ()> + Send + 'static> {
 ///
 /// # Errors
 ///
-/// Fails on config, database, migration or provisioning errors, or tracing setup.
+/// Fails on config, database, migration, provisioning or password replacement
+/// errors, or tracing setup.
 pub async fn run_admin(cli: cli::Admin) -> anyhow::Result<()> {
     init_tracing()?;
     let config =
@@ -198,6 +201,9 @@ pub async fn run_admin(cli: cli::Admin) -> anyhow::Result<()> {
         }
         cli::AdminCommand::Provision(command) => {
             provision::run(&command.document, command.apply, &config).await
+        }
+        cli::AdminCommand::ReplacePassword(command) => {
+            replace_password::run(&command.document, command.apply, &config).await
         }
         cli::AdminCommand::Prune(command) => prune(&config, command.limit).await,
     }

@@ -1,5 +1,6 @@
 //! Real local CLI preview/apply/retry, using synthetic disposable data only.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -12,18 +13,21 @@ use tempfile::NamedTempFile;
 
 const CONFIG: &str = include_str!("fixtures/provision_config.toml");
 const IMPORT: &str = include_str!("fixtures/provision.toml");
+const REPLACEMENT: &str = include_str!("fixtures/replace_password.toml");
 const SCOPE: &str = include_str!("fixtures/provision_scope.sql");
 
-/// The kernel owns the original document; this crate ships a copy so its tests
+/// The kernel owns the original documents; this crate ships copies so its tests
 /// build from a packaged tarball. Skipped when only the package is present.
 #[test]
-fn the_import_copy_matches_the_kernel_fixture() {
-    let original =
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../strongroom-core/tests/fixtures/provision.toml");
-    let Ok(kernel) = std::fs::read_to_string(original) else {
-        return;
-    };
-    assert_eq!(kernel, IMPORT, "crates/strongroomd/tests/fixtures/provision.toml drifted");
+fn the_document_copies_match_the_kernel_fixtures() {
+    for (name, copy) in [("provision.toml", IMPORT), ("replace_password.toml", REPLACEMENT)] {
+        let original =
+            format!("{}/../strongroom-core/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let Ok(kernel) = std::fs::read_to_string(original) else {
+            return;
+        };
+        assert_eq!(kernel, copy, "crates/strongroomd/tests/fixtures/{name} drifted");
+    }
 }
 
 fn private_file(contents: &str) -> NamedTempFile {
@@ -32,14 +36,14 @@ fn private_file(contents: &str) -> NamedTempFile {
     file
 }
 
-fn cli(config: &Path, document: &Path, apply: bool) -> Output {
+fn cli(config: &Path, subcommand: &str, document: &Path, apply: bool) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_strongroom-admin"));
     command
         .env("STRONGROOM_CONFIG", config)
-        // A provisioning command must not even parse a listener configuration.
+        // An operator command must not even parse a listener configuration.
         .env("STRONGROOM_ADMIN_LISTEN", "must-not-be-used")
         .env("RUST_LOG", "off")
-        .arg("provision")
+        .arg(subcommand)
         .arg(document);
     if apply {
         command.arg("--apply");
@@ -47,12 +51,32 @@ fn cli(config: &Path, document: &Path, apply: bool) -> Output {
     command.output().expect("launch real CLI")
 }
 
+fn secret_free(text: &str) {
+    for secret in ["$2a$", "$argon2", "imported@example.test"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+}
+
 fn stdout(output: &Output) -> &str {
-    assert!(output.status.success(), "synthetic CLI command failed");
+    assert!(output.status.success(), "synthetic CLI command failed: {output:?}");
     let text = std::str::from_utf8(&output.stdout).expect("CLI text");
-    assert!(!text.contains("$2a$") && !text.contains("imported@example.test"));
+    secret_free(text);
     assert!(output.stderr.is_empty(), "success must not emit diagnostics");
     text.trim()
+}
+
+/// The diagnostic of a refused command, which must print no receipt.
+fn refused(output: &Output) -> &str {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "a refused command must not print a receipt");
+    let diagnostic = std::str::from_utf8(&output.stderr).expect("safe error");
+    secret_free(diagnostic);
+    diagnostic
+}
+
+/// `key=value` tokens of one receipt line.
+fn tokens(line: &str) -> BTreeMap<&str, &str> {
+    line.split(' ').map(|token| token.split_once('=').expect("key=value token")).collect()
 }
 
 async fn snapshot(pool: &PgPool) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
@@ -70,38 +94,109 @@ async fn snapshot(pool: &PgPool) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
 async fn exercise(pool: PgPool, config_text: String) {
     let config_file = private_file(&config_text);
     let document = private_file(IMPORT);
-    let preview = cli(config_file.path(), document.path(), false);
+    let preview = cli(config_file.path(), "provision", document.path(), false);
     assert_eq!(stdout(&preview), "dry-run: would-create; transaction rolled back");
     assert_eq!(snapshot(&pool).await, (0, 0, 0, 0, 0, 0, 0, 0));
 
-    let applied = cli(config_file.path(), document.path(), true);
+    let applied = cli(config_file.path(), "provision", document.path(), true);
     let ids = stdout(&applied).strip_prefix("created ").expect("created receipt");
     assert!(
         ids.contains("user_id=") && ids.contains("identity_id=") && ids.contains("credential_id=")
     );
     assert_eq!(snapshot(&pool).await, (1, 1, 1, 1, 1, 1, 1, 0));
 
-    let retry = cli(config_file.path(), document.path(), true);
+    let retry = cli(config_file.path(), "provision", document.path(), true);
     assert_eq!(stdout(&retry).strip_prefix("already-present ").expect("retry receipt"), ids);
-    let preview = cli(config_file.path(), document.path(), false);
+    let preview = cli(config_file.path(), "provision", document.path(), false);
     assert_eq!(stdout(&preview), "dry-run: already-present; transaction rolled back");
 
     let changed = private_file(&IMPORT.replace("user-42", "user-43"));
-    let denied = cli(config_file.path(), changed.path(), true);
-    assert!(!denied.status.success());
-    assert!(denied.stdout.is_empty(), "refused import must not print a receipt");
-    let diagnostic = std::str::from_utf8(&denied.stderr).expect("safe error");
-    assert!(diagnostic.contains("refusing to merge"));
-    assert!(!diagnostic.contains("$2a$") && !diagnostic.contains("imported@example.test"));
+    let denied = cli(config_file.path(), "provision", changed.path(), true);
+    assert!(refused(&denied).contains("refusing to merge"));
     assert_eq!(snapshot(&pool).await, (1, 1, 1, 1, 1, 1, 1, 0));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
-async fn postgres_cli_provision_preview_apply_and_retry() {
+async fn exercise_replacement(pool: PgPool, config_text: String) {
+    let config_file = private_file(&config_text);
+    let config = config_file.path();
+    let import = private_file(IMPORT);
+    let created = cli(config, "provision", import.path(), true);
+    let receipt_line = stdout(&created).strip_prefix("created ").expect("created receipt");
+    let receipt = tokens(receipt_line);
+    let (user, identity, original) =
+        (receipt["user_id"], receipt["identity_id"], receipt["credential_id"]);
+    let document = private_file(REPLACEMENT);
+    let imported = snapshot(&pool).await;
+
+    let preview = cli(config, "replace-password", document.path(), false);
+    assert_eq!(stdout(&preview), format!("would-replace: user_id={user} identity_id={identity}"));
+    assert_eq!(snapshot(&pool).await, imported, "a preview rolls back");
+
+    let applied = cli(config, "replace-password", document.path(), true);
+    let report_line = stdout(&applied).strip_prefix("replaced: ").expect("replaced report");
+    let report = tokens(report_line);
+    assert_eq!(
+        report.keys().copied().collect::<Vec<_>>(),
+        ["credential_id", "identity_id", "revoked_credential_id", "user_id"]
+    );
+    assert_eq!(
+        (report["user_id"], report["identity_id"], report["revoked_credential_id"]),
+        (user, identity, original)
+    );
+    let replacement = report["credential_id"];
+    assert_ne!(replacement, original);
+    assert_eq!(replacement.parse::<sqlx::types::Uuid>().expect("uuid").to_string(), replacement);
+    let (users, accounts, grants, identities, credentials, bindings, events, sessions) = imported;
+    let replaced =
+        (users, accounts, grants, identities, credentials + 1, bindings, events + 1, sessions);
+    assert_eq!(snapshot(&pool).await, replaced);
+
+    let unchanged =
+        format!("unchanged: user_id={user} identity_id={identity} credential_id={replacement}");
+    for apply in [true, false] {
+        let retry = cli(config, "replace-password", document.path(), apply);
+        assert_eq!(stdout(&retry), unchanged, "apply={apply}");
+    }
+    // The original import replays as already present, naming the credential it
+    // created (now revoked), and writes nothing.
+    let replay = cli(config, "provision", import.path(), true);
+    assert_eq!(
+        stdout(&replay),
+        format!("already-present user_id={user} identity_id={identity} credential_id={original}")
+    );
+    assert_eq!(snapshot(&pool).await, replaced);
+
+    let unknown = private_file(&REPLACEMENT.replace("user-42", "user-43"));
+    let denied = cli(config, "replace-password", unknown.path(), true);
+    assert!(refused(&denied).contains("no provisioning binding"), "{denied:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // A document that would replace the password back, were it ever read.
+        let exposed = private_file(&REPLACEMENT.replace(
+            "$2a$04$rIBiYCHOK6JVlpcC0UDRDuZ82BnD1p6V8uXxMg7KeIme1UV5MLlxi",
+            "$2a$04$jM0YqAwAWqfbqYRKh4gvG.jwpNuYHxS6OeC/BTT7FGjhk1NxjzfW6",
+        ));
+        exposed
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .expect("world-readable document");
+        let denied = cli(config, "replace-password", exposed.path(), true);
+        assert!(refused(&denied).contains("must not grant group or other permissions"));
+    }
+    assert_eq!(snapshot(&pool).await, replaced);
+}
+
+/// Runs `work` against a fresh migrated schema with the synthetic org/app,
+/// dropping the schema even when `work` panics.
+async fn in_disposable_schema<Work, Done>(label: &str, work: Work)
+where
+    Work: FnOnce(PgPool, String) -> Done + Send + 'static,
+    Done: Future<Output = ()> + Send + 'static,
+{
     let url = std::env::var("STRONGROOM_TEST_DATABASE_URL").expect("disposable DB URL");
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
-    let schema = format!("strongroom_cli_{}_{}", std::process::id(), nonce);
+    let schema = format!("strongroom_cli_{label}_{}_{nonce}", std::process::id());
     let config_text = CONFIG
         .replace("\"__DATABASE_URL__\"", &serde_json::to_string(&url).expect("escape URL"))
         .replace("__SCHEMA__", &schema);
@@ -111,7 +206,7 @@ async fn postgres_cli_provision_preview_apply_and_retry() {
     let work_pool = pool.clone();
     let result = tokio::spawn(async move {
         sqlx::raw_sql(SCOPE).execute(&work_pool).await.expect("synthetic org/app");
-        exercise(work_pool, config_text).await;
+        work(work_pool, config_text).await;
     })
     .await;
     sqlx::raw_sql(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
@@ -120,4 +215,16 @@ async fn postgres_cli_provision_preview_apply_and_retry() {
         .expect("drop disposable CLI schema");
     pool.close().await;
     result.expect("CLI smoke regression");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_cli_provision_preview_apply_and_retry() {
+    in_disposable_schema("provision", exercise).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_cli_replace_password_preview_apply_retry_and_refusals() {
+    in_disposable_schema("replace", exercise_replacement).await;
 }

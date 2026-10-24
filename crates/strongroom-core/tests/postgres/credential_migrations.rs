@@ -2,19 +2,7 @@ use super::*;
 
 async fn version_two(label: &str) -> (PgPool, SchemaName) {
     let (pool, schema) = database(label).await;
-    let upgrade = include_str!("../../migrations/002_session_access.sql")
-        .replace("{{schema}}", schema.as_str());
-    sqlx::raw_sql(AssertSqlSafe(format!(
-        "{}\n{upgrade}
-         CREATE TABLE {schema}._strongroom_migrations (
-             version bigint PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
-         );
-         INSERT INTO {schema}._strongroom_migrations (version) VALUES (1), (2)",
-        migrations::render_schema(&schema),
-    )))
-    .execute(&pool)
-    .await
-    .expect("version 2 deployment");
+    genuine_version(&pool, &schema, 2).await;
     seed(&pool).await;
     (pool, schema)
 }
@@ -29,7 +17,7 @@ async fn credential_upgrade_preserves_existing_hashes() {
         .expect("hash before migration");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 2, to: 8 }
+        MigrationOutcome::Upgraded { from: 2, to: 9 }
     );
     let after: String = sqlx::query_scalar("SELECT secret_hash FROM credentials")
         .fetch_one(&pool)

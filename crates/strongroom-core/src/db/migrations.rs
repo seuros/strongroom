@@ -18,7 +18,9 @@ const LOGIN_APP_LOCK_SQL: &str = include_str!("../../migrations/005_login_app_lo
 const PROVISIONING_SQL: &str = include_str!("../../migrations/006_provisioning.sql");
 const LOGIN_HARDENING_SQL: &str = include_str!("../../migrations/007_login_hardening.sql");
 const SESSION_BINDING_SQL: &str = include_str!("../../migrations/008_session_binding.sql");
-const UPGRADES: [(i64, &str); 7] = [
+const PASSWORD_REPLACEMENT_SQL: &str =
+    include_str!("../../migrations/009_password_replacement.sql");
+const UPGRADES: [(i64, &str); 8] = [
     (2, SESSION_ACCESS_SQL),
     (3, PASSWORD_CREDENTIALS_SQL),
     (4, SESSION_SECRETS_SQL),
@@ -26,6 +28,7 @@ const UPGRADES: [(i64, &str); 7] = [
     (6, PROVISIONING_SQL),
     (7, LOGIN_HARDENING_SQL),
     (8, SESSION_BINDING_SQL),
+    (9, PASSWORD_REPLACEMENT_SQL),
 ];
 const SCHEMA_PLACEHOLDER: &str = "{{schema}}";
 

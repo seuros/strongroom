@@ -3,4 +3,5 @@
 pub mod login;
 pub mod password;
 pub mod provision;
+pub mod replacement;
 pub mod session;

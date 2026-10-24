@@ -1,12 +1,11 @@
 use super::*;
-use std::fmt::Write;
 use strongroom_core::auth::provision::{
     ProvisionError, ProvisionReceipt, ProvisionRequest, provision_password,
 };
 
-const FIXTURE: &str = include_str!("../fixtures/provision.toml");
+pub const FIXTURE: &str = include_str!("../fixtures/provision.toml");
 
-async fn counts(pool: &PgPool) -> (i64, i64, i64, i64, i64, i64) {
+pub async fn counts(pool: &PgPool) -> (i64, i64, i64, i64, i64, i64) {
     sqlx::query_as(
         "SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM identities),
                 (SELECT count(*) FROM credentials), (SELECT count(*) FROM provisioning_bindings),
@@ -17,7 +16,7 @@ async fn counts(pool: &PgPool) -> (i64, i64, i64, i64, i64, i64) {
     .expect("non-secret snapshot")
 }
 
-async fn import(pool: &PgPool, document: &str, apply: bool) -> ProvisionReceipt {
+pub async fn import(pool: &PgPool, document: &str, apply: bool) -> ProvisionReceipt {
     let request = ProvisionRequest::from_toml(document).expect("request");
     provision_password(pool, &request, apply).await.expect("provision")
 }
@@ -218,27 +217,16 @@ async fn initial_inactive_states_are_preserved_and_receipts_prevent_resurrection
 #[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
 async fn version_six_upgrade_is_atomic_preserves_tokens_and_revokes_public_execution() {
     let (pool, schema) = database("provisionupgrade").await;
-    let mut sql = migrations::render_schema(&schema);
-    for migration in [
-        include_str!("../../migrations/002_session_access.sql"),
-        include_str!("../../migrations/003_password_credentials.sql"),
-        include_str!("../../migrations/004_session_secrets.sql"),
-        include_str!("../../migrations/005_login_app_lock.sql"),
-    ] {
-        sql.push_str(&migration.replace("{{schema}}", schema.as_str()));
-    }
-    write!(
-        sql,
-        "CREATE TABLE {schema}._strongroom_migrations (
-             version bigint PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
-         ); INSERT INTO {schema}._strongroom_migrations (version) VALUES (1),(2),(3),(4),(5);
-         CREATE FUNCTION {schema}.fail_v6() RETURNS trigger LANGUAGE plpgsql AS $$
+    genuine_version(&pool, &schema, 5).await;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE FUNCTION {schema}.fail_v6() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN RAISE EXCEPTION 'injected ledger failure'; END $$;
          CREATE TRIGGER fail_v6 BEFORE INSERT ON {schema}._strongroom_migrations
          FOR EACH ROW WHEN (NEW.version = 6) EXECUTE FUNCTION {schema}.fail_v6()"
-    )
-    .expect("fixture SQL");
-    sqlx::raw_sql(AssertSqlSafe(sql)).execute(&pool).await.expect("genuine version five");
+    )))
+    .execute(&pool)
+    .await
+    .expect("injected failure");
     seed(&pool).await;
     let token = preexisting_session(&pool).await;
     assert!(migrations::run(&pool, &schema).await.is_err());
@@ -255,7 +243,7 @@ async fn version_six_upgrade_is_atomic_preserves_tokens_and_revokes_public_execu
     .expect("remove injection");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 5, to: 8 }
+        MigrationOutcome::Upgraded { from: 5, to: 9 }
     );
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("repeat"),
@@ -266,16 +254,12 @@ async fn version_six_upgrade_is_atomic_preserves_tokens_and_revokes_public_execu
         load_session(&pool, &token).await,
         Err(Error::Auth(AuthError::SessionNotFound))
     );
-    let public_execute: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1 FROM pg_proc p,
-             LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) acl
-             WHERE p.oid = 'provision_password_identity(uuid,uuid,text,text,text,text,text,text,text,text,text,bytea)'::regprocedure
-               AND acl.grantee = 0 AND acl.privilege_type = 'EXECUTE')",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("function ACL");
-    assert!(!public_execute);
+    assert!(
+        !publicly_executable(
+            &pool,
+            "provision_password_identity(uuid,uuid,text,text,text,text,text,text,text,text,text,bytea)",
+        )
+        .await
+    );
     cleanup(&pool, &schema).await;
 }

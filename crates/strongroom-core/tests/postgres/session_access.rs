@@ -6,13 +6,10 @@ async fn prepared(label: &str) -> (PgPool, SchemaName, LoginResult) {
     (pool, schema, session)
 }
 
-async fn denied(pool: &PgPool, session: &LoginResult) {
+pub async fn denied(pool: &PgPool, token: &SessionToken) {
+    assert_matches!(load_session(pool, token).await, Err(Error::Auth(AuthError::SessionNotFound)));
     assert_matches!(
-        load_session(pool, &session.token).await,
-        Err(Error::Auth(AuthError::SessionNotFound))
-    );
-    assert_matches!(
-        rotate_session(pool, &session.token, sessions()).await.expect("rotation query"),
+        rotate_session(pool, token, sessions()).await.expect("rotation query"),
         Rotation::Denied
     );
 }
@@ -44,7 +41,7 @@ async fn current_access_is_checked_for_existing_sessions() {
     ];
     for (disable, restore) in cases {
         sqlx::query(disable).execute(&pool).await.expect("disable access");
-        denied(&pool, &session).await;
+        denied(&pool, &session.token).await;
         sqlx::query(restore).execute(&pool).await.expect("restore access");
         assert!(
             load_session(&pool, &session.token)
@@ -82,7 +79,7 @@ async fn app_and_session_must_belong_to_the_same_org() {
         .execute(&pool)
         .await
         .expect("mismatched session scope");
-    denied(&pool, &session).await;
+    denied(&pool, &session.token).await;
     cleanup(&pool, &schema).await;
 }
 

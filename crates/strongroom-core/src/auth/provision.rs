@@ -79,10 +79,29 @@ impl fmt::Debug for ProvisionRequest {
     }
 }
 
-fn secret_hash<'de, D: serde::Deserializer<'de>>(
+pub(super) fn secret_hash<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Zeroizing<String>, D::Error> {
     String::deserialize(deserializer).map(Zeroizing::new)
+}
+
+/// The binding key every operator document names: an org/app scope plus the
+/// importer's source and external ID.
+pub(super) fn valid_binding(org_id: Uuid, app_id: Uuid, source: &str, external_id: &str) -> bool {
+    !org_id.is_nil() && !app_id.is_nil() && identifier(source, 64) && text(external_id, 256)
+}
+
+fn identifier(value: &str, maximum: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= maximum
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn text(value: &str, maximum: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= maximum
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
 }
 
 impl ProvisionRequest {
@@ -107,22 +126,8 @@ impl ProvisionRequest {
     }
 
     fn validate(&self) -> Result<(), ProvisionError> {
-        let identifier = |value: &str, maximum| {
-            !value.is_empty()
-                && value.len() <= maximum
-                && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        };
-        let text = |value: &str, maximum| {
-            !value.is_empty()
-                && value.len() <= maximum
-                && value.trim() == value
-                && !value.chars().any(char::is_control)
-        };
-        if self.org_id.is_nil()
-            || self.app_id.is_nil()
-            || !identifier(&self.source, 64)
+        if !valid_binding(self.org_id, self.app_id, &self.source, &self.external_id)
             || !identifier(&self.identity_kind, 64)
-            || !text(&self.external_id, 256)
             || !text(&self.identity, 1024)
             || self.account_state.parse::<AccountState>().is_err()
             || self.grant_state.parse::<AppGrantState>().is_err()
@@ -175,7 +180,8 @@ impl ProvisionRequest {
 /// Imports one new, identity-bound password principal into an existing org/app.
 ///
 /// Caller must be a trusted database operator. No email linking, state updates,
-/// password resets, new org/app creation, MFA import or public registration.
+/// password resets, new org/app creation, MFA import or public registration; a
+/// changed hash goes through [`replace_password`](super::replacement::replace_password).
 /// `commit = false` executes the same constraints/audit path, then rolls it back.
 /// It does not migrate the schema; dry-run must not apply DDL as a side effect.
 ///

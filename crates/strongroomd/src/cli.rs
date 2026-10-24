@@ -43,6 +43,7 @@ pub struct Admin {
 pub enum AdminCommand {
     Migrate(Migrate),
     Provision(Provision),
+    ReplacePassword(ReplacePassword),
     Prune(Prune),
 }
 
@@ -74,6 +75,23 @@ pub struct Provision {
     #[usage(arg, value_name = "DOCUMENT")]
     pub document: PathBuf,
     /// Commit the import instead of rolling it back
+    #[usage(long)]
+    pub apply: bool,
+}
+
+/// Replace an imported account's password hash from an owner-only document.
+///
+/// The account is found through the binding `provision` recorded, never by
+/// identity. Its active password credential is revoked, which ends the sessions
+/// it issued, and a new one holds the hash. Previews and rolls back unless
+/// `--apply` is given.
+#[derive(Args, Debug)]
+#[usage(effect = "write", args_override_self = false)]
+pub struct ReplacePassword {
+    /// Replacement document (TOML, mode 0600)
+    #[usage(arg, value_name = "DOCUMENT")]
+    pub document: PathBuf,
+    /// Commit the replacement instead of rolling it back
     #[usage(long)]
     pub apply: bool,
 }

@@ -74,6 +74,33 @@ fn provisioning_upgrade_is_scoped_and_not_publicly_executable() {
 }
 
 #[test]
+fn password_replacement_upgrade_is_scoped_private_and_locks_in_login_order() {
+    let sql = PASSWORD_REPLACEMENT_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
+    assert!(!sql.contains("{{"));
+    assert!(!sql.contains("strongroom."));
+    for name in [
+        "another_project.replace_provisioned_password",
+        "another_project.provisioning_bindings",
+        "another_project.users",
+        "another_project.credentials",
+        "another_project.events",
+    ] {
+        assert!(sql.contains(name), "{name}");
+    }
+    assert!(sql.contains("REVOKE ALL ON FUNCTION"));
+    assert!(sql.contains("FROM PUBLIC"));
+    // The import's advisory key, so an import and a replacement of one binding
+    // serialize instead of the replacement missing an in-flight receipt.
+    let key = "jsonb_build_array('strongroom:provision:v1', p_org, p_app, p_source, p_external)";
+    assert!(PROVISIONING_SQL.contains(key) && sql.contains(key));
+    // The user row first, alone, then the credential: login_context's order.
+    let user = sql.find("FOR UPDATE OF u;").expect("user lock");
+    let credential = sql.find("FOR UPDATE OF c;").expect("credential lock");
+    assert!(user < credential);
+    assert!(SESSION_BINDING_SQL.contains("FOR UPDATE OF u;\nIF NOT FOUND"));
+}
+
+#[test]
 fn login_app_lock_upgrade_is_scoped_and_preserves_scope_serialization() {
     let sql = LOGIN_APP_LOCK_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
     assert!(!sql.contains("{{"));

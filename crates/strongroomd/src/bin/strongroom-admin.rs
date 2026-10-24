@@ -1,4 +1,5 @@
-//! `strongroom-admin`: trusted local operator commands (migrations, provisioning).
+//! `strongroom-admin`: trusted local operator commands (migrations, provisioning,
+//! password replacement, pruning).
 
 use strongroomd::cli::Admin;
 

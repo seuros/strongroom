@@ -34,7 +34,8 @@ In scope:
 
 - `strongroom-core`, `strongroom-http`, `strongroom` and `strongroomd` (the `strongroomd` and
   `strongroom-admin` binaries): credential verification, session tokens, cookies,
-  browser/origin policy, login admission, schema migrations and provisioning;
+  browser/origin policy, login admission, schema migrations, provisioning and
+  password replacement;
 - the `strongroom-rails` gem: its HTTP client, cookie handling, Rails helpers,
   resolver and Warden strategy;
 - the `strongroomd` gem: its platform gems and the launcher's manifest and
