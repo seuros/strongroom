@@ -440,6 +440,7 @@ impl Config {
         self.login_limits.validate()?;
         self.registration_limits.validate()?;
         self.verification_issue_limits.validate()?;
+        self.verify_limits.validate()?;
         self.rotation_limits.validate()?;
         self.recovery_issue_limits.validate()?;
         self.recovery_limits.validate()?;

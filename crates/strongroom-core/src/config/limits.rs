@@ -384,6 +384,14 @@ impl RecoveryIssueLimits {
     }
 }
 
+impl VerifyLimits {
+    pub(super) fn validate(&self) -> Result<(), ConfigError> {
+        let global = [self.global_burst, self.global_attempts, self.global_period_seconds];
+        let (period, keys) = (self.client_period_seconds, self.client_keys_per_shard);
+        keyed("verify_limits", CLIENT_STORE, global, period, keys)
+    }
+}
+
 impl RecoveryLimits {
     pub(super) fn validate(&self) -> Result<(), ConfigError> {
         let global = [self.global_burst, self.global_attempts, self.global_period_seconds];

@@ -390,7 +390,7 @@ public routes' per process.
 | | `identity_period_seconds` / `identity_burst` / `identity_keys_per_shard` | `60` / `3` / `256` | Per identity, as stored (case and spacing variants share it) |
 | `verification_issue_limits` | `global_attempts` / `global_period_seconds` / `global_burst` | `2` / `1` / `20` | Router-wide |
 | | `user_period_seconds` / `user_burst` / `user_keys_per_shard` | `600` / `3` / `512` | Per user: no mail-bombing an address |
-| `verify_limits` | `client_attempts` / `client_period_seconds` / `client_burst` / `client_keys_per_shard` | `1` / `1` / `10` / `1024` | Link confirmations, per client (IPv6 by /64, `trusted_proxies` honoured) |
+| `verify_limits` | `client_attempts` / `client_period_seconds` / `client_burst` / `client_keys_per_shard` | `1` / `1` / `10` / `1024` | Link confirmations, per client (IPv6 by /64, `trusted_proxies` honoured); the client store follows the capacity rule against the breaker |
 | | `global_attempts` / `global_period_seconds` / `global_burst` | `20` / `1` / `40` | Router-wide |
 | `recovery_issue_limits` | `global_attempts` / `global_period_seconds` / `global_burst` | `2` / `1` / `20` | Router-wide, charged before the body |
 | | `identity_period_seconds` / `identity_burst` / `identity_keys_per_shard` | `600` / `3` / `512` | Per address as stored, whether or not it has an account: no mail-bombing it |

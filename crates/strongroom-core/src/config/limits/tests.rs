@@ -98,6 +98,9 @@ fn keyed_stores_must_outlast_what_the_global_breaker_admits() {
         // Defaults: 4 x (20 + 5 x 60) = 1280 <= 8192; at 64 keys, 1024.
         ("password_change_limits", "", true),
         ("password_change_limits", "user_keys_per_shard = 64", false),
+        // Defaults: 4 x (40 + 20 x 1) = 240 <= 16384; one key per shard holds 4.
+        ("verify_limits", "", true),
+        ("verify_limits", "client_keys_per_shard = 1", false),
         // Client stores against their breaker: 4 x (20 + 5 x 1) = 100 <= 16384.
         ("recovery_limits", "", true),
         ("recovery_limits", "client_keys_per_shard = 1", false),
