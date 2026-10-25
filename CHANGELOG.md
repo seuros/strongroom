@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/seuros/strongroom/compare/v0.2.0...v0.3.0) (2026-10-25)
+
+
+### Features
+
+* add password recovery links and self-service password change ([b4f9160](https://github.com/seuros/strongroom/commit/b4f9160b352fb0122086c57a56c701ddb29b461a))
+
+
+### Bug Fixes
+
+* refuse a verify_limits client store too small for what its breaker admits ([1f2eb11](https://github.com/seuros/strongroom/commit/1f2eb116282ec25791700ec94543ac1b2556bf11))
+
 ## [0.2.0](https://github.com/seuros/strongroom/compare/v0.1.1...v0.2.0) (2026-10-25)
 
 
