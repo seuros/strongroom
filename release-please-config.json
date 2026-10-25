@@ -6,7 +6,9 @@
       "include-component-in-tag": false,
       "initial-version": "0.1.0",
       "bump-minor-pre-major": true,
-      "exclude-paths": ["gems/strongroom-rails"],
+      "exclude-paths": [
+        "gems/strongroom-rails"
+      ],
       "extra-files": [
         {
           "type": "generic",
@@ -19,13 +21,18 @@
       ]
     },
     "gems/strongroom-rails": {
-      "release-type": "ruby",
+      "release-type": "simple",
       "package-name": "strongroom-rails",
       "component": "strongroom-rails",
       "tag-separator": "-",
-      "version-file": "lib/strongroom/rails/version.rb",
       "initial-version": "0.1.0",
-      "bump-minor-pre-major": true
+      "bump-minor-pre-major": true,
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "lib/strongroom/rails/version.rb"
+        }
+      ]
     }
   }
 }

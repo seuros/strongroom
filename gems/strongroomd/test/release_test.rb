@@ -108,6 +108,14 @@ class ReleaseTest < Minitest::Test
     assert_equal false, root.fetch("include-component-in-tag"), "root tags stay v<version>"
     assert_empty root.slice("package-name", "component"), "the root must have no component"
     assert_equal "strongroom-rails", rails.fetch("component"), "gem tags stay strongroom-rails-v<version>"
+    # release-please's ruby strategy hard-codes a "/" separator (strongroom-rails/v0.2.0), so the
+    # gem releases as `simple`: version.txt plus the version.rb marker, and a "-" separator.
+    assert_equal "simple", rails.fetch("release-type")
+    assert_equal "-", rails.fetch("tag-separator")
+    assert_includes rails.fetch("extra-files"), {"type" => "generic", "path" => "lib/strongroom/rails/version.rb"}
+    rails_root = File.expand_path("../../strongroom-rails", __dir__)
+    version = File.read(File.join(rails_root, "lib/strongroom/rails/version.rb"))[/VERSION = "([^"]+)"/, 1]
+    assert_equal version, File.read(File.join(rails_root, "version.txt")).strip, "version.txt and version.rb agree"
     refute config.fetch("separate-pull-requests", false), "both trains share one release PR"
   end
 
