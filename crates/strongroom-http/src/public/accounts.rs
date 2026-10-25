@@ -1,9 +1,10 @@
 //! Fixed namespace routes and trusted scope selection. Adapter tables never
-//! reach SQL; registration policy does not install a registration endpoint.
+//! reach SQL. A registering namespace gets its link confirmation route here;
+//! registration itself is served on the service listener only.
 
 use rama::http::header::InvalidHeaderValue;
 use strongroom_core::auth::session::SessionScope;
-use strongroom_core::config::Config;
+use strongroom_core::config::{Config, UnverifiedGrace};
 
 use super::{ApiError, LoginBody, SessionCookie};
 use serde::Deserialize;
@@ -18,6 +19,8 @@ pub(super) struct Account {
     prefix: Box<str>,
     pub scope: Option<SessionScope>,
     pub cookie: SessionCookie,
+    /// Serves `POST {prefix}/verify`.
+    pub registers: bool,
 }
 
 impl Account {
@@ -28,13 +31,24 @@ impl Account {
     pub fn prefix(&self) -> &str {
         &self.prefix
     }
+
+    /// The namespace's grace for unverified identities; none when unscoped.
+    pub fn grace(&self) -> UnverifiedGrace {
+        self.scope.map_or(UnverifiedGrace::NONE, |scope| scope.unverified_grace)
+    }
 }
 
 /// Without named accounts, one unscoped set; otherwise only namespaced sets.
 pub(super) fn configure(config: &Config) -> Result<Box<[Account]>, InvalidHeaderValue> {
     if config.accounts.is_empty() {
         let cookie = SessionCookie::new(&config.cookies)?;
-        return Ok(Box::new([Account { name: "".into(), prefix: "".into(), scope: None, cookie }]));
+        return Ok(Box::new([Account {
+            name: "".into(),
+            prefix: "".into(),
+            scope: None,
+            cookie,
+            registers: false,
+        }]));
     }
     config
         .accounts
@@ -47,6 +61,7 @@ pub(super) fn configure(config: &Config) -> Result<Box<[Account]>, InvalidHeader
                 prefix: format!("/accounts/{name}").into(),
                 scope: Some(account.scope()),
                 cookie: SessionCookie::new(&cookies)?,
+                registers: account.register,
             })
         })
         .collect()

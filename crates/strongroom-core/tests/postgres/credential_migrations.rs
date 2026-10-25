@@ -17,7 +17,7 @@ async fn credential_upgrade_preserves_existing_hashes() {
         .expect("hash before migration");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 2, to: 9 }
+        MigrationOutcome::Upgraded { from: 2, to: 10 }
     );
     let after: String = sqlx::query_scalar("SELECT secret_hash FROM credentials")
         .fetch_one(&pool)

@@ -7,6 +7,30 @@ module Strongroom
   class Unauthorized < Error; end
   class ProtocolError < Error; end
   class Unavailable < Error; end
+  class NotFound < Error; end
+
+  # The service API refused a request that conflicts with stored state.
+  class Conflict < Error; end
+  class IdentityTaken < Conflict; end
+  class BindingConflict < Conflict; end
+  class AlreadyVerified < Conflict; end
+  class IdentityDisabled < Conflict; end
+
+  # The feed cursor names a point the kernel's database has not reached (it was
+  # restored, failed over or copied): drop the cursor and read from the start.
+  class CursorAhead < Conflict; end
+
+  # A new password the kernel's policy refuses; `reason` is `too_short`,
+  # `too_long` or `invalid`. The password itself is never kept.
+  class InvalidPassword < InvalidRequest
+    REASONS = %w[too_short too_long invalid].freeze
+    attr_reader :reason
+
+    def initialize(reason:)
+      @reason = reason
+      super("password refused: #{reason}")
+    end
+  end
 
   class RateLimited < Error
     attr_reader :retry_after

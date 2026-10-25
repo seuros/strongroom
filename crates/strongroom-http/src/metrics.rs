@@ -1,64 +1,163 @@
 //! Process-local counters, rendered in the Prometheus text format on the admin
-//! listener. Counters only: never identities, addresses or credentials.
+//! listener. Counters only: never identities, addresses, tokens or credentials.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// How one login attempt ended. Logged and counted, never shown to clients
-/// beyond the generic status they already receive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoginOutcome {
-    Success,
-    /// Unknown identity, wrong password or inactive access.
-    Refused,
-    /// Malformed, oversized or slow body.
-    Invalid,
-    /// Browser policy (origin or intent header).
-    Forbidden,
-    ThrottledClient,
-    ThrottledGlobal,
-    ThrottledIdentity,
-    /// No reader or worker slot.
-    Busy,
-    /// Database wait deadline (pool, lock or statement).
-    Unavailable,
-    Error,
+/// One labelled counter family: a closed set of outcomes.
+pub trait Outcome: Copy + 'static {
+    const ALL: &'static [Self];
+    /// Metric name and help text.
+    const FAMILY: (&'static str, &'static str);
+
+    fn label(self) -> &'static str;
 }
 
-impl LoginOutcome {
-    const ALL: [Self; 10] = [
-        Self::Success,
-        Self::Refused,
-        Self::Invalid,
-        Self::Forbidden,
-        Self::ThrottledClient,
-        Self::ThrottledGlobal,
-        Self::ThrottledIdentity,
-        Self::Busy,
-        Self::Unavailable,
-        Self::Error,
-    ];
+/// Declares an outcome enum with its labels and its counter family.
+macro_rules! outcomes {
+    (
+        $(#[$meta:meta])*
+        $name:ident: $metric:literal, $help:literal {
+            $($(#[$variant_meta:meta])* $variant:ident => $label:literal,)+
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name {
+            $($(#[$variant_meta])* $variant,)+
+        }
 
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Success => "success",
-            Self::Refused => "refused",
-            Self::Invalid => "invalid",
-            Self::Forbidden => "forbidden",
-            Self::ThrottledClient => "throttled_client",
-            Self::ThrottledGlobal => "throttled_global",
-            Self::ThrottledIdentity => "throttled_identity",
-            Self::Busy => "busy",
-            Self::Unavailable => "unavailable",
-            Self::Error => "error",
+        impl Outcome for $name {
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+            const FAMILY: (&'static str, &'static str) = ($metric, $help);
+
+            fn label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+    };
+}
+
+outcomes! {
+    /// How one login attempt ended. Logged and counted, never shown to clients
+    /// beyond the generic status they already receive.
+    LoginOutcome: "strongroom_login_total", "Login attempts by outcome." {
+        Success => "success",
+        /// Unknown identity, wrong password or inactive access.
+        Refused => "refused",
+        /// Malformed, oversized or slow body.
+        Invalid => "invalid",
+        /// Browser policy (origin or intent header).
+        Forbidden => "forbidden",
+        ThrottledClient => "throttled_client",
+        ThrottledGlobal => "throttled_global",
+        ThrottledIdentity => "throttled_identity",
+        /// No reader or worker slot.
+        Busy => "busy",
+        /// Database wait deadline (pool, lock or statement).
+        Unavailable => "unavailable",
+        Error => "error",
+    }
+}
+
+outcomes! {
+    /// How one service registration ended.
+    RegistrationOutcome: "strongroom_registration_total", "Service registrations by outcome." {
+        Created => "created",
+        /// An exact replay answered with its receipt.
+        Replayed => "replayed",
+        /// A binding conflict, a taken identity, or a refused password or field.
+        Refused => "refused",
+        /// Service key or browser policy.
+        Unauthorized => "unauthorized",
+        Throttled => "throttled",
+        Busy => "busy",
+        Error => "error",
+    }
+}
+
+outcomes! {
+    /// How one request for a verification link ended.
+    IssueOutcome: "strongroom_verification_issue_total", "Verification links requested, by outcome." {
+        Issued => "issued",
+        /// Unknown user, or already verified.
+        Refused => "refused",
+        Unauthorized => "unauthorized",
+        Throttled => "throttled",
+        Error => "error",
+    }
+}
+
+outcomes! {
+    /// How one cancelled registration ended.
+    CancelOutcome: "strongroom_registration_cancel_total", "Registration cancellations by outcome." {
+        Cancelled => "cancelled",
+        /// Unknown external ID, verified or disabled identity.
+        Refused => "refused",
+        Unauthorized => "unauthorized",
+        /// A session mid-rotation, or a database wait deadline: retry.
+        Busy => "busy",
+        Error => "error",
+    }
+}
+
+outcomes! {
+    /// How one verification link confirmation ended.
+    VerifyOutcome: "strongroom_verify_total", "Verification links confirmed, by outcome." {
+        Verified => "verified",
+        /// Consumed before (a second click), identity verified.
+        AlreadyVerified => "already_verified",
+        Expired => "expired",
+        Invalid => "invalid",
+        /// Not JSON, unknown fields, or oversized.
+        Malformed => "malformed",
+        /// Browser policy (origin or intent header).
+        Forbidden => "forbidden",
+        Throttled => "throttled",
+        /// Database wait deadline (pool, lock or statement).
+        Unavailable => "unavailable",
+        Error => "error",
+    }
+}
+
+/// Counters for one [`Outcome`] family, indexed by declaration order.
+#[derive(Debug)]
+struct Counters<const N: usize>([AtomicU64; N]);
+
+impl<const N: usize> Default for Counters<N> {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| AtomicU64::new(0)))
+    }
+}
+
+impl<const N: usize> Counters<N> {
+    fn add<O: Outcome + PartialEq>(&self, outcome: O) {
+        if let Some(index) = O::ALL.iter().position(|known| *known == outcome) {
+            self.0[index].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn render<O: Outcome>(&self, out: &mut String) {
+        let (name, help) = O::FAMILY;
+        writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter")
+            .expect("formatting into a String cannot fail");
+        for (outcome, count) in O::ALL.iter().zip(&self.0) {
+            let count = count.load(Ordering::Relaxed);
+            writeln!(out, "{name}{{outcome=\"{}\"}} {count}", outcome.label())
+                .expect("formatting into a String cannot fail");
         }
     }
 }
 
 #[derive(Debug, Default)]
 pub struct Metrics {
-    logins: [AtomicU64; LoginOutcome::ALL.len()],
+    logins: Counters<{ LoginOutcome::ALL.len() }>,
+    registrations: Counters<{ RegistrationOutcome::ALL.len() }>,
+    issues: Counters<{ IssueOutcome::ALL.len() }>,
+    cancels: Counters<{ CancelOutcome::ALL.len() }>,
+    verifies: Counters<{ VerifyOutcome::ALL.len() }>,
     sessions_busy: AtomicU64,
     rotations_throttled: AtomicU64,
     connections_refused: AtomicU64,
@@ -67,7 +166,23 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn login(&self, outcome: LoginOutcome) {
-        self.logins[outcome as usize].fetch_add(1, Ordering::Relaxed);
+        self.logins.add(outcome);
+    }
+
+    pub fn registration(&self, outcome: RegistrationOutcome) {
+        self.registrations.add(outcome);
+    }
+
+    pub fn issue(&self, outcome: IssueOutcome) {
+        self.issues.add(outcome);
+    }
+
+    pub fn cancel(&self, outcome: CancelOutcome) {
+        self.cancels.add(outcome);
+    }
+
+    pub fn verify(&self, outcome: VerifyOutcome) {
+        self.verifies.add(outcome);
     }
 
     pub fn session_busy(&self) {
@@ -89,15 +204,12 @@ impl Metrics {
     /// Prometheus text exposition format 0.0.4.
     #[must_use]
     pub fn render(&self) -> String {
-        let mut out = String::with_capacity(1024);
-        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        out.push_str("# HELP strongroom_login_total Login attempts by outcome.\n");
-        out.push_str("# TYPE strongroom_login_total counter\n");
-        for outcome in LoginOutcome::ALL {
-            let count = load(&self.logins[outcome as usize]);
-            writeln!(out, "strongroom_login_total{{outcome=\"{}\"}} {count}", outcome.label())
-                .expect("formatting into a String cannot fail");
-        }
+        let mut out = String::with_capacity(2048);
+        self.logins.render::<LoginOutcome>(&mut out);
+        self.registrations.render::<RegistrationOutcome>(&mut out);
+        self.issues.render::<IssueOutcome>(&mut out);
+        self.cancels.render::<CancelOutcome>(&mut out);
+        self.verifies.render::<VerifyOutcome>(&mut out);
         for (name, help, counter) in [
             (
                 "strongroom_session_busy_total",
@@ -120,7 +232,8 @@ impl Metrics {
                 &self.request_timeouts,
             ),
         ] {
-            writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}", load(counter))
+            let count = counter.load(Ordering::Relaxed);
+            writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {count}")
                 .expect("formatting into a String cannot fail");
         }
         out

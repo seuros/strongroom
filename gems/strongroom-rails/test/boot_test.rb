@@ -79,7 +79,8 @@ class BootValidationTest < Minitest::Test
      {table: "admin_users"} => /SyntheticUser.table_name is "users", not "admin_users"/,
      {resolve: nil} => /resolve must be callable/,
      {eligible: :yes} => /eligible must be callable/,
-     {register: "false"} => /register must be true or false/}.each do |override, message|
+     {register: "false"} => /register must be true or false/,
+     {register: true} => /register: true needs a client with service_endpoint: and service_key:/}.each do |override, message|
       error = assert_raises(Strongroom::ConfigurationError) { Strongroom::Rails::Account.new(**valid, **override) }
       assert_match message, error.message
     end

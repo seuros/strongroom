@@ -66,7 +66,10 @@ class RealBackendClientTest < Minitest::Test
     transport = Strongroom::NetHTTPTransport.new(endpoint: REAL_BACKEND.fetch("endpoint"))
     assert_equal 403, transport.call(:post, "/accounts/users/auth/login", headers: {}).status
     assert_equal 404, transport.call(:post, "/accounts/users/auth/register",
-      headers: {"X-Strongroom-Request" => "1"}).status, "register=true must not create a route"
+      headers: {"X-Strongroom-Request" => "1"}).status, "the public listener has no registration route"
+    assert_equal 404, transport.call(:post, "/accounts/users/service/registrations",
+      headers: {"X-Strongroom-Service-Key" => REAL_BACKEND.fetch("service_key")}).status,
+      "the service API never answers on the public listener"
   end
 
   def test_login_and_me_report_the_same_stored_microsecond_expiry
@@ -106,6 +109,91 @@ class RealBackendClientTest < Minitest::Test
     issued = backend_login(users, "users")
     assert_equal account_data("users").fetch("user_id"), issued.session.user_id
     assert_nil users.logout(token: issued.token)
+  end
+end
+
+class RealBackendRegistrationTest < Minitest::Test
+  include RealBackendFixture
+
+  IDENTITY = "registered@example.test"
+  PASSWORD = "correct horse battery"
+
+  def service_client
+    data = account_data("users")
+    Strongroom::Client.new(endpoint: REAL_BACKEND.fetch("endpoint"), issuer: "urn:strongroom:integration",
+      namespace: "users", org_id: data.fetch("org_id"), app_id: data.fetch("app_id"),
+      service_endpoint: REAL_BACKEND.fetch("service_endpoint"), service_key: REAL_BACKEND.fetch("service_key"))
+  end
+
+  def test_register_verify_by_link_then_log_in_with_a_verified_identity
+    users = service_client
+    created = users.register(external_id: "rails-7", identity: IDENTITY, password: PASSWORD)
+    assert created.created
+    assert_equal "Unverified", created.identity_state
+    replay = users.register(external_id: "rails-7", identity: " Registered@Example.TEST", password: "another password")
+    assert_equal created.with(created: false), replay, "a replay returns the receipt and changes nothing"
+    assert_raises(Strongroom::BindingConflict) { users.register(external_id: "rails-7", identity: "other@example.test", password: PASSWORD) }
+    assert_raises(Strongroom::IdentityTaken) { users.register(external_id: "rails-8", identity: IDENTITY, password: PASSWORD) }
+    weak = assert_raises(Strongroom::InvalidPassword) { users.register(external_id: "rails-9", identity: "weak@example.test", password: "weak") }
+    assert_equal "too_short", weak.reason
+
+    # No grace: refused like a wrong password until the link is confirmed.
+    assert_raises(Strongroom::Unauthorized) { users.login(identity: IDENTITY, password: PASSWORD) }
+    link = users.issue_verification(user_id: created.user_id)
+    refute_includes link.inspect, link.token.reveal
+    assert_raises(Strongroom::NotFound) { users.issue_verification(user_id: SecureRandom.uuid) }
+    transport = Strongroom::NetHTTPTransport.new(endpoint: REAL_BACKEND.fetch("endpoint"))
+    # A mail scanner following the mailed link never reaches a verifying route.
+    assert_equal 404, transport.call(:get, "/accounts/users/verify/#{link.token.reveal}", headers: {}).status
+    confirm = ->(token, intent: true) {
+      headers = {"Content-Type" => "application/json"}
+      headers["X-Strongroom-Request"] = "1" if intent
+      transport.call(:post, "/accounts/users/verify", headers: headers, body: JSON.generate(token: token))
+    }
+    assert_equal 403, confirm.(link.token.reveal, intent: false).status
+    %w[verified already_verified].each do |status|
+      # The person's click on the application's page, then a second click.
+      confirmed = confirm.(link.token.reveal)
+      assert_equal [200, {"status" => status}], [confirmed.status, JSON.parse(confirmed.body)]
+    end
+    refused = confirm.("srv1_#{"A" * 43}")
+    assert_equal [400, {"error" => "invalid_token", "reason" => "invalid"}], [refused.status, JSON.parse(refused.body)]
+    assert_raises(Strongroom::AlreadyVerified) { users.issue_verification(user_id: created.user_id) }
+    assert_raises(Strongroom::AlreadyVerified) { users.cancel_registration(external_id: "rails-7") }
+
+    issued = users.login(identity: IDENTITY, password: PASSWORD)
+    assert_equal created.user_id, issued.session.user_id
+    assert issued.session.identity_verified
+    assert users.session(token: issued.token).identity_verified
+    assert_nil users.logout(token: issued.token)
+
+    # The feed waits for every older transaction on the server to finish; on a
+    # shared server that can take a moment, never an event.
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 20
+    feed = mine = nil
+    loop do
+      feed = users.events(limit: 500)
+      mine = feed.events.select { it.user_id == created.user_id }.map(&:type)
+      break if mine.include?("Revoke") || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      sleep 0.05
+    end
+    assert_equal %w[Register VerificationIssue IdentityVerify Revoke], mine
+    assert feed.events.all? { it.meta.is_a?(Hash) }
+    refute_includes feed.inspect, link.token.reveal
+    drained = users.events(after: feed.next)
+    assert_equal [[], nil], [drained.events, drained.next]
+    assert_kind_of Time, drained.oldest_at
+  end
+
+  def test_a_squatted_address_is_cancelled_and_registered_again
+    users = service_client
+    squat = users.register(external_id: "rails-squat", identity: "squatted@example.test", password: PASSWORD)
+    assert_nil users.cancel_registration(external_id: "rails-squat")
+    assert_raises(Strongroom::NotFound) { users.cancel_registration(external_id: "rails-squat") }
+    owned = users.register(external_id: "rails-owner", identity: "squatted@example.test", password: PASSWORD)
+    assert owned.created
+    refute_equal squat.user_id, owned.user_id
+    assert_nil users.cancel_registration(external_id: "rails-owner")
   end
 end
 

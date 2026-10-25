@@ -1,9 +1,11 @@
 //! Rama HTTP adapter for the Strongroom kernel.
 //!
-//! Two routers: [`public`] (`/auth/*`, `/me`) and [`admin`] (health). Both are
-//! served over HTTP/1.1 with the same transport limits: a connection cap, a
-//! header/idle timeout and a whole-request deadline. Serving stops accepting on
-//! the shutdown signal; the [`Shutdown`] then waits for open connections.
+//! Three routers: [`public`] (`/auth/*`, `/me`, verification links),
+//! [`service`] (registration, verification issuing and the event feed, for the
+//! application's server) and [`admin`] (health). All are served over HTTP/1.1
+//! with the same transport limits: a connection cap, a header/idle timeout and
+//! a whole-request deadline. Serving stops accepting on the shutdown signal;
+//! the [`Shutdown`] then waits for open connections.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -28,6 +30,7 @@ pub use rama::graceful::{Shutdown, ShutdownGuard};
 pub mod admin;
 pub mod metrics;
 pub mod public;
+pub mod service;
 
 #[cfg(test)]
 mod test_support;

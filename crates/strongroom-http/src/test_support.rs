@@ -7,6 +7,7 @@ use rama::Service;
 use rama::bytes::Bytes;
 use rama::extensions::ExtensionsRef as _;
 use rama::http::body::util::BodyExt;
+use rama::http::body::{Frame, StreamingBody};
 use rama::http::{Body, HeaderMap, Method, Request, Response, StatusCode};
 use rama::net::address::SocketAddress;
 use rama::net::stream::SocketInfo;
@@ -75,4 +76,64 @@ pub fn closed_pool() -> PgPool {
     PgPoolOptions::new()
         .acquire_timeout(std::time::Duration::from_millis(200))
         .connect_lazy_with(options)
+}
+
+/// MOCKED: a log sink standing in for stderr.
+#[derive(Clone, Default)]
+pub struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+/// Keeps a [`Captured`] sink installed on this thread while alive.
+pub struct Capture {
+    _second: tracing::Dispatch,
+    _default: tracing::subscriber::DefaultGuard,
+}
+
+impl Captured {
+    /// Routes this thread's `info` logs here until the [`Capture`] drops.
+    pub fn install() -> (Self, Capture) {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        // With a single registered dispatcher tracing-core takes callsite interest
+        // from whichever thread registers first; a second one makes it ask every
+        // dispatcher.
+        let second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let default = tracing::subscriber::set_default(subscriber);
+        (log, Capture { _second: second, _default: default })
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8(self.0.lock().expect("log buffer").clone()).expect("utf-8 log")
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log buffer").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// MOCKED: a client that has not sent any body frames yet; counts its polls.
+pub struct PendingBody(pub std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl StreamingBody for PendingBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::task::Poll::Pending
+    }
 }

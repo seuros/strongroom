@@ -208,7 +208,8 @@ module AdapterCase
       "user_id" => "00000000-0000-7000-8000-000000000014"
     )
     @admin_transport = StatefulTransport.new(namespace: "admin", metadata: @admin_metadata, password: "admin-password")
-    @users_client = client(@users_transport)
+    @service_transport = service_transport
+    @users_client = client(@users_transport, service: @service_transport)
     @admin_client = client(@admin_transport, namespace: "admin", org_id: @admin_metadata["org_id"],
       app_id: @admin_metadata["app_id"])
     user_account = account(@users_client, SyntheticUser, register: true) { |subject|

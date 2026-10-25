@@ -89,6 +89,7 @@ pub mod app_grant;
 pub mod credential;
 pub mod identity;
 pub mod session;
+pub mod token;
 
 /// A machine state stored by variant name, with transitions enforced by its machine.
 pub trait PersistedState:

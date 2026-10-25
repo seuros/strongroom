@@ -9,6 +9,8 @@ use rama::http::header::{self, InvalidHeaderValue};
 use rama::http::service::web::response::{IntoResponse, Json};
 use rama::http::{HeaderValue, Response, StatusCode};
 use serde::ser::{Serialize, SerializeMap, Serializer};
+use strongroom_core::auth::registration::RegistrationError;
+use strongroom_core::config::PasswordRefusal;
 use strongroom_core::{AuthError, Error};
 
 use super::admission::Limiter;
@@ -20,6 +22,14 @@ pub enum ApiError {
     Rejected(StatusCode, &'static str),
     /// Admission budget exhausted; independent of account existence or status.
     Throttled(Limiter, Duration),
+    /// A service request that conflicts with stored state, by code:
+    /// `binding_conflict`, `identity_taken` or `already_verified`.
+    Conflict(&'static str),
+    /// A new password the policy refuses, with the reason to report.
+    InvalidPassword(PasswordRefusal),
+    /// A verification token that is unknown, revoked or expired: `invalid`
+    /// or `expired`.
+    InvalidToken(&'static str),
     /// The session rotated too recently for the configured minimum interval.
     /// Unlike a denial this keeps the presented session usable.
     RotationThrottled(Duration),
@@ -46,6 +56,31 @@ impl ApiError {
         Self::Rejected(StatusCode::BAD_REQUEST, "invalid login request");
     pub const BODY_TOO_LARGE: Self =
         Self::Rejected(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+    /// Missing, duplicate, malformed or wrong: one answer for all of them.
+    pub const INVALID_SERVICE_KEY: Self =
+        Self::Rejected(StatusCode::UNAUTHORIZED, "invalid service key");
+    pub const NOT_FOUND: Self = Self::Rejected(StatusCode::NOT_FOUND, "not found");
+    pub const INVALID_REGISTRATION: Self =
+        Self::Rejected(StatusCode::BAD_REQUEST, "invalid registration request");
+}
+
+impl From<RegistrationError> for ApiError {
+    fn from(err: RegistrationError) -> Self {
+        match err {
+            RegistrationError::InvalidRequest => Self::INVALID_REGISTRATION,
+            RegistrationError::InvalidPassword(reason) => Self::InvalidPassword(reason),
+            RegistrationError::BindingConflict => Self::Conflict("binding_conflict"),
+            RegistrationError::IdentityTaken => Self::Conflict("identity_taken"),
+            // The namespace's org/app binding is wrong: a deployment error.
+            RegistrationError::InvalidScope => Self::Core(Error::Db(sqlx::Error::Protocol(
+                "the namespace's app does not belong to its org".into(),
+            ))),
+            RegistrationError::NotFound => Self::NOT_FOUND,
+            RegistrationError::AlreadyVerified => Self::Conflict("already_verified"),
+            RegistrationError::IdentityDisabled => Self::Conflict("identity_disabled"),
+            RegistrationError::Core(core) => core.into(),
+        }
+    }
 }
 
 impl From<Error> for ApiError {
@@ -85,8 +120,17 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
             Self::Rejected(status, message) => error(status, message),
-            Self::Throttled(_, delay) => {
-                retryable(StatusCode::TOO_MANY_REQUESTS, "login rate limited", delay)
+            Self::Throttled(limiter, delay) => {
+                retryable(StatusCode::TOO_MANY_REQUESTS, limiter.message(), delay)
+            }
+            Self::Conflict(code) => error(StatusCode::CONFLICT, code),
+            Self::InvalidPassword(reason) => json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Reasoned { error: "invalid_password", reason: reason.code() },
+                None,
+            ),
+            Self::InvalidToken(reason) => {
+                json(StatusCode::BAD_REQUEST, Reasoned { error: "invalid_token", reason }, None)
             }
             Self::RotationThrottled(delay) => {
                 retryable(StatusCode::TOO_MANY_REQUESTS, "rotation rate limited", delay)
@@ -137,6 +181,13 @@ pub(super) fn retryable(status: StatusCode, message: &'static str, delay: Durati
     let mut response = error(status, message);
     response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(seconds));
     response
+}
+
+/// `{"error": <code>, "reason": <why>}`: a refusal the caller acts on.
+#[derive(serde::Serialize)]
+struct Reasoned {
+    error: &'static str,
+    reason: &'static str,
 }
 
 /// `{"error": <message>}`, serialized from `Display` without an intermediate `String`.

@@ -1,5 +1,6 @@
 //! Bounded retention sweep: mark sessions past their expiry, then delete
-//! terminal sessions and audit events older than the configured retention.
+//! terminal sessions, verification links and audit events older than the
+//! configured retention.
 //!
 //! Every statement is bounded by `limit` rows and skips rows another sweep (or a
 //! live request) has locked, so a sweep never blocks serving traffic and never
@@ -16,6 +17,8 @@ pub struct PruneReport {
     pub expired: u64,
     /// Terminal session rows deleted beyond the retention window.
     pub sessions: u64,
+    /// Verification links deleted beyond the retention window after their expiry.
+    pub tokens: u64,
     /// Audit events deleted beyond the retention window.
     pub events: u64,
 }
@@ -42,6 +45,18 @@ WITH due AS (
     LIMIT $1 FOR UPDATE SKIP LOCKED
 )
 DELETE FROM sessions s USING due WHERE s.id = due.id";
+
+/// Every link expires within its TTL, so counting from the expiry retires
+/// consumed, revoked and unused ones alike. A consumed link is kept that long
+/// so a second click still lands on the success page.
+const DELETE_TOKENS_SQL: &str = "\
+WITH due AS (
+    SELECT id FROM tokens
+    WHERE expires_at < clock_timestamp() - make_interval(days => $2)
+    ORDER BY expires_at
+    LIMIT $1 FOR UPDATE SKIP LOCKED
+)
+DELETE FROM tokens t USING due WHERE t.id = due.id";
 
 const DELETE_EVENTS_SQL: &str = "\
 WITH due AS (
@@ -74,6 +89,7 @@ pub async fn prune(
     Ok(PruneReport {
         expired: sweep(EXPIRE_SESSIONS_SQL, None).await?,
         sessions: sweep(DELETE_SESSIONS_SQL, Some(retention.sessions_days.get().into())).await?,
+        tokens: sweep(DELETE_TOKENS_SQL, Some(retention.tokens_days.get().into())).await?,
         events: sweep(DELETE_EVENTS_SQL, Some(retention.events_days.get().into())).await?,
     })
 }

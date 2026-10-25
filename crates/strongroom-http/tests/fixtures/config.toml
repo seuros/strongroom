@@ -1,5 +1,6 @@
 [server]
 listen = "127.0.0.1:8080"
+service_listen = "127.0.0.1:8082"
 
 [database]
 url = "postgres://strongroom@127.0.0.1:9/strongroom"

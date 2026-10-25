@@ -12,7 +12,7 @@ use super::LoginBody;
 use super::admission::Limiter;
 use super::client::Client;
 use super::response::ApiError;
-use crate::metrics::{LoginOutcome, Metrics};
+use crate::metrics::{LoginOutcome, Metrics, Outcome as _};
 
 /// Per-process key for identity tags: lines of one process correlate, but a tag
 /// cannot be reversed by hashing guessed email addresses.
@@ -72,10 +72,23 @@ fn classify(result: &Result<Response, ApiError>) -> (LoginOutcome, Option<String
         ApiError::Overloaded(_) => (LoginOutcome::Unavailable, None),
         ApiError::Rejected(StatusCode::FORBIDDEN, _) => (LoginOutcome::Forbidden, None),
         ApiError::Rejected(_, message) => (LoginOutcome::Invalid, Some((*message).to_owned())),
-        // Rotation throttling never reaches here: only logins are audited.
-        ApiError::RotationThrottled(_) | ApiError::Core(_) | ApiError::Header(_) => {
-            (LoginOutcome::Error, None)
-        }
+        // Rotation throttling and the service routes' refusals never reach
+        // here: only logins are audited.
+        ApiError::RotationThrottled(_)
+        | ApiError::Throttled(
+            Limiter::RegistrationGlobal
+            | Limiter::RegistrationIdentity
+            | Limiter::IssueGlobal
+            | Limiter::IssueUser
+            | Limiter::VerifyClient
+            | Limiter::VerifyGlobal,
+            _,
+        )
+        | ApiError::Conflict(_)
+        | ApiError::InvalidPassword(_)
+        | ApiError::InvalidToken(_)
+        | ApiError::Core(_)
+        | ApiError::Header(_) => (LoginOutcome::Error, None),
     }
 }
 

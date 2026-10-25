@@ -7,6 +7,10 @@ use app_grant::{AppGrantEvent, AppGrantState};
 use credential::{CredentialEvent, CredentialState};
 use identity::{IdentityEvent, IdentityState};
 use session::{SessionEvent, SessionState};
+use token::{TokenEvent, TokenState};
+
+/// Migration 010 adds the tokens table's first state constraint.
+const REGISTRATION_SQL: &str = include_str!("../../migrations/010_registration.sql");
 
 type EventOf<S> = <<S as PersistedState>::Machine as DynamicMachine>::Event;
 
@@ -31,19 +35,18 @@ where
     }
 }
 
-/// State names allowed by `<table>_state_check` in the init migration.
-fn check_constraint(table: &str) -> Vec<&'static str> {
+/// State names allowed by `<table>_state_check` in the migration `sql`.
+fn check_constraint(sql: &'static str, table: &str) -> Vec<&'static str> {
     let marker = format!("{table}_state_check CHECK (state IN (");
-    let start =
-        INIT_SCHEMA_SQL.find(&marker).unwrap_or_else(|| panic!("no {marker:?}")) + marker.len();
-    let list = &INIT_SCHEMA_SQL[start..];
+    let start = sql.find(&marker).unwrap_or_else(|| panic!("no {marker:?}")) + marker.len();
+    let list = &sql[start..];
     let end = list.find("))").expect("unterminated state list");
     list[..end].split(',').map(|name| name.trim().trim_matches('\'')).collect()
 }
 
-fn assert_persisted<S: PersistedState>(table: &str) {
+fn assert_persisted<S: PersistedState>(sql: &'static str, table: &str) {
     let names: Vec<String> = S::ALL.iter().map(ToString::to_string).collect();
-    assert_eq!(names, check_constraint(table), "{table} states drifted from the schema");
+    assert_eq!(names, check_constraint(sql, table), "{table} states drifted from the schema");
     for state in S::ALL {
         assert_eq!(state.to_string().parse::<S>(), Ok(*state));
     }
@@ -53,11 +56,12 @@ fn assert_persisted<S: PersistedState>(table: &str) {
 
 #[test]
 fn states_match_schema_check_constraints() {
-    assert_persisted::<AccountState>("accounts");
-    assert_persisted::<AppGrantState>("app_grants");
-    assert_persisted::<CredentialState>("credentials");
-    assert_persisted::<IdentityState>("identities");
-    assert_persisted::<SessionState>("sessions");
+    assert_persisted::<AccountState>(INIT_SCHEMA_SQL, "accounts");
+    assert_persisted::<AppGrantState>(INIT_SCHEMA_SQL, "app_grants");
+    assert_persisted::<CredentialState>(INIT_SCHEMA_SQL, "credentials");
+    assert_persisted::<IdentityState>(INIT_SCHEMA_SQL, "identities");
+    assert_persisted::<SessionState>(INIT_SCHEMA_SQL, "sessions");
+    assert_persisted::<TokenState>(REGISTRATION_SQL, "tokens");
 }
 
 #[test]
@@ -129,5 +133,18 @@ fn session_transitions() {
         (Rotated, Rotate, None),
         (Revoked, Rotate, None),
         (Expired, Revoke, None),
+    ]);
+}
+
+#[test]
+fn token_transitions() {
+    use TokenEvent::{Consume, Revoke};
+    use TokenState::{Consumed, Issued, Revoked};
+    assert_transitions([
+        (Issued, Consume, Some(Consumed)),
+        (Issued, Revoke, Some(Revoked)),
+        (Consumed, Consume, None),
+        (Consumed, Revoke, None),
+        (Revoked, Consume, None),
     ]);
 }

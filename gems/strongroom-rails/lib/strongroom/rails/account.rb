@@ -20,10 +20,37 @@ module Strongroom
         raise ConfigurationError, "resolve must be callable (subject -> record or nil)" unless resolve.respond_to?(:call)
         raise ConfigurationError, "eligible must be callable (record -> true)" unless eligible.respond_to?(:call)
         raise ConfigurationError, "register must be true or false" unless [true, false].include?(register)
+        if register && !client.service?
+          raise ConfigurationError, "register: true needs a client with service_endpoint: and service_key:"
+        end
         @client, @model, @table = client, model, table.dup.freeze
         @resolver, @eligible, @register = resolve, eligible, register
         @cookie_name = "strongroom_#{client.namespace}".freeze
         freeze
+      end
+
+      # Self-service registration through the kernel's service API. Only a
+      # namespace configured with `register: true` (here and in the kernel) may.
+      def register_account(external_id:, identity:, password:)
+        registering!
+        client.register(external_id: external_id, identity: identity, password: password)
+      end
+
+      # Withdraws a registration whose address was never verified.
+      def cancel_registration(external_id:)
+        registering!
+        client.cancel_registration(external_id: external_id)
+      end
+
+      # A fresh verification link for a registered user's email identity.
+      def issue_verification(user_id:)
+        registering!
+        client.issue_verification(user_id: user_id)
+      end
+
+      # The namespace's event feed; needs only the service key.
+      def events(after: nil, limit: 100)
+        client.events(after: after, limit: limit)
       end
 
       def resolve(session)
@@ -37,6 +64,12 @@ module Strongroom
         raise
       rescue StandardError
         raise Unavailable, "local principal lookup unavailable", cause: nil
+      end
+
+      private
+
+      def registering!
+        raise ConfigurationError, "registration is not enabled for #{client.namespace} (register: false)" unless register
       end
     end
   end

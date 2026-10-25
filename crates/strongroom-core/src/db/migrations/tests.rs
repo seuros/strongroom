@@ -175,3 +175,68 @@ fn session_upgrade_uses_only_the_configured_schema() {
     assert!(sql.contains("another_project.session_context"));
     assert!(sql.contains("another_project.rotate_session"));
 }
+
+#[test]
+fn registration_upgrade_is_scoped_keeps_strict_entry_points_and_one_feed_type_list() {
+    let sql = REGISTRATION_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
+    assert!(!sql.contains("{{"));
+    // The one `strongroom.` is the trigger's setting name, never a schema.
+    assert!(!sql.replace("strongroom.notify_apps", "").contains("strongroom."));
+    for name in [
+        "another_project.tokens",
+        "another_project.registration_bindings",
+        "another_project.events",
+        "another_project.identity_admitted",
+        "another_project.session_context",
+        "another_project.rotate_session",
+        "another_project.revoke_session_family",
+        "another_project.register_password_identity",
+        "another_project.issue_verification_token",
+        "another_project.consume_verification_token",
+        "another_project.cancel_registration",
+        "another_project.notify_event",
+    ] {
+        assert!(sql.contains(name), "{name}");
+    }
+    // Draining 0.1 binaries keep their signatures, answering with no grace.
+    assert!(sql.contains("FROM another_project.session_context(p_token_digest, 0) ctx"));
+    assert!(sql.contains("p_max_lifetime_seconds, p_min_interval_seconds, 0) r"));
+    assert!(!sql.contains("DROP FUNCTION"), "every previous entry point stays callable");
+    // A raw token is never stored: only its digest has a column.
+    assert!(sql.contains("DROP COLUMN secret_hash"));
+    assert!(sql.contains("tokens_token_digest_size CHECK (octet_length(token_digest) = 32)"));
+    // Login's order everywhere: the user alone, then the identity, then any
+    // token or session. A function that locks the identity first deadlocks
+    // against a login holding the user.
+    for function in [
+        "CREATE FUNCTION another_project.issue_verification_token(",
+        "CREATE FUNCTION another_project.consume_verification_token(",
+        "CREATE FUNCTION another_project.cancel_registration(",
+    ] {
+        let body = &sql[sql.find(function).expect("function")..];
+        let body = &body[..body.find("\n$$;").expect("end of function")];
+        let user = body.find("FOR UPDATE OF u;").expect("user lock");
+        let identity = body.find("FOR UPDATE OF i;").expect("identity lock");
+        assert!(user < identity, "{function}");
+        for later in
+            ["FOR UPDATE OF t;", "FOR UPDATE OF s NOWAIT;", "INSERT INTO another_project.tokens"]
+        {
+            if let Some(at) = body.find(later) {
+                assert!(identity < at, "{function}: {later}");
+            }
+        }
+    }
+    // Notifying is opt-in per connection: the trigger reads the setting.
+    assert!(sql.contains("current_setting('strongroom.notify_apps', true)"));
+    // Owner operations stay private after being redefined, and so do the new
+    // principal-changing ones.
+    assert_eq!(sql.matches("FROM PUBLIC;").count(), 6);
+    for function in [
+        "register_password_identity",
+        "issue_verification_token",
+        "consume_verification_token",
+        "cancel_registration",
+    ] {
+        assert!(sql.contains(&format!("REVOKE ALL ON FUNCTION another_project.{function}(")));
+    }
+}

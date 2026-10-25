@@ -8,9 +8,18 @@ module Strongroom
     TIMESTAMP = /\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})\z/
     MICROSECOND = Rational(1, 1_000_000)
     ISSUER = /\A[a-z][a-z0-9+.-]*:[!-~]{1,255}\z/
-    attr_reader :endpoint, :issuer, :namespace, :org_id, :app_id, :cookie_name
+    CURSOR = /\A[A-Za-z0-9_-]{34}\z/
+    IDENTITY_STATES = %w[Unverified Verified Disabled].freeze
+    EVENT_TYPES = %w[Provision Register RegistrationCancel VerificationIssue IdentityVerify PasswordHashUpgrade
+      PasswordReplace Revoke].freeze
+    LOGIN = {"session_id" => :uuid, "user_id" => :uuid, "expires_at" => :timestamp,
+             "identity_verified" => :boolean}.freeze
+    METADATA = LOGIN.merge("org_id" => :uuid, "app_id" => :uuid).freeze
+    SERVICE_KEY_HEADER = "X-Strongroom-Service-Key"
+    attr_reader :endpoint, :issuer, :namespace, :org_id, :app_id, :cookie_name, :service_endpoint
 
-    def initialize(endpoint:, issuer:, namespace:, org_id:, app_id:, cookie_base: "__Host-strongroom_session", transport: nil)
+    def initialize(endpoint:, issuer:, namespace:, org_id:, app_id:, cookie_base: "__Host-strongroom_session",
+      transport: nil, service_endpoint: nil, service_key: nil, service_transport: nil)
       @endpoint = NetHTTPTransport.endpoint(endpoint)
       unless issuer.is_a?(String) && issuer.match?(ISSUER)
         raise ConfigurationError, "explicit issuer URI required (stable binding identity, not the network endpoint)"
@@ -24,13 +33,30 @@ module Strongroom
       @org_id, @app_id = [org_id, app_id].map { |value| configured_uuid(value) }
       @cookie_name = "#{cookie_base}_#{@namespace}".freeze
       @transport = transport || NetHTTPTransport.new(endpoint: @endpoint)
-      unless serves_endpoint?(@transport)
+      unless serves_endpoint?(@transport, @endpoint)
         raise ConfigurationError, "transport endpoint does not match the client endpoint"
       end
+      configure_service(service_endpoint, service_key, service_transport)
       freeze
     end
 
-    def inspect = "#<Strongroom::Client issuer=#{issuer} endpoint=#{endpoint} namespace=#{namespace}>"
+    def inspect
+      service = service? ? " service_endpoint=#{service_endpoint}" : ""
+      "#<Strongroom::Client issuer=#{issuer} endpoint=#{endpoint}#{service} namespace=#{namespace}>"
+    end
+
+    def pretty_print(printer) = printer.text(inspect)
+
+    def encode_with(coder)
+      coder.map = {"issuer" => issuer, "endpoint" => endpoint, "namespace" => namespace}
+    end
+
+    def marshal_dump
+      raise TypeError, "clients must not be serialized"
+    end
+
+    # Whether this client can reach the namespace's service API.
+    def service? = !@service_key.nil?
 
     def login(identity:, password:, identity_kind: "email")
       unless [identity, password, identity_kind].all? { |value| value.is_a?(String) }
@@ -40,7 +66,7 @@ module Strongroom
       raise InvalidRequest, "login request too large" if body.bytesize > 16_384
       response = request(:post, "auth/login", body: body)
       issue(response) do |token|
-        declared = object(response, %w[session_id user_id expires_at])
+        declared = object(response, LOGIN)
         current = session(token: token)
         raise ProtocolError, "inconsistent authentication response" unless same_login?(declared, current)
         current
@@ -83,7 +109,80 @@ module Strongroom
       Subject.new(issuer: issuer, namespace: namespace, org_id: org_id, app_id: app_id, user_id: session.user_id)
     end
 
+    # Creates an account with an unverified email identity, keyed by your own
+    # `external_id`. Replaying the same external ID and identity returns the
+    # original receipt (`created: false`) and changes nothing.
+    def register(external_id:, identity:, password:)
+      unless [external_id, identity, password].all? { |value| value.is_a?(String) }
+        raise InvalidRequest, "registration fields must be strings"
+      end
+      body = JSON.generate(external_id: external_id, identity_kind: "email", identity: identity, password: password)
+      raise InvalidRequest, "registration request too large" if body.bytesize > 16_384
+      response = service_request(:post, "registrations", body: body, statuses: [200, 201])
+      values = object(response, {"user_id" => :uuid, "identity_id" => :uuid, "identity_state" => :string})
+      raise ProtocolError, "invalid registration response" unless IDENTITY_STATES.include?(values["identity_state"])
+      Registration.new(user_id: values["user_id"], identity_id: values["identity_id"],
+        identity_state: values["identity_state"], created: response.status == 201)
+    rescue JSON::GeneratorError
+      raise InvalidRequest, "invalid registration payload", cause: nil
+    end
+
+    # Withdraws a registration whose address was never verified: the account
+    # it created is deleted, and the address and external ID are free again.
+    def cancel_registration(external_id:)
+      raise InvalidRequest, "external_id must be a string" unless external_id.is_a?(String)
+      body = JSON.generate(external_id: external_id)
+      response = service_request(:post, "registrations/cancel", body: body, statuses: [200])
+      unless object(response, {"status" => :string})["status"] == "cancelled"
+        raise ProtocolError, "invalid service response"
+      end
+      nil
+    rescue JSON::GeneratorError
+      raise InvalidRequest, "invalid external_id", cause: nil
+    end
+
+    # A fresh verification link for `user_id`'s email identity; earlier links
+    # stop working. The browser confirms it: POST {"token"} to
+    # `/accounts/<namespace>/verify` on the kernel's public listener.
+    def issue_verification(user_id:)
+      raise InvalidRequest, "user_id must be a canonical UUID" unless canonical_uuid?(user_id)
+      response = service_request(:post, "verifications", body: JSON.generate(user_id: user_id), statuses: [201])
+      values = object(response, {"token" => :string, "expires_at" => :timestamp})
+      Verification.new(token: VerificationToken.new(values["token"]), expires_at: values["expires_at"])
+    end
+
+    # One page of the namespace's event feed, in commit-safe order.
+    def events(after: nil, limit: 100)
+      unless (after.nil? || (after.is_a?(String) && after.match?(CURSOR))) &&
+          limit.is_a?(Integer) && (1..500).cover?(limit)
+        raise InvalidRequest, "after: must be a feed cursor and limit: 1 to 500"
+      end
+      query = after ? "after=#{after}&limit=#{limit}" : "limit=#{limit}"
+      response = service_request(:get, "events?#{query}", statuses: [200])
+      page = parse(response)
+      unless page.is_a?(Hash) && page.keys.sort == %w[events next oldest_at] && page["events"].is_a?(Array) &&
+          (page["next"].nil? || (page["next"].is_a?(String) && page["next"].match?(CURSOR)))
+        raise ProtocolError, "invalid event feed"
+      end
+      EventPage.new(events: page["events"].map { |event| feed_event(event) }.freeze, next: page["next"]&.freeze,
+        oldest_at: page["oldest_at"]&.then { timestamp(it) })
+    end
+
     private
+
+    def configure_service(endpoint, key, transport)
+      if endpoint.nil? && key.nil? && transport.nil?
+        @service_endpoint = @service_key = @service_transport = nil
+        return
+      end
+      raise ConfigurationError, "service_endpoint: and service_key: go together" if endpoint.nil? || key.nil?
+      @service_endpoint = NetHTTPTransport.endpoint(endpoint)
+      @service_key = ServiceKey.new(key)
+      @service_transport = transport || NetHTTPTransport.new(endpoint: @service_endpoint)
+      unless serves_endpoint?(@service_transport, @service_endpoint)
+        raise ConfigurationError, "service transport endpoint does not match the service endpoint"
+      end
+    end
 
     def issue(response)
       token = issued_token(response)
@@ -95,7 +194,8 @@ module Strongroom
 
     def same_login?(declared, current)
       declared["session_id"] == current.session_id && declared["user_id"] == current.user_id &&
-        same_instant?(timestamp(declared["expires_at"]), current.expires_at)
+        declared["identity_verified"] == current.identity_verified &&
+        same_instant?(declared["expires_at"], current.expires_at)
     end
 
     def same_session?(declared, current)
@@ -116,7 +216,7 @@ module Strongroom
       raise ProtocolError, "invalid authentication response", cause: nil
     end
 
-    def serves_endpoint?(transport)
+    def serves_endpoint?(transport, endpoint)
       transport.respond_to?(:call) && transport.respond_to?(:endpoint) &&
         NetHTTPTransport.endpoint(transport.endpoint) == endpoint
     rescue ConfigurationError
@@ -140,9 +240,7 @@ module Strongroom
       headers["Content-Type"] = "application/json" if body
       headers["Authorization"] = "Bearer #{token.reveal}" if token
       response = @transport.call(method, "/accounts/#{namespace}/#{suffix}", headers: headers, body: body)
-      unless response.is_a?(TransportResponse) && response.body.bytesize <= NetHTTPTransport::MAX_RESPONSE_BYTES
-        raise ProtocolError, "invalid authentication response"
-      end
+      bounded!(response)
       case response.status
       when 401 then raise Unauthorized, "authentication failed"
       when 403 then raise ProtocolError, "authentication request refused by service policy"
@@ -150,13 +248,71 @@ module Strongroom
       when 503 then raise Busy.new(retry_after: retry_after(response))
       when 500..599 then raise Unavailable, "authentication service unavailable"
       end
+      expected!(response, [status])
+      raise ProtocolError, "unexpected logout body" if status == 204 && !response.body.empty?
+      response
+    end
+
+    # The namespace's service API: a server-to-server call with the service
+    # key, never a browser's. Kernel refusals become typed errors.
+    def service_request(method, suffix, statuses:, body: nil)
+      raise ConfigurationError, "no service_endpoint: or service_key: configured for #{namespace}" unless service?
+      headers = {"Accept" => "application/json", "Accept-Encoding" => "identity",
+                 "Cache-Control" => "no-store", SERVICE_KEY_HEADER => @service_key.reveal}
+      headers["Content-Type"] = "application/json" if body
+      response = @service_transport.call(method, "/accounts/#{namespace}/service/#{suffix}", headers: headers, body: body)
+      bounded!(response)
+      refused!(response) unless statuses.include?(response.status)
+      expected!(response, statuses)
+      response
+    end
+
+    def refused!(response)
+      case response.status
+      when 400 then raise InvalidRequest, "service request refused"
+      when 401, 403 then raise ProtocolError, "service key or caller refused by the kernel"
+      when 404 then raise NotFound, "not found in this namespace"
+      when 409 then conflict!(response)
+      when 422
+        reason = service_error(response)&.fetch("reason", nil)
+        raise InvalidPassword.new(reason: reason) if InvalidPassword::REASONS.include?(reason)
+        raise ProtocolError, "invalid service response"
+      when 429 then raise RateLimited.new(retry_after: retry_after(response))
+      when 503 then raise Busy.new(retry_after: retry_after(response))
+      when 500..599 then raise Unavailable, "authentication service unavailable"
+      end
+    end
+
+    def conflict!(response)
+      case service_error(response)&.fetch("error", nil)
+      when "identity_taken" then raise IdentityTaken, "identity already belongs to another account"
+      when "binding_conflict" then raise BindingConflict, "external_id is bound to a different identity"
+      when "already_verified" then raise AlreadyVerified, "identity is already verified"
+      when "identity_disabled" then raise IdentityDisabled, "identity is disabled"
+      when "cursor_ahead" then raise CursorAhead, "feed cursor is ahead of the kernel's database"
+      else raise ProtocolError, "invalid service response"
+      end
+    end
+
+    def service_error(response)
+      error = parse(response)
+      error if error.is_a?(Hash) && error.values.all?(String)
+    rescue ProtocolError
+      nil
+    end
+
+    def bounded!(response)
+      unless response.is_a?(TransportResponse) && response.body.bytesize <= NetHTTPTransport::MAX_RESPONSE_BYTES
+        raise ProtocolError, "invalid authentication response"
+      end
+    end
+
+    def expected!(response, statuses)
       cache = response.headers.fetch("cache-control", []).join(",").split(",").map(&:strip)
-      unless response.status == status && cache.include?("no-store") &&
+      unless statuses.include?(response.status) && cache.include?("no-store") &&
           response.headers.fetch("content-encoding", ["identity"]) == ["identity"]
         raise ProtocolError, "unexpected authentication response"
       end
-      raise ProtocolError, "unexpected logout body" if status == 204 && !response.body.empty?
-      response
     end
 
     def retry_after(response)
@@ -166,30 +322,65 @@ module Strongroom
       value if (1..86_400).cover?(value)
     end
 
-    def object(response, keys)
+    def parse(response)
       types = response.headers.fetch("content-type", [])
       unless types.length == 1 && types[0].split(";").first.to_s.strip.casecmp?("application/json")
         raise ProtocolError, "invalid authentication response"
       end
-      result = JSON.parse(response.body)
-      unless result.is_a?(Hash) && result.keys.sort == keys.sort && result.values.all? { |value| value.is_a?(String) }
-        raise ProtocolError, "invalid authentication response"
-      end
-      result
+      JSON.parse(response.body)
     rescue JSON::ParserError, EncodingError
       raise ProtocolError, "invalid authentication response", cause: nil
     end
 
+    # Exactly `schema`'s keys, each of its kind; timestamps parsed.
+    def object(response, schema)
+      result = parse(response)
+      unless result.is_a?(Hash) && result.keys.sort == schema.keys.sort &&
+          schema.all? { |key, kind| kind?(result[key], kind) }
+        raise ProtocolError, "invalid authentication response"
+      end
+      result.to_h { |key, value| [key, schema[key] == :timestamp ? timestamp(value) : value] }
+    end
+
+    def kind?(value, kind)
+      case kind
+      when :uuid then canonical_uuid?(value)
+      when :boolean then value == true || value == false
+      when :uuid_or_nil then value.nil? || canonical_uuid?(value)
+      else value.is_a?(String)
+      end
+    end
+
     def metadata(response)
-      values = object(response, %w[session_id user_id org_id app_id expires_at])
-      unless %w[session_id user_id org_id app_id].all? { |key| canonical_uuid?(values[key]) } &&
-          values["org_id"] == org_id && values["app_id"] == app_id
+      values = object(response, METADATA)
+      unless values["org_id"] == org_id && values["app_id"] == app_id
         raise ProtocolError, "unexpected session audience"
       end
-      expiry = timestamp(values.fetch("expires_at"))
+      expiry = values.fetch("expires_at")
       raise Unauthorized, "session expired" unless expiry > Time.now
       Session.new(session_id: values["session_id"].freeze, user_id: values["user_id"].freeze,
-                  org_id: org_id, app_id: app_id, expires_at: expiry)
+                  org_id: org_id, app_id: app_id, expires_at: expiry, identity_verified: values["identity_verified"])
+    end
+
+    EVENT = {"id" => :uuid, "type" => :string, "user_id" => :uuid_or_nil, "identity_id" => :uuid_or_nil,
+             "at" => :timestamp, "meta" => :meta}.freeze
+    private_constant :EVENT
+
+    def feed_event(event)
+      unless event.is_a?(Hash) && event.keys.sort == EVENT.keys.sort && EVENT_TYPES.include?(event["type"]) &&
+          event["meta"].is_a?(Hash) && EVENT.all? { |key, kind| kind == :meta || kind?(event[key], kind) }
+        raise ProtocolError, "invalid event feed"
+      end
+      Event.new(id: event["id"].freeze, type: event["type"].freeze, user_id: event["user_id"]&.freeze,
+        identity_id: event["identity_id"]&.freeze, at: timestamp(event["at"]), meta: deep_freeze(event["meta"]))
+    end
+
+    def deep_freeze(value)
+      case value
+      when Hash then value.to_h { |key, item| [key.freeze, deep_freeze(item)] }.freeze
+      when Array then value.map { |item| deep_freeze(item) }.freeze
+      else value.freeze
+      end
     end
 
     def issued_token(response)

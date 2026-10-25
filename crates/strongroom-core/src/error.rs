@@ -20,6 +20,9 @@ pub enum Error {
     /// OS randomness failed while issuing a session secret.
     #[error("session token generation failed")]
     SessionTokenGeneration,
+    /// OS randomness failed while issuing a verification link.
+    #[error("verification token generation failed")]
+    VerificationTokenGeneration,
 }
 
 /// Internal reason an authentication attempt or session lookup was refused.
@@ -35,6 +38,8 @@ pub enum AuthError {
     GrantInactive,
     #[error("identity is disabled")]
     IdentityDisabled,
+    #[error("identity is not verified")]
+    IdentityUnverified,
     #[error("credential is not active")]
     CredentialInactive,
     #[error("invalid credential hash")]

@@ -2,13 +2,13 @@ use super::*;
 use std::assert_matches;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll};
+use std::task::Poll;
 
 use crate::service;
-use crate::test_support::{Headers, closed_pool, from_peer, request, send};
+use crate::test_support::{Captured, Headers, PendingBody, closed_pool, from_peer, request, send};
 use audit::LoginAudit;
 use rama::http::Method;
-use rama::http::body::{Body, Frame, StreamingBody};
+use rama::http::body::Body;
 use std::net::IpAddr;
 use strongroom_core::auth::session::SessionToken;
 use strongroom_core::config::LoginLimits;
@@ -61,22 +61,6 @@ const LOGIN_BODY: &str = r#"{
     "app_id":"00000000-0000-7000-8000-000000000002",
     "identity_kind":"email","identity":"user@example.com","password":"password123"
 }"#;
-
-/// MOCKED: a client that has not sent any body frames yet.
-struct PendingBody(Arc<AtomicUsize>);
-
-impl StreamingBody for PendingBody {
-    type Data = Bytes;
-    type Error = std::convert::Infallible;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Poll::Pending
-    }
-}
 
 #[tokio::test]
 async fn rejects_requests_before_touching_the_database() {
@@ -216,6 +200,7 @@ fn login_bodies_are_validated_at_the_boundary() {
     let named = Some(strongroom_core::auth::session::SessionScope {
         org_id: Uuid::nil(),
         app_id: Uuid::max(),
+        unverified_grace: strongroom_core::config::UnverifiedGrace::NONE,
     });
     let edit = |field: &str, value: serde_json::Value| {
         let mut body: serde_json::Value = serde_json::from_str(LOGIN_BODY).expect("payload");
@@ -250,10 +235,11 @@ fn responses_render_rfc3339_expiry() {
         user_id: Uuid::max(),
         expires_at,
         token: "sr1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse().expect("token"),
+        identity_verified: false,
     };
     assert_eq!(
         serde_json::to_string(&LoginResponse::from(&login)).expect("serialize"),
-        r#"{"session_id":"00000000-0000-0000-0000-000000000000","user_id":"ffffffff-ffff-ffff-ffff-ffffffffffff","expires_at":"1994-11-06T08:49:37Z"}"#,
+        r#"{"session_id":"00000000-0000-0000-0000-000000000000","user_id":"ffffffff-ffff-ffff-ffff-ffffffffffff","expires_at":"1994-11-06T08:49:37Z","identity_verified":false}"#,
     );
     let debug = format!("{login:?}");
     assert!(debug.contains("<redacted>"));
@@ -451,34 +437,9 @@ async fn session_endpoints_share_a_bound_and_never_queue() {
     assert_eq!(state.session_slots.available_permits(), 2);
 }
 
-/// MOCKED: a log sink standing in for stderr.
-#[derive(Clone, Default)]
-struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("log buffer").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn login_decisions_are_logged_and_counted_without_credentials() {
-    let log = Captured::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    // With a single registered dispatcher tracing-core takes callsite interest from
-    // whichever thread registers first; a second one makes it ask every dispatcher.
-    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
-    let _default = tracing::subscriber::set_default(subscriber);
+    let (log, _capture) = Captured::install();
 
     let state = admission_state();
     let metrics = state.metrics();
@@ -497,7 +458,7 @@ async fn login_decisions_are_logged_and_counted_without_credentials() {
     .await;
     assert_eq!(statuses, [400, 503, 429, 403]);
 
-    let text = String::from_utf8(log.0.lock().expect("log buffer").clone()).expect("utf-8 log");
+    let text = log.text();
     let lines: Vec<_> = text.lines().filter(|line| line.contains("login decision")).collect();
     assert_eq!(lines.len(), 4, "{text}");
     for (line, outcome) in

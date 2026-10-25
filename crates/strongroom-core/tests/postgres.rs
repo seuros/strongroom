@@ -53,6 +53,8 @@ fn rotated(outcome: Rotation) -> IssuedSession {
 
 #[path = "postgres/credential_migrations.rs"]
 mod credential_migrations;
+#[path = "postgres/events.rs"]
+mod events;
 #[path = "postgres/login_locks.rs"]
 mod login_locks;
 #[path = "postgres/migrations.rs"]
@@ -63,6 +65,8 @@ mod passwords;
 mod provision;
 #[path = "postgres/prune.rs"]
 mod prune_tests;
+#[path = "postgres/registration.rs"]
+mod registration;
 #[path = "postgres/replace_password.rs"]
 mod replace_password;
 #[path = "postgres/session_access.rs"]
@@ -199,7 +203,7 @@ async fn cleanup(pool: &PgPool, schema: &SchemaName) {
 }
 
 /// Upgrade files 002 onward, in order.
-const UPGRADE_SQL: [&str; 8] = [
+const UPGRADE_SQL: [&str; 9] = [
     include_str!("../migrations/002_session_access.sql"),
     include_str!("../migrations/003_password_credentials.sql"),
     include_str!("../migrations/004_session_secrets.sql"),
@@ -208,6 +212,7 @@ const UPGRADE_SQL: [&str; 8] = [
     include_str!("../migrations/007_login_hardening.sql"),
     include_str!("../migrations/008_session_binding.sql"),
     include_str!("../migrations/009_password_replacement.sql"),
+    include_str!("../migrations/010_registration.sql"),
 ];
 
 /// A genuine schema at `version`, built from the migration files themselves
@@ -282,6 +287,32 @@ async fn preexisting_session(pool: &PgPool) -> SessionToken {
     .execute(pool)
     .await
     .expect("pre-upgrade session");
+    token
+}
+
+/// A session bound the way logins bind them since version 8, inserted directly
+/// for schemas older than the current login statements.
+async fn preexisting_bound_session(
+    pool: &PgPool,
+    user: Uuid,
+    identity: Uuid,
+    credential: Uuid,
+) -> SessionToken {
+    let token = SessionToken::generate().expect("session token");
+    sqlx::query(
+        "INSERT INTO sessions
+             (user_id, org_id, app_id, state, token_digest, credential_id, identity_id, expires_at)
+         VALUES ($1, $2, $3, 'Issued', $4, $5, $6, clock_timestamp() + interval '1 hour')",
+    )
+    .bind(user)
+    .bind(ORG)
+    .bind(APP)
+    .bind(&token.digest().as_bytes()[..])
+    .bind(credential)
+    .bind(identity)
+    .execute(pool)
+    .await
+    .expect("bound pre-upgrade session");
     token
 }
 

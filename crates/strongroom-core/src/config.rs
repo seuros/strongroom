@@ -14,10 +14,17 @@ use thiserror::Error;
 
 mod accounts;
 mod browser;
+mod limits;
 mod network;
-pub use accounts::{AccountConfig, AccountsConfig, AdapterTable};
+mod passwords;
+pub use accounts::{
+    AccountConfig, AccountsConfig, AdapterTable, EnvName, ServiceKeys, UnverifiedGrace,
+    VerificationTtl,
+};
 pub use browser::{BrowserConfig, BrowserOrigin};
+pub use limits::{LoginLimits, RegistrationLimits, VerificationIssueLimits, VerifyLimits};
 pub use network::TrustedProxy;
+pub use passwords::{PasswordPolicy, PasswordRefusal};
 
 /// Complete deployment configuration (`strongroom.toml`).
 #[derive(Debug, Clone, Deserialize)]
@@ -30,6 +37,14 @@ pub struct Config {
     pub cookies: CookieConfig,
     #[serde(default)]
     pub login_limits: LoginLimits,
+    #[serde(default)]
+    pub registration_limits: RegistrationLimits,
+    #[serde(default)]
+    pub verification_issue_limits: VerificationIssueLimits,
+    #[serde(default)]
+    pub verify_limits: VerifyLimits,
+    #[serde(default)]
+    pub passwords: PasswordPolicy,
     #[serde(default)]
     pub browser: BrowserConfig,
     #[serde(default)]
@@ -51,6 +66,14 @@ pub struct ServerConfig {
     /// Permit a non-loopback `admin_listen` (e.g. container health probes).
     #[serde(default)]
     pub admin_allow_remote: bool,
+    /// Service API listener: registration, verification links and the event
+    /// feed, authenticated by each namespace's service key. Loopback unless
+    /// `service_allow_remote`. Never the public listener.
+    #[serde(default)]
+    pub service_listen: Option<SocketAddr>,
+    /// Permit a non-loopback `service_listen` (a private network).
+    #[serde(default)]
+    pub service_allow_remote: bool,
     /// Peers whose `X-Forwarded-For` names the client. Empty: every client is
     /// its TCP peer, so a proxy in front makes all clients share one budget.
     #[serde(default)]
@@ -155,6 +178,10 @@ pub struct DatabaseConfig {
     /// Wait for a pooled connection; exhaustion fails fast instead of queueing.
     #[serde(default = "defaults::acquire_timeout")]
     pub acquire_timeout_seconds: u32,
+    /// Apps whose feed events send `NOTIFY`, from `[accounts.*] notify_events`;
+    /// passed to every connection as `strongroom.notify_apps`. Not a TOML key.
+    #[serde(skip)]
+    pub notify_apps: Box<[uuid::Uuid]>,
 }
 
 impl DatabaseConfig {
@@ -169,16 +196,20 @@ impl DatabaseConfig {
             lock_timeout_seconds: defaults::lock_timeout(),
             idle_in_transaction_timeout_seconds: defaults::idle_in_transaction_timeout(),
             acquire_timeout_seconds: defaults::acquire_timeout(),
+            notify_apps: Box::default(),
         }
     }
 }
 
-/// How long terminal sessions and audit events are kept for `strongroom-admin prune`.
+/// How long terminal sessions, verification links and audit events are kept
+/// for `strongroom-admin prune`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetentionConfig {
     /// Days a revoked or expired session row is kept before deletion.
     pub sessions_days: NonZeroU16,
+    /// Days a verification link is kept after its expiry, whatever its state.
+    pub tokens_days: NonZeroU16,
     /// Days an audit event is kept before deletion.
     pub events_days: NonZeroU16,
 }
@@ -186,7 +217,7 @@ pub struct RetentionConfig {
 impl Default for RetentionConfig {
     fn default() -> Self {
         let n = |value| NonZeroU16::new(value).expect("nonzero default");
-        Self { sessions_days: n(30), events_days: n(90) }
+        Self { sessions_days: n(30), tokens_days: n(30), events_days: n(90) }
     }
 }
 
@@ -206,54 +237,6 @@ pub struct SessionConfig {
     /// throttle, which lets a client grow the table one row per request.
     #[serde(rename = "min_rotation_interval_seconds", default = "defaults::rotation_interval")]
     pub min_rotation_interval: u32,
-}
-
-/// Per-public-router admission policy. Defaults favor mixed legacy workloads.
-///
-/// Nonzero, bounded integers keep all GCRA parameters finite and prevent
-/// accidental disabling or unbounded semaphore/map sizing through configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct LoginLimits {
-    /// Logins doing database and password-hash work at once (after the body).
-    pub max_in_flight: NonZeroU16,
-    /// Logins still receiving their (small, time-bounded) bodies.
-    pub max_body_readers: NonZeroU16,
-    /// Sustained attempts per period for one client address (IPv6: its /64).
-    pub client_attempts: NonZeroU16,
-    pub client_period_seconds: NonZeroU16,
-    pub client_burst: NonZeroU16,
-    /// Sixteen shards of tracked client addresses; a full shard refuses new ones.
-    pub client_keys_per_shard: NonZeroU16,
-    /// Router-wide breaker across all clients, charged after the client budget.
-    pub global_attempts: NonZeroU16,
-    pub global_period_seconds: NonZeroU16,
-    pub global_burst: NonZeroU16,
-    /// One sustained attempt per this many seconds, per identity.
-    pub identity_period_seconds: NonZeroU16,
-    pub identity_burst: NonZeroU16,
-    /// Sixteen shards; unused capacity in another shard is not borrowed.
-    pub identity_keys_per_shard: NonZeroU16,
-}
-
-impl Default for LoginLimits {
-    fn default() -> Self {
-        let n = |value| NonZeroU16::new(value).expect("nonzero default");
-        Self {
-            max_in_flight: n(4),
-            max_body_readers: n(64),
-            client_attempts: n(1),
-            client_period_seconds: n(1),
-            client_burst: n(10),
-            client_keys_per_shard: n(1024),
-            global_attempts: n(20),
-            global_period_seconds: n(1),
-            global_burst: n(40),
-            identity_period_seconds: n(10),
-            identity_burst: n(10),
-            identity_keys_per_shard: n(256),
-        }
-    }
 }
 
 /// Session cookie attributes. Defaults to a `__Host-` cookie, which a sibling
@@ -332,6 +315,9 @@ pub enum ConfigError {
     Invalid { field: &'static str, reason: &'static str },
     #[error("refusing `{}`: {reason}", path.display())]
     File { path: PathBuf, reason: &'static str },
+    /// Never carries the key itself, only where it was looked for.
+    #[error("invalid service key for `{namespace}` in `{variable}`: {reason}")]
+    ServiceKey { namespace: String, variable: String, reason: &'static str },
 }
 
 /// Loading succeeded, but the deployment should be told about these.
@@ -422,7 +408,9 @@ impl Config {
     }
 
     fn parse_toml(input: &str) -> Result<Self, ConfigError> {
-        toml::from_str(input).map_err(|error| parse_error(input, &error))
+        let mut config: Self = toml::from_str(input).map_err(|error| parse_error(input, &error))?;
+        config.database.notify_apps = config.accounts.notify_apps().collect();
+        Ok(config)
     }
 
     /// Checks the cross-field rules serde cannot express.
@@ -433,13 +421,19 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.server.validate()?;
         self.login_limits.validate()?;
+        self.registration_limits.validate()?;
+        self.verification_issue_limits.validate()?;
+        self.passwords.validate()?;
         self.database.validate()?;
         self.sessions.validate()?;
         self.cookies.validate()?;
         (self.cookies.secure || self.server.listen.ip().is_loopback())
             .ok_or(invalid("cookies.secure", "`false` is only allowed on a loopback listener"))?;
         self.browser.validate()?;
-        self.accounts.validate()
+        self.accounts.validate()?;
+        (!self.accounts.uses_service_listener() || self.server.service_listen.is_some()).ok_or(
+            invalid("server.service_listen", "must be set when a namespace has `service_key_env`"),
+        )
     }
 }
 
@@ -454,29 +448,6 @@ impl FromStr for Config {
     }
 }
 
-impl LoginLimits {
-    /// A new identity key stays tracked for one identity period, and the global
-    /// breaker bounds how many new identities that period can admit: at most
-    /// `global_burst + global rate x identity_period_seconds`. Keep that a quarter of
-    /// the store so uneven shards do not fill and lock out unseen identities.
-    fn validate(&self) -> Result<(), ConfigError> {
-        let [burst, attempts, period, identity_period, keys] = [
-            self.global_burst,
-            self.global_attempts,
-            self.global_period_seconds,
-            self.identity_period_seconds,
-            self.identity_keys_per_shard,
-        ]
-        .map(|value| u64::from(value.get()));
-        let live = burst * period + attempts * identity_period;
-        (4 * live <= 16 * keys * period).ok_or(invalid(
-            "login_limits",
-            "4 x (global_burst + global rate x identity_period_seconds) must not exceed \
-             16 x identity_keys_per_shard",
-        ))
-    }
-}
-
 impl ServerConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         (self.trusted_proxies.len() <= 64)
@@ -486,7 +457,18 @@ impl ServerConfig {
             "is unauthenticated: use a loopback address or set `admin_allow_remote = true`",
         ))?;
         (self.admin_listen != self.listen)
-            .ok_or(invalid("server.admin_listen", "must differ from `server.listen`"))
+            .ok_or(invalid("server.admin_listen", "must differ from `server.listen`"))?;
+        let Some(service) = self.service_listen else {
+            return Ok(());
+        };
+        (service.ip().is_loopback() || self.service_allow_remote).ok_or(invalid(
+            "server.service_listen",
+            "use a loopback address or set `service_allow_remote = true` for a private network",
+        ))?;
+        (service != self.listen && service != self.admin_listen).ok_or(invalid(
+            "server.service_listen",
+            "must differ from `server.listen` and `server.admin_listen`",
+        ))
     }
 }
 
@@ -577,6 +559,7 @@ impl fmt::Debug for DatabaseConfig {
             .field("lock_timeout_seconds", &self.lock_timeout_seconds)
             .field("idle_in_transaction_timeout_seconds", &self.idle_in_transaction_timeout_seconds)
             .field("acquire_timeout_seconds", &self.acquire_timeout_seconds)
+            .field("notify_apps", &self.notify_apps)
             .finish()
     }
 }

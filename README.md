@@ -17,7 +17,8 @@ tokens, and answers whether a token is a live session for a given org and app.
 It is:
 
 - `strongroomd`, a daemon serving password login, session rotation, logout and
-  session lookup over HTTP;
+  session lookup over HTTP, plus self-service registration, email verification
+  links and an account event feed for the application's server;
 - `strongroom-admin`, a local operator CLI for schema migrations, retention, importing
   pre-hashed accounts and replacing their password hashes;
 - two gems: `strongroomd`, whose platform gems bundle both binaries, and
@@ -26,8 +27,9 @@ It is:
 
 It is not:
 
-- an identity provider: there is no registration, password reset or recovery,
-  email confirmation or MFA;
+- an identity provider: there is no password reset or recovery, password
+  change, MFA or social login, and Strongroom sends no mail (the application
+  mails the verification links Strongroom issues);
 - an OAuth2 or OpenID Connect server, and it issues no JWTs;
 - an authorization system: roles and permissions stay in your application;
 - a UI.
@@ -37,7 +39,10 @@ It is not:
 - **`strongroomd`** serves the public API in plaintext HTTP/1.1 on `server.listen`.
   Put it behind a TLS-terminating reverse proxy on loopback or a private
   network. Health and metrics are served on a second, unauthenticated listener,
-  `server.admin_listen` (loopback by default).
+  `server.admin_listen` (loopback by default). The service API (registration,
+  verification links, the event feed) has a third listener of its own,
+  `server.service_listen`, authenticated by per-namespace service keys; see
+  [Registration](#registration).
 - **`strongroom-admin`** runs one operator command against the configured database
   and exits: `migrate`, `provision`, `replace-password` or `prune`. It never opens a
   listener.
@@ -59,7 +64,8 @@ inventory, which is re-read at most once a minute, so an already-upgraded
 account cannot be recognized by how fast it answers. Session tokens are `sr1_`
 followed by 32 random bytes in base64url; the database stores only their
 SHA-256 digests, together with the credential, identity and token family they
-belong to.
+belong to. Verification links (`srv1_`) and service keys (`srk1_`) have the same
+shape; each kind has its own digest domain.
 
 The Rust workspace has four crates: `strongroom-core` (the kernel: configuration,
 schema migrations, credentials, sessions), `strongroom-http` (the HTTP adapter,
@@ -111,7 +117,7 @@ on your PATH. The steps below use a throwaway password.
 
    ```sh
    strongroom-admin migrate
-   # applied: schema created at version 9
+   # applied: schema created at version 10
    ```
 
 3. Create an org and an app. There is no API for this yet; use SQL:
@@ -170,7 +176,7 @@ on your PATH. The steps below use a throwaway password.
 
    curl -s http://127.0.0.1:8080/me -H 'Authorization: Bearer sr1_...'
    curl -s http://127.0.0.1:8081/admin/ready
-   # {"schema_version":9,"status":"ready"}
+   # {"schema_version":10,"status":"ready"}
    ```
 
 7. Sweep retired sessions and old audit events periodically (cron, systemd
@@ -178,7 +184,7 @@ on your PATH. The steps below use a throwaway password.
 
    ```sh
    strongroom-admin prune
-   # expired 0 sessions, deleted 0 sessions and 0 events (limit 10000 per class)
+   # expired 0 sessions, deleted 0 sessions, 0 verification links and 0 events (limit 10000 per class)
    ```
 
 ## Imported accounts
@@ -255,6 +261,8 @@ the repository is an annotated example.
 | `listen` | required | Public API socket address |
 | `admin_listen` | `127.0.0.1:8081` | Health and metrics listener; must differ from `listen` |
 | `admin_allow_remote` | `false` | Allow a non-loopback `admin_listen` (it is unauthenticated) |
+| `service_listen` | none | Service API listener; required once a namespace sets `service_key_env`. Must differ from `listen` and `admin_listen` |
+| `service_allow_remote` | `false` | Allow a non-loopback `service_listen` (keep it on a private network) |
 | `trusted_proxies` | `[]` | Up to 64 addresses or CIDR blocks whose `X-Forwarded-For` is believed |
 | `max_connections` | `1024` | Open connections per listener; extra ones are closed on accept |
 | `header_timeout_seconds` | `5` | Time to receive request headers; also the keep-alive idle limit |
@@ -280,8 +288,10 @@ an unlisted proxy shares the proxy's login budget. Only the rightmost
 | `acquire_timeout_seconds` | `3` | Wait for a pooled connection before answering `503` |
 
 Each bound must be at least one second: zero is Postgres' "no limit". Schema
-migrations use their own maintenance bounds instead (unbounded statements,
-30-second lock waits). The URL decides the transport: `sslmode` and
+migrations use their own maintenance bounds instead (unbounded statements, a
+30-second wait for another migrator, and at most 3 seconds for each table lock,
+so a migration that meets a busy table fails instead of queueing traffic
+behind it; retry it). The URL decides the transport: `sslmode` and
 `sslrootcert` are honored, so `sslmode=require` or stronger refuses a server
 that cannot negotiate TLS rather than continuing in plaintext. Postgres'
 default (`prefer`) downgrades silently, so Strongroom logs a warning at startup for
@@ -304,11 +314,13 @@ the original login's timestamp, and no successor outlives
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `sessions_days` | `30` | Days a revoked or expired session row is kept |
+| `tokens_days` | `30` | Days a verification link is kept after its expiry, whatever its state |
 | `events_days` | `90` | Days an audit event is kept |
 
 `strongroom-admin prune [--limit ROWS]` (default 10000 rows per class) applies them:
 it records sessions past their expiry as `Expired`, then deletes terminal
-sessions and audit events beyond their window. Each statement is bounded by the
+sessions, verification links and audit events beyond their window. A consumed
+link is kept until then so a second click still lands on the success page. Each statement is bounded by the
 limit and skips locked rows, so a sweep never blocks serving traffic. Run it on
 a schedule and repeat while it still reports work.
 
@@ -345,6 +357,27 @@ budget `429`, both with `Retry-After`. All values are integers from 1 to 65535.
 `16 × identity_keys_per_shard`. These budgets are per process and in memory;
 see [Not implemented](#not-implemented).
 
+### `[registration_limits]`, `[verification_issue_limits]`, `[verify_limits]`, `[passwords]`
+
+The other route families have budgets of their own, under the same capacity
+rule for their keyed store. A full slot answers `503`, an exhausted budget
+`429` with `Retry-After`.
+
+| Table | Key | Default | Meaning |
+| --- | --- | --- | --- |
+| `registration_limits` | `max_in_flight` | `2` | Registrations doing database and hash work (they share the four password workers with logins) |
+| | `global_attempts` / `global_period_seconds` / `global_burst` | `2` / `1` / `20` | Router-wide, charged before the body |
+| | `identity_period_seconds` / `identity_burst` / `identity_keys_per_shard` | `60` / `3` / `256` | Per identity, as stored (case and spacing variants share it) |
+| `verification_issue_limits` | `global_attempts` / `global_period_seconds` / `global_burst` | `2` / `1` / `20` | Router-wide |
+| | `user_period_seconds` / `user_burst` / `user_keys_per_shard` | `600` / `3` / `512` | Per user: no mail-bombing an address |
+| `verify_limits` | `client_attempts` / `client_period_seconds` / `client_burst` / `client_keys_per_shard` | `1` / `1` / `10` / `1024` | Link confirmations, per client (IPv6 by /64, `trusted_proxies` honoured) |
+| | `global_attempts` / `global_period_seconds` / `global_burst` | `20` / `1` / `40` | Router-wide |
+| `passwords` | `min_length` | `12` | Unicode scalar values, at least 8 |
+| | `max_bytes` | `1024` | UTF-8 bytes, at most 4096; a NUL character is refused too |
+
+The password policy applies to registration only: logins keep accepting
+existing passwords whatever their length.
+
 ### `[browser]`
 
 | Key | Default | Meaning |
@@ -363,10 +396,14 @@ routes.
 | --- | --- | --- |
 | `table` | required | Your application's table for these accounts; metadata only, never queried |
 | `org_id`, `app_id` | required | Existing org and app the namespace is bound to |
-| `register` | `false` | Recorded policy only; there is no registration route |
+| `register` | `false` | Serve registration, verification links and link confirmation; needs `service_key_env` |
+| `service_key_env` | none | Environment variable holding the namespace's service key; enables its service routes |
+| `verification_ttl_hours` | `72` | Lifetime of a verification link, 1 to 720 |
+| `unverified_grace_hours` | `0` | How long after its creation an unverified identity may log in, 0 to 8760 |
+| `notify_events` | `false` | `NOTIFY strongroom_events` for the namespace's feed events; see [the event feed](#get-accountsnameserviceeventsaftercursorlimit1500) |
 
-Names match `[a-z][a-z0-9_]*`, at most 32 bytes. Orgs, apps and tables must
-all be distinct across namespaces.
+Names match `[a-z][a-z0-9_]*`, at most 32 bytes. Orgs, apps, tables and service
+key variables must all be distinct across namespaces.
 
 ### Environment
 
@@ -376,6 +413,7 @@ all be distinct across namespaces.
 | `STRONGROOM_DATABASE_URL` | both | Overrides `database.url` |
 | `STRONGROOM_DATABASE_URL_FILE` | both | Reads `database.url` from a file (same permission rules); conflicts with `STRONGROOM_DATABASE_URL` |
 | `STRONGROOM_ADMIN_LISTEN` | `strongroomd` | Overrides `server.admin_listen`; ignored by `strongroom-admin` |
+| each `service_key_env` | `strongroomd` | A namespace's service key, read once at boot and removed from the environment; never needed by `strongroom-admin` |
 | `RUST_LOG` | both | Log filter (default `info`); logs go to stderr |
 
 ## HTTP API
@@ -388,8 +426,9 @@ all be distinct across namespaces.
 | `POST` | `/auth/rotate` | Replaces the current session with a new one, at most once per `min_rotation_interval_seconds` |
 | `DELETE` | `/auth/logout` | Revokes the current session's whole token family and clears the cookie (`204`) |
 | `GET` | `/me` | Describes the current session; never rotates, sets cookies, writes or takes row locks |
+| `POST` | `/accounts/<name>/verify` | Confirms a verification link (registering namespaces only); see [Registration](#registration) |
 
-Each route also answers `OPTIONS` preflights for allowed origins. With named
+Each session route also answers `OPTIONS` preflights for allowed origins. With named
 accounts the paths become `/accounts/<name>/auth/login` and so on, the login
 body must not carry `org_id` or `app_id`, and the cookie name gets a `_<name>`
 suffix.
@@ -397,10 +436,12 @@ suffix.
 - Login body: `{"org_id", "app_id", "identity_kind", "identity", "password"}`;
   unknown fields are refused. Identities are matched with surrounding
   whitespace stripped, and emails lowercased.
-- Login answers `{"session_id", "user_id", "expires_at"}`; rotation and `/me`
-  answer `{"session_id", "org_id", "app_id", "user_id", "expires_at"}`. Login
-  and rotation deliver the token **only** in `Set-Cookie`; clients that do not
-  keep cookies read it from there and send `Authorization: Bearer <token>`.
+- Login answers `{"session_id", "user_id", "expires_at", "identity_verified"}`;
+  rotation and `/me` answer `{"session_id", "org_id", "app_id", "user_id",
+  "expires_at", "identity_verified"}`. `identity_verified` is `false` only for an
+  unverified identity inside its namespace's grace. Login and rotation deliver
+  the token **only** in `Set-Cookie`; clients that do not keep cookies read it
+  from there and send `Authorization: Bearer <token>`.
 - Credentials: an `Authorization` header always wins over the cookie, even when
   it is invalid. Duplicate headers or cookies are refused.
 - A response that replaces or clears a cookie also ends that cookie's session:
@@ -413,7 +454,8 @@ suffix.
   token therefore ends the family — callers must coordinate rotation. `/me`
   never revokes anything.
 - A session also ends when the credential it was issued for is revoked (as
-  `strongroom-admin replace-password` does) or its identity is disabled, with no
+  `strongroom-admin replace-password` does), its identity is disabled, or its
+  identity is still unverified once the namespace's grace has run out, with no
   call to Strongroom needed.
 - `POST` and `DELETE` require exactly one `X-Strongroom-Request: 1` header. It
   marks intent; it is not a secret.
@@ -426,35 +468,263 @@ Each login decision is logged once at `info` under the `strongroom::login` targe
 with a keyed identity tag instead of the identity, and never a password, token
 or cookie.
 
+### Service listener
+
+| Method | Path | Does |
+| --- | --- | --- |
+| `POST` | `/accounts/<name>/service/registrations` | Creates an account with an unverified email identity (registering namespaces) |
+| `POST` | `/accounts/<name>/service/registrations/cancel` | Deletes a registration whose address was never verified (registering namespaces) |
+| `POST` | `/accounts/<name>/service/verifications` | Issues a verification link (registering namespaces) |
+| `GET` | `/accounts/<name>/service/events` | Reads the namespace's event feed |
+
+All need the namespace's `X-Strongroom-Service-Key`; see [Registration](#registration).
+Errors use the public listener's `{"error": ...}` shape, with `409` and `422`
+codes of their own. Each registration, cancellation and verification decision
+is logged once at `info` under the `strongroom::service` target, and each link
+confirmation under `strongroom::verify`, without identities, passwords, keys or
+tokens.
+
 ### Admin listener
 
 | Method | Path | Answers |
 | --- | --- | --- |
 | `GET` | `/admin/live` | `200` while the process serves |
 | `GET` | `/admin/ready`, `/admin/health` | `200` when the database answers at the expected schema version, else `503` |
-| `GET` | `/admin/metrics` | Prometheus text: `strongroom_login_total{outcome}`, `strongroom_session_busy_total`, `strongroom_rotations_throttled_total`, `strongroom_connections_refused_total`, `strongroom_request_timeouts_total` |
+| `GET` | `/admin/metrics` | Prometheus text: `strongroom_login_total{outcome}`, `strongroom_registration_total{outcome}`, `strongroom_verification_issue_total{outcome}`, `strongroom_registration_cancel_total{outcome}`, `strongroom_verify_total{outcome}`, `strongroom_session_busy_total`, `strongroom_rotations_throttled_total`, `strongroom_connections_refused_total`, `strongroom_request_timeouts_total` |
+
+## Registration
+
+A namespace with `register = true` lets the application's server create
+accounts, issue verification links and follow what happens to its accounts.
+Strongroom hashes the password itself (Argon2id) and never sends mail.
+
+```toml
+[server]
+listen = "127.0.0.1:8080"
+service_listen = "127.0.0.1:8082"
+
+[browser]
+allowed_origins = ["https://app.example.com"]  # the page that confirms links
+
+[accounts.users]
+table = "users"
+register = true
+org_id = "00000000-0000-7000-8000-000000000001"
+app_id = "00000000-0000-7000-8000-000000000002"
+service_key_env = "STRONGROOM_USERS_SERVICE_KEY"
+```
+
+```sh
+# 32 random bytes as `srk1_` + 43 base64url characters
+export STRONGROOM_USERS_SERVICE_KEY="srk1_$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=')"
+```
+
+### Service listener and keys
+
+- The service routes are served only on `server.service_listen`, never on the
+  public listener. It is loopback-only unless `service_allow_remote = true`; it
+  belongs on a private network next to the application's servers, not behind
+  the public proxy.
+- Each namespace with `service_key_env` has its own key, read from that
+  environment variable once at boot: `srk1_` followed by 43 base64url
+  characters (32 random bytes). `strongroomd` refuses to start when the
+  variable is unset or malformed, or when two namespaces hold the same key. It
+  keeps only the key's SHA-256, zeroizes what it read and removes the variable
+  from its environment before starting any thread, so child processes do not
+  inherit it. (The operating system may still show the environment the
+  process started with, as `/proc/<pid>/environ` does; keep that private.)
+- Every request sends `X-Strongroom-Service-Key: <key>`. A missing, duplicate,
+  malformed or wrong key answers `401 {"error": "invalid service key"}`,
+  compared in constant time. A request carrying `Origin` or any `Sec-Fetch-*`
+  header came from a browser and is refused with `403` before the key is read.
+- Service routes are `/accounts/<name>/service/...`. Without `register`, a keyed
+  namespace serves only its event feed. Each namespace has its own
+  registration and verification-issue budgets.
+- The SQL functions behind registration, cancellation and links are not
+  executable by `PUBLIC`, like the import functions: a serving role that does
+  not own the schema needs `GRANT EXECUTE` on them.
+
+### `POST /accounts/<name>/service/registrations`
+
+Body `{"external_id", "identity_kind": "email", "identity", "password"}`;
+unknown fields are refused.
+
+| Answer | When |
+| --- | --- |
+| `201 {"user_id", "identity_id", "identity_state": "Unverified"}` | Created: a user, an `Active` account in the org, a `Granted` app grant, an unverified email identity, an active password credential, a receipt and a `Register` event, in one transaction |
+| `200` with the same body | A replay of the same `external_id` and identity (any spelling the canonical form shares, any password): nothing is written, and the password is neither checked against the policy, hashed again nor replaced. `identity_state` is the identity's current state |
+| `409 {"error": "binding_conflict"}` | The `external_id` is bound to a different identity |
+| `409 {"error": "identity_taken"}` | Another principal holds the identity; concurrent registrations of one identity leave exactly one account |
+| `422 {"error": "invalid_password", "reason": "too_short" \| "too_long" \| "invalid"}` | The `[passwords]` policy refused it (`invalid`: a NUL character) |
+| `400 {"error": "invalid registration request"}` | A malformed `external_id` (1 to 256 bytes, no surrounding spaces or controls), another identity kind, or an address that is not plausibly one |
+
+Receipts live in `registration_bindings`, apart from operator imports:
+`strongroom-admin replace-password` does not reach registered accounts.
+
+`identity_taken` is an enumeration oracle for the caller, and a fast one: it
+answers before any hashing. It is meant for the application's server; do not
+pass it on to whoever is signing up (answer "check your mail" either way).
+
+### `POST /accounts/<name>/service/registrations/cancel`
+
+Body `{"external_id"}`. Withdraws a registration whose address was never
+verified, such as one made with somebody else's address: the user, its
+account, grant, identity, credential, links, sessions and receipt are deleted
+in one transaction, and a `RegistrationCancel` event is written; earlier events
+are kept. Afterwards the address and the external ID can be registered again.
+The application decides when (for example, unverified sign-ups older than a
+week).
+
+| Answer | When |
+| --- | --- |
+| `200 {"status": "cancelled"}` | Deleted |
+| `404 {"error": "not found"}` | No registration for this external ID in the namespace |
+| `409 {"error": "already_verified"}` | The address was verified: the account is its owner's |
+| `409 {"error": "identity_disabled"}` | The identity was disabled; it is left for an operator |
+| `503` with `Retry-After` | One of its sessions is being rotated right now; retry |
+
+### `POST /accounts/<name>/service/verifications`
+
+Body `{"user_id"}`. Answers `201 {"token", "expires_at"}`: a link token
+(`srv1_` + 43 base64url characters) valid for `verification_ttl_hours`. Issuing
+revokes the identity's earlier links. `404 {"error": "not found"}` when the
+user has no account in this namespace (or no email identity that can be
+verified), `409 {"error": "already_verified"}`, `429` past the per-user budget.
+Only the token's digest is stored.
+
+Mail a link to **your own page** with the token in the URL fragment, for
+example `https://app.example.com/email/confirm#srv1_...`. A fragment is never
+sent in a request, so neither your servers' logs nor a `Referer` header ever
+see the token, and mail link scanners that fetch the page verify nothing. The
+page shows a button; its click sends the token to Strongroom.
+
+### `POST /accounts/<name>/verify`
+
+On the **public** listener, from the application's page. Body `{"token"}`;
+unknown fields are refused. It takes the same browser policy as every public
+mutation: exactly one `X-Strongroom-Request: 1` header, and an `Origin`, if
+present, listed in `[browser] allowed_origins` (it answers the CORS preflight
+for those). It consumes the token once and moves the identity from
+`Unverified` to `Verified`, with an `IdentityVerify` event whose actor is the
+link.
+
+| Answer | When |
+| --- | --- |
+| `200 {"status": "verified"}` | Confirmed now |
+| `200 {"status": "already_verified"}` | The token was consumed before and the identity is verified (a second click) |
+| `400 {"error": "invalid_token", "reason": "invalid"}` | Unknown, revoked, malformed or foreign, or its identity is disabled |
+| `400 {"error": "invalid_token", "reason": "expired"}` | Past its expiry |
+| `403` | Browser policy |
+| `429` / `503` | `[verify_limits]` per client (trusted proxies honoured) or busy |
+
+Nothing but that token and its identity ever changes. The token travels in
+the request body only; it is never logged, counted or echoed. The path is
+exactly `/accounts/<name>/verify`, so a proxy can route it by exact match.
+
+```js
+await fetch("https://auth.example.com/accounts/users/verify", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "X-Strongroom-Request": "1" },
+  body: JSON.stringify({ token: location.hash.slice(1) }),
+});
+```
+
+### The unverified-login grace
+
+`unverified_grace_hours` decides what an unverified identity may do: `0` (the
+default) refuses its logins and stops its sessions from resolving; `N` admits
+it until `N` hours after the identity was created. Login, `/me` and rotation all
+apply it; a verified identity is unaffected, and the unscoped routes use `0`.
+
+> **Behaviour change in 0.2.** Before, an `Unverified` identity could log in and
+> keep its sessions indefinitely; only `Disabled` ones were refused. With the
+> default grace of `0` such identities are now refused until they are verified.
+> Imports never created them, but rows written by SQL may exist: verify them
+> (`UPDATE identities SET state = 'Verified' ...`) or set a grace before
+> upgrading. Also new: `register = true`, recorded policy only in 0.1, now
+> serves registration and needs `service_key_env` and `server.service_listen`;
+> a 0.1 configuration that sets it without them is refused. Schema version 10
+> keeps the 0.1 session entry points (with no grace) so draining 0.1 daemons
+> keep answering; start 0.2 daemons after migrating.
+
+### Migrating to schema version 10
+
+Migration 010 adds three columns to `events`, builds the feed's partial index
+and adds a trigger, all in the migration's one transaction. Building the index
+scans the whole table (about `events_days` of login and rotation events) and
+blocks inserts into it until the migration commits, so logins wait (or time
+out with `503`) for that long. The migration waits at most 3 seconds for each
+table lock and otherwise fails, rolled back, rather than queue every login
+behind it: run it at a quiet time and retry if it reports `lock_not_available`.
+
+### `GET /accounts/<name>/service/events?after=<cursor>&limit=<1..500>`
+
+The namespace's account events: `Provision`, `Register`, `RegistrationCancel`,
+`VerificationIssue`, `IdentityVerify`, `PasswordHashUpgrade`, `PasswordReplace`
+and `Revoke`.
+
+```json
+{"events": [{"id": "...", "type": "IdentityVerify", "user_id": "...", "identity_id": "...",
+             "at": "2026-10-25T12:00:00.123456Z", "meta": {"token_id": "..."}}],
+ "next": "AQAAAAAAAAAB...",
+ "oldest_at": "2026-07-27T09:00:00.000001Z"}
+```
+
+- `limit` defaults to 100. `next` is the opaque cursor after the last event; it
+  is `null` for an empty page, in which case keep the cursor you have and ask
+  again later.
+- `meta` names what the event concerns (`session_id`, `credential_id`,
+  `token_id`, `revoked_credential_id`, `expires_at`) and never holds a secret,
+  hash or token.
+- Events are ordered by the transaction that wrote them and returned only once
+  every older transaction **on the whole server** has finished, so one that
+  commits after a later one is never skipped. A long-running transaction
+  anywhere on the server (a report, a stuck session, an idle-in-transaction
+  client) therefore holds the feed back until it ends; it never makes it skip.
+- `oldest_at` is when the oldest event the feed still holds happened (`null`
+  when it holds none). `strongroom-admin prune` deletes events older than
+  `events_days` whether or not anyone read them: a consumer whose last event is
+  older than `oldest_at` has lost the events in between and should resync.
+- A cursor naming a transaction this database has not reached answers
+  `409 {"error": "cursor_ahead"}`: the database was restored, failed over to a
+  server that never saw it, or copied. Drop the cursor and read from the start.
+- The feed starts with schema version 10: earlier audit events are not in it.
+
+With `notify_events = true`, each feed event of the namespace also sends
+`NOTIFY strongroom_events` with the app ID as its payload, from the writing
+transaction, so a process that can `LISTEN` on the database may poll as soon as
+something happens. It is a hint only; the feed is the record. It is off by
+default because PostgreSQL serializes the commits of every notifying
+transaction on the server through one queue lock, which login traffic would
+then contend for.
+
+### Still not implemented
+
+Password recovery and password change come in 0.3.0. Mail stays with the
+application. Disabling an identity does not revoke its outstanding links yet
+(confirming one for a disabled identity is refused all the same).
 
 ## Not implemented
 
-- Registration and sign-up.
-- Password reset or recovery flows, and email confirmation. Strongroom sends no
-  mail and has no self-service reset or change; when the application that owns
-  an imported account changes its password, an operator or adapter hands the
-  new hash over with `strongroom-admin replace-password`.
+- Password reset or recovery flows and self-service password change (0.3.0).
+  Strongroom sends no mail: the application mails the verification links it
+  issues. When the application that owns an imported account changes its
+  password, an operator or adapter hands the new hash over with
+  `strongroom-admin replace-password`.
 - MFA. Imports with `mfa_required = true` are refused.
 - OAuth2, OpenID Connect, JWTs, SSO.
 - A remote admin API. Orgs and apps are created with SQL, accounts are imported
   one at a time with `strongroom-admin provision` (and their password hashes
-  replaced with `strongroom-admin replace-password`), and there is no endpoint to
-  disable an account or revoke all of a user's sessions. Revoking a credential
-  or disabling an identity in SQL does end its sessions.
+  replaced with `strongroom-admin replace-password`) or registered through the
+  service API, and there is no endpoint to disable an account or revoke all of
+  a user's sessions. Revoking a credential or disabling an identity in SQL does
+  end its sessions.
 - A scheduler. `strongroom-admin prune` is a command; the daemon never prunes.
-- Distributed limits. Login budgets and slots are per process and in memory,
-  reset on restart and are not shared: N instances admit N times the configured
-  rates.
-- Identity verification at login. An `Unverified` identity can log in; only
-  `Disabled` ones are refused. The importer refuses unverified identities
-  for that reason.
+- Distributed limits. Admission budgets and slots are per process and in
+  memory, reset on restart and are not shared: N instances admit N times the
+  configured rates.
+- Importing unverified identities: `strongroom-admin provision` still refuses
+  `identity_state = "Unverified"`; registration is the path that creates them.
 - TLS on the client side: terminate HTTPS in front of `strongroomd`. The PostgreSQL
   side does negotiate TLS when the URL asks for it (`sslmode`, `sslrootcert`).
 

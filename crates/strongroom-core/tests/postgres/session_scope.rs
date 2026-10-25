@@ -2,11 +2,14 @@ use super::*;
 use strongroom_core::auth::session::{
     SessionScope, load_session_in_scope, revoke_session_in_scope, rotate_session_in_scope,
 };
+use strongroom_core::config::UnverifiedGrace;
 
-const OWN: SessionScope = SessionScope { org_id: ORG, app_id: APP };
+const OWN: SessionScope =
+    SessionScope { org_id: ORG, app_id: APP, unverified_grace: UnverifiedGrace::NONE };
 const OTHER: SessionScope = SessionScope {
     org_id: Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0011),
     app_id: Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0012),
+    unverified_grace: UnverifiedGrace::NONE,
 };
 
 async fn snapshot(pool: &PgPool) -> (i64, i64) {
@@ -22,11 +25,9 @@ async fn scoped_sessions_refuse_foreign_audiences_without_mutating_them() {
     let (pool, schema) = seeded_database("sessionscope").await;
     let session = issue(&pool).await;
     let before = snapshot(&pool).await;
-    for scope in [
-        OTHER,
-        SessionScope { org_id: ORG, app_id: OTHER.app_id },
-        SessionScope { org_id: OTHER.org_id, app_id: APP },
-    ] {
+    for scope in
+        [OTHER, SessionScope { org_id: ORG, ..OTHER }, SessionScope { app_id: APP, ..OTHER }]
+    {
         assert_matches!(
             load_session_in_scope(&pool, &session.token, scope).await,
             Err(Error::Auth(AuthError::SessionNotFound))

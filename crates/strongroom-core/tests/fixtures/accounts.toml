@@ -4,6 +4,7 @@ table = "users"
 register = true
 org_id = "00000000-0000-7000-8000-000000000001"
 app_id = "00000000-0000-7000-8000-000000000002"
+service_key_env = "STRONGROOM_USERS_SERVICE_KEY"
 
 [accounts.admin]
 table = "admin_users"

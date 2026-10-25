@@ -34,21 +34,26 @@ In scope:
 
 - `strongroom-core`, `strongroom-http`, `strongroom` and `strongroomd` (the `strongroomd` and
   `strongroom-admin` binaries): credential verification, session tokens, cookies,
-  browser/origin policy, login admission, schema migrations, provisioning and
-  password replacement;
-- the `strongroom-rails` gem: its HTTP client, cookie handling, Rails helpers,
-  resolver and Warden strategy;
+  browser/origin policy, admission budgets, schema migrations, provisioning,
+  password replacement, self-service registration and its cancellation,
+  verification links and their confirmation, the unverified-login grace
+  policy, the service listener and its keys, and the event feed;
+- the `strongroom-rails` gem: its HTTP client (including the service API and
+  its key), cookie handling, Rails helpers, resolver and Warden strategy;
 - the `strongroomd` gem: its platform gems and the launcher's manifest and
   checksum verification of the bundled binaries.
 
 Out of scope:
 
 - deployments that ignore the documented requirements, for example a public
-  listener reachable without a TLS-terminating proxy, a non-loopback admin
-  listener exposed to untrusted networks, an untrusted proxy listed in
-  `trusted_proxies`, or a world-readable database URL;
-- features the README lists as not implemented (registration, recovery, MFA,
-  OAuth2/OIDC, distributed rate limits). Their absence is not a vulnerability,
-  but a flaw in how the existing code behaves without them is;
+  listener reachable without a TLS-terminating proxy, a non-loopback admin or
+  service listener exposed to untrusted networks, an untrusted proxy listed in
+  `trusted_proxies`, a service key shared with a browser or committed to a
+  repository, or a world-readable database URL;
+- mail delivery of verification links and the page that confirms them, which
+  the application provides;
+- features the README lists as not implemented (password recovery and change,
+  MFA, OAuth2/OIDC, distributed rate limits). Their absence is not a
+  vulnerability, but a flaw in how the existing code behaves without them is;
 - vulnerabilities in dependencies that Strongroom does not make exploitable; report
   those upstream.

@@ -14,25 +14,46 @@ struct Daemon {
     child: Child,
     listen: SocketAddr,
     admin: SocketAddr,
+    service: SocketAddr,
     config: NamedTempFile,
 }
+
+/// A registering namespace whose service key comes from `SERVICE_KEY_ENV`.
+const NAMESPACE: &str = "
+[accounts.users]
+table = \"users\"
+register = true
+org_id = \"00000000-0000-7000-8000-000000000001\"
+app_id = \"00000000-0000-7000-8000-000000000002\"
+service_key_env = \"STRONGROOM_TEST_USERS_SERVICE_KEY\"
+";
+const SERVICE_KEY_ENV: &str = "STRONGROOM_TEST_USERS_SERVICE_KEY";
+const SERVICE_KEY: &str = "srk1_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").expect("probe").local_addr().expect("port").port()
 }
 
 fn start(schema: &str, extra_args: &[&str]) -> Daemon {
+    start_with(schema, extra_args, "", &[])
+}
+
+/// Starts the daemon with `accounts` appended to its config and `env` set.
+fn start_with(schema: &str, extra_args: &[&str], accounts: &str, env: &[(&str, &str)]) -> Daemon {
     let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let admin = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let service = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let mut config = NamedTempFile::new().expect("private config");
     write!(
         config,
-        "[server]\nlisten = \"{listen}\"\n\n[database]\nschema = \"{schema}\"\nmax_connections = 2\n\n\
-         [sessions]\nttl_seconds = 3600\n"
+        "[server]\nlisten = \"{listen}\"\nservice_listen = \"{service}\"\n\n\
+         [database]\nschema = \"{schema}\"\nmax_connections = 2\n\n\
+         [sessions]\nttl_seconds = 3600\n{accounts}"
     )
     .expect("write config");
     let child = Command::new(env!("CARGO_BIN_EXE_strongroomd"))
         .args(extra_args)
+        .envs(env.iter().copied())
         .env("STRONGROOM_CONFIG", config.path())
         .env("STRONGROOM_DATABASE_URL", database_url())
         .env("STRONGROOM_ADMIN_LISTEN", admin.to_string())
@@ -41,14 +62,20 @@ fn start(schema: &str, extra_args: &[&str]) -> Daemon {
         .stderr(Stdio::piped())
         .spawn()
         .expect("launch strongroomd");
-    Daemon { child, listen, admin, config }
+    Daemon { child, listen, admin, service, config }
 }
 
 /// One `Connection: close` request; the whole response as text.
 fn get(addr: SocketAddr, path: &str) -> String {
+    get_with(addr, path, "")
+}
+
+/// [`get`] with extra header lines, each ending in `\r\n`.
+fn get_with(addr: SocketAddr, path: &str, headers: &str) -> String {
     let mut stream = TcpStream::connect(addr).expect("connect");
     stream.set_read_timeout(Some(Duration::from_secs(10))).expect("read timeout");
-    let head = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let head =
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n");
     stream.write_all(head.as_bytes()).expect("request");
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("response");
@@ -185,4 +212,45 @@ async fn the_public_daemon_never_migrates_unless_asked() {
     assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
     assert!(clean, "{log}");
     assert!(log.contains("SIGINT received"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn the_service_api_listens_apart_and_needs_its_key_to_boot() {
+    let schema = schema("service");
+    // No key in the environment: the daemon must not start at all.
+    let mut refused = start_with(&schema, &["--migrate"], NAMESPACE, &[]);
+    let (clean, log) = refused.exit();
+    assert!(!clean, "a registering namespace without its key must stop the boot: {log}");
+    assert!(log.contains("`users`") && log.contains(SERVICE_KEY_ENV), "{log}");
+    let mut weak = start_with(&schema, &["--migrate"], NAMESPACE, &[(SERVICE_KEY_ENV, "hunter2")]);
+    let (clean, log) = weak.exit();
+    assert!(!clean && log.contains("must hold `srk1_`"), "{log}");
+    assert!(!log.contains("hunter2"), "the key never reaches the log: {log}");
+
+    let mut daemon =
+        start_with(&schema, &["--migrate"], NAMESPACE, &[(SERVICE_KEY_ENV, SERVICE_KEY)]);
+    daemon.wait_ready();
+    let events = "/accounts/users/service/events";
+    let feed =
+        get_with(daemon.service, events, &format!("X-Strongroom-Service-Key: {SERVICE_KEY}\r\n"));
+    assert!(feed.starts_with("HTTP/1.1 200"), "{feed}");
+    assert!(feed.ends_with(r#"{"events":[],"next":null,"oldest_at":null}"#), "{feed}");
+    let anonymous = get(daemon.service, events);
+    assert!(anonymous.starts_with("HTTP/1.1 401"), "{anonymous}");
+    let browser = get_with(
+        daemon.service,
+        events,
+        &format!("X-Strongroom-Service-Key: {SERVICE_KEY}\r\nSec-Fetch-Site: same-origin\r\n"),
+    );
+    assert!(browser.starts_with("HTTP/1.1 403"), "{browser}");
+    // The public listener never serves the service API.
+    let public =
+        get_with(daemon.listen, events, &format!("X-Strongroom-Service-Key: {SERVICE_KEY}\r\n"));
+    assert!(public.starts_with("HTTP/1.1 404"), "{public}");
+    daemon.signal("TERM");
+    let (clean, log) = daemon.exit();
+    drop_schema(&schema).await;
+    assert!(clean, "{log}");
+    assert!(!log.contains(&SERVICE_KEY[5..]), "the key never reaches the log: {log}");
 }

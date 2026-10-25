@@ -4,27 +4,24 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-use base64ct::{Base64UrlUnpadded, Encoding};
 use jiff::Timestamp;
-use sha2::{Digest, Sha256};
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgPool, Row as _};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::config::SessionConfig;
+use super::secret::{Kind, Secret};
+use crate::config::{SessionConfig, UnverifiedGrace};
 use crate::error::{AuthError, Error};
 use crate::machines::session::SessionState;
 
-const TOKEN_PREFIX: &str = "sr1_";
-const TOKEN_SECRET_LEN: usize = 32;
-const TOKEN_DIGEST_DOMAIN: &[u8] = b"strongroom:session:v1:";
+const SESSION: Kind = Kind { prefix: "sr1_", domain: b"strongroom:session:v1:" };
 
 /// A random bearer secret, independent of the public session record ID.
 ///
 /// It deliberately has no `Display`, serialization, `Copy` or `Clone` support.
 pub struct SessionToken {
-    secret: Zeroizing<[u8; TOKEN_SECRET_LEN]>,
+    secret: Secret,
 }
 
 /// A storage-only digest, never a bearer credential.
@@ -44,7 +41,7 @@ pub enum SessionTokenError {
 
 impl SessionToken {
     /// Exact v1 wire length: a four-byte prefix plus 43 base64url characters.
-    pub const WIRE_LEN: usize = 47;
+    pub const WIRE_LEN: usize = SESSION.wire_len();
 
     /// Generates a fresh 256-bit secret using OS cryptographic randomness.
     ///
@@ -58,9 +55,9 @@ impl SessionToken {
     fn generate_with(
         fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
     ) -> Result<Self, SessionTokenError> {
-        let mut secret = Zeroizing::new([0; TOKEN_SECRET_LEN]);
-        fill(&mut secret[..]).map_err(|_| SessionTokenError::Randomness)?;
-        Ok(Self { secret })
+        Secret::generate_with(fill)
+            .map(|secret| Self { secret })
+            .map_err(|_| SessionTokenError::Randomness)
     }
 
     /// Explicitly exposes the wire credential for delivery to a client.
@@ -69,35 +66,24 @@ impl SessionToken {
     /// are not guaranteed erased and must never be logged.
     #[must_use]
     pub fn expose(&self) -> Zeroizing<String> {
-        let encoded = Zeroizing::new(Base64UrlUnpadded::encode_string(&self.secret[..]));
-        let mut wire = Zeroizing::new(String::with_capacity(Self::WIRE_LEN));
-        wire.push_str(TOKEN_PREFIX);
-        wire.push_str(&encoded);
-        wire
+        self.secret.expose(&SESSION)
     }
 
     /// Computes a domain-separated digest without exposing the bearer secret.
     #[must_use]
     pub fn digest(&self) -> SessionTokenDigest {
-        let mut hasher = Sha256::new();
-        hasher.update(TOKEN_DIGEST_DOMAIN);
-        hasher.update(&self.secret[..]);
-        SessionTokenDigest(hasher.finalize().into())
+        SessionTokenDigest(self.secret.digest(&SESSION))
     }
 }
 
 impl FromStr for SessionToken {
     type Err = SessionTokenError;
 
+    /// Never trims, and never accepts a UUID credential.
     fn from_str(wire: &str) -> Result<Self, Self::Err> {
-        // Bound input before decoding; never trim or accept UUID credentials.
-        (wire.len() == Self::WIRE_LEN).ok_or(SessionTokenError::Invalid)?;
-        let encoded = wire.strip_prefix(TOKEN_PREFIX).ok_or(SessionTokenError::Invalid)?;
-        let mut secret = Zeroizing::new([0; TOKEN_SECRET_LEN]);
-        // base64ct rejects padding, invalid alphabet and nonzero trailing bits.
-        Base64UrlUnpadded::decode(encoded, &mut secret[..])
-            .map_err(|_| SessionTokenError::Invalid)?;
-        Ok(Self { secret })
+        Secret::parse(&SESSION, wire)
+            .map(|secret| Self { secret })
+            .ok_or(SessionTokenError::Invalid)
     }
 }
 
@@ -131,6 +117,9 @@ pub struct SessionInfo {
     #[sqlx(try_from = "jiff_sqlx::Timestamp")]
     pub expires_at: Timestamp,
     pub state: SessionState,
+    /// Whether the identity the session was issued for is verified. An
+    /// unverified one authenticates only inside its namespace's grace period.
+    pub identity_verified: bool,
 }
 
 /// A committed successor session and its newly generated bearer secret.
@@ -154,37 +143,41 @@ pub enum Rotation {
     Denied,
 }
 
-/// Trusted adapter audience. A namespace name or table is not an authority.
+/// Trusted adapter audience and what it requires of an identity. A namespace
+/// name or table is not an authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionScope {
     pub org_id: Uuid,
     pub app_id: Uuid,
+    /// How long an unverified identity still authenticates after its creation.
+    pub unverified_grace: UnverifiedGrace,
 }
 
 const LOAD_SESSION_SQL: &str = "\
-SELECT session_id, org_id, app_id, user_id, expires_at, state
-FROM session_context($1)";
+SELECT session_id, org_id, app_id, user_id, expires_at, state, identity_verified
+FROM session_context($1, $2)";
 
 const ROTATE_SESSION_SQL: &str = "\
-SELECT outcome, session_id, org_id, app_id, user_id, expires_at, retry_after
-FROM rotate_session($1, $2, $3, $4, $5)";
+SELECT outcome, session_id, org_id, app_id, user_id, expires_at, retry_after, identity_verified
+FROM rotate_session($1, $2, $3, $4, $5, $6)";
 
 /// Revokes the presented token's whole family, with one event per session.
 const REVOKE_SESSION_SQL: &str = "SELECT revoke_session($1)";
 
 const LOAD_SCOPED_SQL: &str = "\
-SELECT session_id, org_id, app_id, user_id, expires_at, state
-FROM session_context($1) WHERE org_id = $2 AND app_id = $3";
+SELECT session_id, org_id, app_id, user_id, expires_at, state, identity_verified
+FROM session_context($1, $2) WHERE org_id = $3 AND app_id = $4";
 
 // Materialization gates the mutating function. FOR UPDATE rechecks scope after
 // waits and prevents a concurrent scope change between selection and mutation.
 const ROTATE_SCOPED_SQL: &str = "\
 WITH scoped AS MATERIALIZED (
     SELECT token_digest FROM sessions
-    WHERE token_digest = $1 AND org_id = $6 AND app_id = $7 FOR UPDATE
+    WHERE token_digest = $1 AND org_id = $7 AND app_id = $8 FOR UPDATE
 )
-SELECT r.outcome, r.session_id, r.org_id, r.app_id, r.user_id, r.expires_at, r.retry_after
-FROM scoped CROSS JOIN LATERAL rotate_session(scoped.token_digest, $2, $3, $4, $5) r";
+SELECT r.outcome, r.session_id, r.org_id, r.app_id, r.user_id, r.expires_at, r.retry_after,
+       r.identity_verified
+FROM scoped CROSS JOIN LATERAL rotate_session(scoped.token_digest, $2, $3, $4, $5, $6) r";
 
 const REVOKE_SCOPED_SQL: &str = "\
 WITH scoped AS MATERIALIZED (
@@ -204,9 +197,11 @@ impl SessionInfo {
 /// Authenticates an issued, unexpired token against current access.
 ///
 /// Current access is the account, app and grant, plus the credential and
-/// identity the session was issued for: revoking either ends it. This takes no
-/// row locks, so reads never queue behind one another on the shared app row;
-/// every state is read at statement time.
+/// identity the session was issued for: revoking either ends it, and an
+/// unverified identity never authenticates (see [`load_session_in_scope`] for a
+/// namespace's grace period). This takes no row locks, so reads never queue
+/// behind one another on the shared app row; every state is read at statement
+/// time.
 ///
 /// # Errors
 ///
@@ -216,7 +211,8 @@ pub async fn load_session(pool: &PgPool, token: &SessionToken) -> Result<Session
     load(pool, token, None).await
 }
 
-/// Loads a session only in the adapter's trusted org/app scope.
+/// Loads a session only in the adapter's trusted org/app scope, admitting an
+/// unverified identity within the scope's grace period.
 ///
 /// # Errors
 ///
@@ -237,9 +233,11 @@ async fn load(
     scope: Option<SessionScope>,
 ) -> Result<SessionInfo, Error> {
     let digest = token.digest();
+    let grace = scope.map_or(UnverifiedGrace::NONE, |scope| scope.unverified_grace);
     let mut query =
         sqlx::query_as(if scope.is_some() { LOAD_SCOPED_SQL } else { LOAD_SESSION_SQL })
-            .bind(&digest.as_bytes()[..]);
+            .bind(&digest.as_bytes()[..])
+            .bind(grace.as_secs());
     if let Some(scope) = scope {
         query = query.bind(scope.org_id).bind(scope.app_id);
     }
@@ -311,7 +309,8 @@ pub async fn rotate_session(
     rotate(pool, token, sessions, None).await
 }
 
-/// Rotates only a token in the adapter's trusted scope.
+/// Rotates only a token in the adapter's trusted scope, admitting an
+/// unverified identity within the scope's grace period.
 ///
 /// # Errors
 ///
@@ -334,6 +333,7 @@ async fn rotate(
     let successor = SessionToken::generate().map_err(|_| Error::SessionTokenGeneration)?;
     let digest = token.digest();
     let next_digest = successor.digest();
+    let grace = scope.map_or(UnverifiedGrace::NONE, |scope| scope.unverified_grace);
     // The function waits on locks and re-reads afterwards, so it must not
     // inherit a deployment's REPEATABLE READ transaction default.
     let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
@@ -343,7 +343,8 @@ async fn rotate(
             .bind(&next_digest.as_bytes()[..])
             .bind(sessions.ttl.as_secs())
             .bind(sessions.max_lifetime.as_secs())
-            .bind(i64::from(sessions.min_rotation_interval));
+            .bind(i64::from(sessions.min_rotation_interval))
+            .bind(grace.as_secs());
     if let Some(scope) = scope {
         query = query.bind(scope.org_id).bind(scope.app_id);
     }
@@ -374,6 +375,7 @@ impl Rotation {
                         user_id: row.try_get("user_id")?,
                         expires_at: expires_at.to_jiff(),
                         state: SessionState::Issued,
+                        identity_verified: row.try_get("identity_verified")?,
                     },
                     token: successor,
                 }))

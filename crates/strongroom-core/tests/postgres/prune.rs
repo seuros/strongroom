@@ -61,7 +61,7 @@ async fn pruning_expires_live_rows_then_deletes_terminal_ones_within_its_limit()
         .await
         .expect("expire the session");
     let swept = prune(&pool, retention, 100).await.expect("expiry sweep");
-    assert_eq!(swept, PruneReport { expired: 1, sessions: 0, events: 0 });
+    assert_eq!(swept, PruneReport { expired: 1, sessions: 0, tokens: 0, events: 0 });
     let state: String = sqlx::query_scalar("SELECT state FROM sessions WHERE id = $1")
         .bind(session.session_id)
         .fetch_one(&pool)
@@ -89,7 +89,7 @@ async fn pruning_expires_live_rows_then_deletes_terminal_ones_within_its_limit()
     retired(&pool, 5, i64::from(retention.events_days.get()) + 1).await;
     assert_eq!(counts(&pool).await, (6, 6));
     let swept = prune(&pool, retention, 2).await.expect("bounded sweep");
-    assert_eq!(swept, PruneReport { expired: 0, sessions: 2, events: 2 });
+    assert_eq!(swept, PruneReport { expired: 0, sessions: 2, tokens: 0, events: 2 });
     assert_eq!(counts(&pool).await, (4, 4));
     let mut sweeps = 1;
     while prune(&pool, retention, 2).await.expect("repeat sweep") != PruneReport::default() {

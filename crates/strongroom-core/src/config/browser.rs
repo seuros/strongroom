@@ -1,4 +1,5 @@
-//! Validated browser origins. No wildcard, path, credentials or opaque origin.
+//! Validated browser origins. No wildcard, path, credentials or opaque origin;
+//! plain HTTP only on loopback.
 
 use super::{ConfigError, invalid};
 use serde::Deserialize;
@@ -36,17 +37,7 @@ impl BrowserOrigin {
             return Err(error());
         }
         let url = Url::parse(value).map_err(|_| error())?;
-        let local = match url.host() {
-            Some(Host::Domain(host)) => host == "localhost",
-            Some(Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        };
-        if !(url.scheme() == "https" || (url.scheme() == "http" && local))
-            || url.host_str().is_none_or(|host| host.contains('*'))
-            || value.contains('@')
-            || !url.username().is_empty()
-            || url.password().is_some()
+        if !web_url(value, &url)
             || url.path() != "/"
             || url.query().is_some()
             || url.fragment().is_some()
@@ -60,6 +51,21 @@ impl BrowserOrigin {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// HTTPS, or HTTP on a loopback host, with a real host and no credentials.
+fn web_url(value: &str, url: &Url) -> bool {
+    let local = match url.host() {
+        Some(Host::Domain(host)) => host == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    (url.scheme() == "https" || (url.scheme() == "http" && local))
+        && url.host_str().is_some_and(|host| !host.contains('*'))
+        && !value.contains('@')
+        && url.username().is_empty()
+        && url.password().is_none()
 }
 
 #[cfg(test)]

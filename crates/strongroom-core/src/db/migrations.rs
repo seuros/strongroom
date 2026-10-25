@@ -20,7 +20,8 @@ const LOGIN_HARDENING_SQL: &str = include_str!("../../migrations/007_login_harde
 const SESSION_BINDING_SQL: &str = include_str!("../../migrations/008_session_binding.sql");
 const PASSWORD_REPLACEMENT_SQL: &str =
     include_str!("../../migrations/009_password_replacement.sql");
-const UPGRADES: [(i64, &str); 8] = [
+const REGISTRATION_SQL: &str = include_str!("../../migrations/010_registration.sql");
+const UPGRADES: [(i64, &str); 9] = [
     (2, SESSION_ACCESS_SQL),
     (3, PASSWORD_CREDENTIALS_SQL),
     (4, SESSION_SECRETS_SQL),
@@ -29,8 +30,14 @@ const UPGRADES: [(i64, &str); 8] = [
     (7, LOGIN_HARDENING_SQL),
     (8, SESSION_BINDING_SQL),
     (9, PASSWORD_REPLACEMENT_SQL),
+    (10, REGISTRATION_SQL),
 ];
 const SCHEMA_PLACEHOLDER: &str = "{{schema}}";
+/// Longest wait for one table lock once the migration holds its advisory lock.
+///
+/// A migration that waits for a busy table queues every later query on that
+/// table behind it, logins included: give up instead and let the operator retry.
+pub const TABLE_LOCK_TIMEOUT: &str = "3s";
 
 /// The schema version this build serves: the newest migration in `migrations/`.
 /// The daemon refuses any other version, so there is no second copy of it.
@@ -77,6 +84,9 @@ pub async fn run(pool: &PgPool, schema: &SchemaName) -> Result<MigrationOutcome,
         .bind(format!("strongroom:migrations:{schema}"))
         .execute(&mut *tx)
         .await?;
+    // After the advisory lock: another migrator may take the connection's own
+    // (maintenance) bound to finish, but no table lock may queue traffic long.
+    execute(&mut tx, format!("SET LOCAL lock_timeout = '{TABLE_LOCK_TIMEOUT}'")).await?;
     let exists: bool =
         sqlx::query_scalar(SCHEMA_EXISTS_SQL).bind(schema.as_str()).fetch_one(&mut *tx).await?;
     if !exists {

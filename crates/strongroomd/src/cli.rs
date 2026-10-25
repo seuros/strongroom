@@ -5,9 +5,12 @@ use std::path::PathBuf;
 
 use usage_rs::{Args, Cli, Subcommands};
 
-/// Strongroom public daemon: serves `/auth/*` and `/me`, plus health endpoints on
-/// the loopback admin listener. Refuses to start unless the database schema is
-/// exactly the version this build serves.
+/// Strongroom daemon: serves `/auth/*`, `/me` and verification links.
+///
+/// Also the service API on its own listener when configured, and health
+/// endpoints on the loopback admin listener. Refuses to start unless the
+/// database schema is exactly the version this build serves and every
+/// configured service key is readable.
 #[derive(Cli, Debug)]
 #[usage(bin = "strongroomd", version, unknown_flags = "error", args_override_self = false)]
 pub struct Public {

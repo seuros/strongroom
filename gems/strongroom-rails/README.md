@@ -1,8 +1,9 @@
-# strongroom-rails — existing-user login adapter
+# strongroom-rails — login and registration adapter
 
 Rails adapter for [Strongroom](https://github.com/seuros/strongroom), a Postgres-first authentication kernel
 that acts as your application's security coprocessor: Rails never sees password
-hashes or session secrets. Registration, MFA, JWT minting and automatic routes
+hashes or session secrets. Registration goes through the kernel's service API
+from your server; MFA, password recovery, JWT minting, mail and automatic routes
 are deliberately absent.
 
 > **Status: pre-production.** Strongroom has not been audited and is not approved
@@ -30,6 +31,9 @@ Requires Ruby **4.0+** and Rails **8.1+** (currently Rails 8.x).
 - [x] Request-level resolver and an optional Warden strategy.
 - [x] Trusted subject resolution into an allowlisted local model/table, followed by
   an application-supplied active/confirmed/MFA/cohort eligibility check.
+- [x] Registration, verification links and the account event feed through the
+  kernel's service listener, with the namespace's service key (see
+  [Registration](#registration)). Sessions report `identity_verified`.
 
 It never finds users by email, creates local accounts, dynamically constantizes
 table names, overrides `current_user`, installs routes or falls back to legacy
@@ -99,7 +103,9 @@ authenticate (for example an asset build without credentials) can opt out with
 Add additional `Account` objects to the registry for other approved namespaces.
 At most 16 are supported; names, tables and same-issuer audiences must be distinct.
 Pass actual model classes, never class names from parameters/configuration.
-`register` defaults false; true records future policy only and adds no route.
+`register` defaults false; `register: true` needs a client configured with
+`service_endpoint:` and `service_key:` and enables `register_account` and
+`issue_verification` on the account. The gem still installs no route.
 
 Controllers opt in explicitly and keep their own frontend response contract:
 
@@ -281,6 +287,98 @@ sent on a connection the server then dropped raises `Unavailable`. Pools are
 per process; a forked child never touches its parent's sockets. Call
 `transport.close` to drop idle connections at shutdown.
 
+## Registration
+
+The kernel serves registration on its service listener (`server.service_listen`,
+loopback or a private network), authenticated by the namespace's service key.
+Give the client both; the key never appears in `inspect`, `pp` or YAML:
+
+```ruby
+client = Strongroom::Client.new(
+  endpoint: ENV.fetch("STRONGROOM_ENDPOINT"), issuer: "https://auth.example.com", namespace: "users",
+  org_id: ENV.fetch("STRONGROOM_USERS_ORG_ID"), app_id: ENV.fetch("STRONGROOM_USERS_APP_ID"),
+  service_endpoint: ENV.fetch("STRONGROOM_SERVICE_ENDPOINT"), service_key: ENV.fetch("STRONGROOM_USERS_SERVICE_KEY")
+)
+users = Strongroom::Rails::Account.new(client: client, table: "users", model: User, register: true,
+  resolve: ..., eligible: ...)
+
+registration = users.register_account(external_id: user.id.to_s, identity: params[:email],
+  password: params[:password])
+registration.created   # false for a replay of the same external_id and address
+VerificationMailer.with(user: user).confirm.deliver_later   # the user, never the token
+```
+
+Issue the link where the mail is built, so the token never becomes a job
+argument (ActiveJob stores and logs those):
+
+```ruby
+class VerificationMailer < ApplicationMailer
+  def confirm
+    user = params.fetch(:user)
+    link = Rails.configuration.x.strongroom_accounts.fetch(:users)
+      .issue_verification(user_id: user.strongroom_user_id)
+    # The token goes in the fragment of a link to your own page: browsers never
+    # send a fragment, so neither your logs nor a Referer header see it.
+    @url = "https://app.example.com/email/confirm##{link.token.reveal}"
+    mail(to: user.email, subject: "Confirm your address")
+  end
+end
+```
+
+If the token must travel through a job, pass it only in an argument your own
+`ActiveJob::Serializers::ObjectSerializer` encrypts (with
+`ActiveSupport::MessageEncryptor`), or call `deliver_now` from the request.
+Never pass the URL or `link.token.reveal` to `deliver_later`.
+
+The page at `/email/confirm` shows a button; its click posts the fragment to
+the kernel's public listener (the gem does not proxy it). List the page's origin
+in the kernel's `[browser] allowed_origins`:
+
+```js
+await fetch(`${STRONGROOM_ORIGIN}/accounts/users/verify`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "X-Strongroom-Request": "1" },
+  body: JSON.stringify({ token: location.hash.slice(1) }),
+}); // 200 {"status": "verified" | "already_verified"}, 400 {"error": "invalid_token", "reason": ...}
+```
+
+A mail scanner that fetches the link only fetches your page: nothing it sends
+verifies the address.
+
+- `register` (on the client; `register_account` on an account) creates the
+  account with an unverified email identity. Replaying the same `external_id`
+  and address returns the original receipt and changes nothing, before any
+  password check. It raises `Strongroom::BindingConflict` (the external ID is
+  bound to another address), `Strongroom::IdentityTaken` (another account holds
+  the address) or `Strongroom::InvalidPassword` with `reason` `too_short`,
+  `too_long` or `invalid`. `IdentityTaken` tells your server an address has an
+  account: do not tell the person signing up.
+- `cancel_registration(external_id:)` deletes a registration whose address was
+  never verified (a squatted address, a stale sign-up); the address and the
+  external ID are free again. It raises `Strongroom::AlreadyVerified`,
+  `Strongroom::IdentityDisabled`, `Strongroom::NotFound`, or `Strongroom::Busy`
+  while one of its sessions is mid-rotation (retry).
+- `issue_verification(user_id:)` returns a `Strongroom::Verification` whose
+  `token` is redacted everywhere and is never a session credential. Earlier
+  links stop working. It raises `Strongroom::AlreadyVerified` or
+  `Strongroom::NotFound`.
+- `events(after: nil, limit: 100)` returns a `Strongroom::EventPage` of
+  `Strongroom::Event`s (`Provision`, `Register`, `RegistrationCancel`,
+  `VerificationIssue`, `IdentityVerify`, `PasswordHashUpgrade`,
+  `PasswordReplace`, `Revoke`); keep `page.next` and pass it as `after:`.
+  `next` is `nil` for an empty page: ask again later with the cursor you have.
+  `page.oldest_at` is the oldest event the kernel still holds; if your last
+  event is older, retention pruned events you never read. `Strongroom::CursorAhead`
+  means the kernel's database is behind your cursor (restored or failed over):
+  drop the cursor and read from the start.
+- `Strongroom::Session#identity_verified` is `false` only for an unverified
+  identity inside the namespace's `unverified_grace_hours`; with the default of
+  `0` an unverified identity cannot log in at all.
+
+Service-key refusals raise `Strongroom::ProtocolError` (a deployment error, not
+a user's), rate limits `Strongroom::RateLimited`/`Busy` with `retry_after`. The
+Railtie maps `Conflict`s to 409, `InvalidPassword` to 422 and `NotFound` to 404.
+
 ## Running the daemon
 
 This gem is only the client: it ships no binary and needs none to install. The
@@ -310,9 +408,11 @@ The two gems are versioned separately.
   Local eligibility checks do not synchronize kernel account state or revoke
   all remote sessions. Password changes/resets, disablement and MFA enablement
   still need authoritative credential/state updates and invalidation.
-- This release is an existing, confirmed, password-only cohort. Real admins,
-  MFA-required/unverified accounts and registration remain on their explicitly
-  selected legacy owner. Do not use failure fallback or mislabel MFA state.
+- Imports remain an existing, confirmed, password-only cohort; registration
+  creates unverified accounts the kernel refuses until they are verified (or
+  until a configured grace runs out). Real admins and MFA-required accounts
+  remain on their explicitly selected legacy owner. Do not use failure fallback
+  or mislabel MFA state.
 - Define old-cookie/JWT retirement and canonical-session-bound compatibility
   before cutting an existing application over. This gem does not preserve existing JWT/frontend
   contracts automatically or share Rails signing secrets with Strongroom.
@@ -322,7 +422,7 @@ The two gems are versioned separately.
   Ruby/parser/network/framework copies cannot be reliably erased. Do not log
   headers, cookie jars, passwords, transport bodies or explicit token strings.
   The Railtie adds parameter filters; separately audit proxy/middleware/APM logs.
-- Registration/mail/recovery, bulk mapping orchestration, session families,
+- Mail delivery, password recovery and change, bulk mapping orchestration,
   remote admin operations, deployment SLOs and production approval are not shipped.
 
 ## Local checks (no installs, network or database required)
@@ -405,8 +505,15 @@ directory; it may also name the RubyGems launchers of an installed `strongroomd`
 - Exercises the Rails helpers through in-memory Rack/HTTPS requests, encrypted
   cookies, CSRF and a full-scope trusted mapping into synthetic local records.
   It does not validate a real ActiveRecord binding store, browser TLS or an existing application.
-- Checks the database for two bcrypt upgrades, two rotations and no live sessions,
-  and the daemon's `/admin/metrics` for the exact login outcomes.
+- Registers an account through the service listener with a key minted for the
+  run, proves replay idempotency and the typed refusals, that the account
+  cannot log in before its link is confirmed and that a `GET` of the link does
+  nothing, then confirms it by `POST` on the public listener and logs in with
+  `identity_verified` true, reads the event feed, and cancels a squatted
+  registration so the address can be registered again.
+- Checks the database for two bcrypt upgrades, one verified registration, two
+  rotations and no live sessions, and the daemon's `/admin/metrics` for the
+  exact login, registration and verification outcomes.
 - Bounds subprocesses and kills/reaps its owned process groups, drops its schema
   and removes temporary files on completion or handled failure/interruption.
   The caller remains responsible for stopping the supplied PostgreSQL server.

@@ -355,7 +355,10 @@ fn the_sample_copy_matches_the_deployment_sample() {
 
 #[test]
 fn sample_configuration_is_valid_once_given_a_database_url() {
-    assert!(!SAMPLE.contains("url ="), "the sample must not carry credentials");
+    assert!(
+        !SAMPLE.lines().any(|line| line.trim_start_matches(['#', ' ']).starts_with("url =")),
+        "the sample must not carry credentials"
+    );
     let config: Config = SAMPLE
         .replacen(
             "[database]",
@@ -365,9 +368,47 @@ fn sample_configuration_is_valid_once_given_a_database_url() {
         .parse()
         .expect("sample config");
     assert_eq!(config.login_limits, LoginLimits::default());
+    assert_eq!(config.registration_limits, RegistrationLimits::default());
+    assert_eq!(config.verification_issue_limits, VerificationIssueLimits::default());
+    assert_eq!(config.verify_limits, VerifyLimits::default());
+    assert_eq!(config.passwords, PasswordPolicy::default());
+    assert_eq!(config.retention, RetentionConfig::default());
     assert_eq!(config.cookies, CookieConfig::default());
     assert!(config.server.listen.ip().is_loopback());
     assert_eq!(config.server.trusted_proxies.len(), 2);
+    assert!(config.server.service_listen.is_none(), "no namespace, no service listener");
+}
+
+/// The sample with its commented-out settings (`# key = ...`, `# [table]`)
+/// switched on, prose comments left alone.
+fn uncommented(sample: &str) -> String {
+    sample
+        .lines()
+        .map(|line| {
+            let setting = line.strip_prefix("# ").filter(|rest| {
+                rest.starts_with('[')
+                    || rest.split_once(" = ").is_some_and(|(key, _)| {
+                        !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    })
+            });
+            setting.unwrap_or(line)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn the_samples_commented_namespaces_are_valid_once_enabled() {
+    let enabled = uncommented(SAMPLE).replacen(
+        "[database]",
+        "[database]\nurl = \"postgres://strongroom@localhost/strongroom\"",
+        1,
+    );
+    let config: Config = enabled.parse().expect("the sample's namespaces, enabled");
+    let users = config.accounts.get("users").expect("users namespace");
+    assert!(users.register && users.service_key_env.is_some());
+    assert!(!config.accounts.get("admin").expect("admin namespace").register);
+    assert!(config.server.service_listen.is_some_and(|addr| addr.ip().is_loopback()));
 }
 
 #[test]
@@ -514,4 +555,45 @@ fn login_limits_default_and_partial_overrides_are_validated() {
         format!("{VALID}\n[login_limits]\nglobal_per_second = 4\n").parse::<Config>().is_err(),
         "old integer-only rate settings must not be silently reinterpreted"
     );
+}
+
+#[test]
+fn the_service_listener_is_loopback_and_separate_unless_explicitly_opened() {
+    let listen = "listen = \"0.0.0.0:8080\"";
+    let cases: &[(&str, Option<&str>)] = &[
+        ("service_listen = \"127.0.0.1:8082\"", Some("127.0.0.1:8082")),
+        ("service_listen = \"[::1]:8082\"", Some("[::1]:8082")),
+        ("service_listen = \"10.0.0.5:8082\"", None),
+        ("service_listen = \"10.0.0.5:8082\"\nservice_allow_remote = true", Some("10.0.0.5:8082")),
+        ("service_listen = \"0.0.0.0:8080\"\nservice_allow_remote = true", None),
+        ("service_listen = \"127.0.0.1:8081\"", None),
+        ("", None),
+    ];
+    for (service, expected) in cases {
+        let edited = edited(&[(listen, &format!("listen = \"0.0.0.0:8080\"\n{service}"))]);
+        let actual = edited.parse::<Config>().map(|config| config.server.service_listen);
+        match expected {
+            Some(addr) => {
+                let addr = addr.parse::<SocketAddr>().expect("socket address");
+                assert_eq!(actual.expect("valid service listener"), Some(addr), "{service:?}");
+            }
+            None if service.is_empty() => assert_eq!(actual.expect("optional"), None),
+            None => assert_matches!(
+                actual,
+                Err(ConfigError::Invalid { field: "server.service_listen", .. }),
+                "{service:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn retention_covers_verification_links() {
+    let defaults = VALID.parse::<Config>().expect("defaults").retention;
+    assert_eq!(defaults, RetentionConfig::default());
+    assert_eq!(defaults.tokens_days.get(), 30);
+    let tuned: Config = format!("{VALID}\n[retention]\ntokens_days = 7\n").parse().expect("tuned");
+    assert_eq!(tuned.retention.tokens_days.get(), 7);
+    assert_eq!(tuned.retention.sessions_days.get(), 30);
+    assert!(format!("{VALID}\n[retention]\ntokens_days = 0\n").parse::<Config>().is_err());
 }

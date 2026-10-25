@@ -1,8 +1,15 @@
-//! `strongroomd`: the public API daemon (`/auth/*`, `/me`, health).
+//! `strongroomd`: the API daemon (`/auth/*`, `/me`, verification links, the
+//! service API, health).
 
+use anyhow::Context as _;
 use strongroomd::cli::Public;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    strongroomd::run_public(Public::parse()).await
+fn main() -> anyhow::Result<()> {
+    // Service keys leave the environment while the process is single-threaded.
+    let boot = strongroomd::boot_public(Public::parse())?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?
+        .block_on(strongroomd::run_public(boot))
 }

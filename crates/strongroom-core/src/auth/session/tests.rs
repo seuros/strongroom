@@ -1,4 +1,5 @@
 use super::*;
+use crate::auth::secret::SECRET_LEN;
 use jiff::SignedDuration;
 
 const ZERO_TOKEN: &str = "sr1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -58,14 +59,14 @@ fn token_parser_rejects_wrong_lengths_prefixes_and_uuid_credentials() {
 fn token_parser_rejects_noncanonical_alphabet_padding_and_trailing_bits() {
     // B/C/D have nonzero unused low bits and would otherwise alias a final A.
     for last in ['B', 'C', 'D', '+', '/', '=', '!', '\0', '\n', ' '] {
-        let wire = format!("{TOKEN_PREFIX}{}{last}", "A".repeat(42));
+        let wire = format!("{}{}{last}", SESSION.prefix, "A".repeat(42));
         assert_eq!(wire.len(), SessionToken::WIRE_LEN);
         assert_eq!(
             wire.parse::<SessionToken>().expect_err("noncanonical token"),
             SessionTokenError::Invalid
         );
     }
-    let unicode = format!("{TOKEN_PREFIX}{}é", "A".repeat(41));
+    let unicode = format!("{}{}é", SESSION.prefix, "A".repeat(41));
     assert_eq!(unicode.len(), SessionToken::WIRE_LEN);
     assert!(unicode.parse::<SessionToken>().is_err());
     assert!(format!("{ZERO_TOKEN}=").parse::<SessionToken>().is_err());
@@ -73,13 +74,17 @@ fn token_parser_rejects_noncanonical_alphabet_padding_and_trailing_bits() {
 
 #[test]
 fn token_encoding_uses_the_url_safe_alphabet() {
-    let token = SessionToken { secret: Zeroizing::new([0xff; TOKEN_SECRET_LEN]) };
+    let token = SessionToken::generate_with(|bytes| {
+        bytes.fill(0xff);
+        Ok(())
+    })
+    .expect("injected random source");
     let wire = token.expose();
     assert_eq!(wire.len(), SessionToken::WIRE_LEN);
     assert!(wire.contains('_'));
     assert!(!wire.contains(['+', '/', '=']));
     let parsed: SessionToken = wire.parse().expect("URL-safe token");
-    assert_eq!(parsed.secret[..], token.secret[..]);
+    assert_eq!(parsed.secret.bytes(), token.secret.bytes());
 }
 
 #[test]
@@ -115,7 +120,7 @@ fn token_generation_uses_the_random_source_bytes() {
         Ok(())
     })
     .expect("injected random source");
-    assert_eq!(token.secret[..], [0xa5; TOKEN_SECRET_LEN]);
+    assert_eq!(token.secret.bytes(), &[0xa5; SECRET_LEN]);
 }
 
 #[test]
@@ -138,6 +143,7 @@ fn validity_requires_issued_state_and_unexpired() {
         user_id: Uuid::nil(),
         expires_at,
         state,
+        identity_verified: true,
     };
     let before = expires_at - SignedDuration::from_secs(1);
     let cases = [

@@ -11,7 +11,7 @@ use crate::auth::password::{
     verify_discarded, verify_dummy,
 };
 use crate::auth::session::SessionToken;
-use crate::config::SessionTtl;
+use crate::config::{SessionTtl, UnverifiedGrace};
 use crate::domain::identity::canonical;
 use crate::error::{AuthError, Error};
 use crate::machines::account::AccountState;
@@ -30,6 +30,15 @@ pub struct LoginRequest<'a> {
     pub password: &'a str,
 }
 
+/// What a login issues and whom it admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginPolicy {
+    /// Lifetime of the issued session.
+    pub ttl: SessionTtl,
+    /// How long after its creation an unverified identity may still log in.
+    pub unverified_grace: UnverifiedGrace,
+}
+
 /// A freshly issued session.
 #[derive(Debug)]
 pub struct LoginResult {
@@ -37,10 +46,13 @@ pub struct LoginResult {
     pub user_id: Uuid,
     pub expires_at: Timestamp,
     pub token: SessionToken,
+    /// Whether the identity that logged in is verified; an unverified one got
+    /// in only inside its grace period.
+    pub identity_verified: bool,
 }
 
 /// Everything a login decision needs, as read by `login_snapshot`/`login_context`.
-#[derive(FromRow)]
+#[derive(Clone, Copy, FromRow)]
 struct LoginContext<'r> {
     user_id: Uuid,
     credential_id: Uuid,
@@ -51,12 +63,17 @@ struct LoginContext<'r> {
     credential_state: CredentialState,
     credential_hash: &'r str,
     app_state: &'r str,
+    /// Verified, or unverified inside the grace period, by the database clock.
+    identity_admitted: bool,
 }
 
+/// The identity's creation time is immutable, so reading it beside the locked
+/// context needs no lock of its own; the grace rule is the one sessions use.
 const LOGIN_CONTEXT_SQL: &str = "\
-SELECT user_id, account_state, app_grant_state, identity_state,
-       credential_state, credential_hash, app_state, credential_id, identity_id
-FROM login_context($1, $2, $3, $4)";
+SELECT lc.user_id, lc.account_state, lc.app_grant_state, lc.identity_state,
+       lc.credential_state, lc.credential_hash, lc.app_state, lc.credential_id, lc.identity_id,
+       identity_admitted(lc.identity_state, i.created_at, $5) AS identity_admitted
+FROM login_context($1, $2, $3, $4) lc JOIN identities i ON i.id = lc.identity_id";
 
 /// Highest active bcrypt cost in store, which sizes refusal and padding work so
 /// neither an unknown identity nor an upgraded one is recognizable by how long
@@ -73,20 +90,23 @@ WHERE kind = 'password' AND state = 'Active'
 
 /// Lock-free read of the same decision, used while the hash is verified.
 const LOGIN_SNAPSHOT_SQL: &str = "\
-SELECT user_id, account_state, app_grant_state, identity_state,
-       credential_state, credential_hash, app_state, credential_id, identity_id
-FROM login_snapshot($1, $2, $3, $4)";
+SELECT ls.user_id, ls.account_state, ls.app_grant_state, ls.identity_state,
+       ls.credential_state, ls.credential_hash, ls.app_state, ls.credential_id, ls.identity_id,
+       identity_admitted(ls.identity_state, i.created_at, $5) AS identity_admitted
+FROM login_snapshot($1, $2, $3, $4) ls JOIN identities i ON i.id = ls.identity_id";
 
 /// Upgrade exactly the verified row, recording only non-secret audit data.
 const UPGRADE_PASSWORD_SQL: &str = "\
 WITH upgraded AS (
     UPDATE credentials SET secret_hash = $1, updated_at = clock_timestamp()
     WHERE id = $2 AND secret_hash = $3 AND state = 'Active'
-    RETURNING id, user_id
+    RETURNING id, user_id, identity_id
 ), logged AS (
     INSERT INTO events
-        (org_id, app_id, actor_type, actor_id, subject_type, subject_id, event_type, at)
-    SELECT $4, $5, 'user', user_id, 'credential', id, 'PasswordHashUpgrade', clock_timestamp()
+        (org_id, app_id, actor_type, actor_id, subject_type, subject_id, event_type, at,
+         user_id, identity_id)
+    SELECT $4, $5, 'user', user_id, 'credential', id, 'PasswordHashUpgrade', clock_timestamp(),
+           user_id, identity_id
     FROM upgraded
 )
 SELECT id FROM upgraded";
@@ -112,7 +132,10 @@ WITH issued AS (
 )
 SELECT id, expires_at FROM issued";
 
-/// Verifies a password login and issues a session valid for `ttl`.
+/// Verifies a password login and issues a session under `policy`.
+///
+/// A [`SessionTtl`] alone is the strict policy: an unverified identity is
+/// refused like a disabled one.
 ///
 /// The hash is verified outside any transaction, so concurrent attempts on one
 /// principal never serialize on row locks while a KDF runs. The locked context
@@ -130,19 +153,21 @@ SELECT id, expires_at FROM issued";
 /// # Errors
 ///
 /// [`Error::Auth`] when the identity is unknown, any layer (app, account, grant,
-/// identity, credential) is inactive, or the password is wrong; [`Error::Db`] when a
-/// query fails or a stored state is not one the machines declare.
+/// identity, credential) is inactive, the identity is unverified past its
+/// grace, or the password is wrong; [`Error::Db`] when a query fails or a
+/// stored state is not one the machines declare.
 pub async fn login_with_password(
     pool: &PgPool,
     request: LoginRequest<'_>,
-    ttl: SessionTtl,
+    policy: impl Into<LoginPolicy>,
 ) -> Result<LoginResult, Error> {
-    if let Some(result) = attempt_login(pool, request, ttl).await? {
+    let policy = policy.into();
+    if let Some(result) = attempt_login(pool, request, policy).await? {
         return Ok(result);
     }
     // The verified record changed under us, typically a concurrent login's own
     // upgrade. Verify the current record once more; never loop beyond that.
-    attempt_login(pool, request, ttl)
+    attempt_login(pool, request, policy)
         .await?
         .ok_or_else(|| Error::Auth(AuthError::InvalidCredentials))
 }
@@ -151,8 +176,9 @@ pub async fn login_with_password(
 async fn attempt_login(
     pool: &PgPool,
     request: LoginRequest<'_>,
-    ttl: SessionTtl,
+    policy: LoginPolicy,
 ) -> Result<Option<LoginResult>, Error> {
+    let grace = policy.unverified_grace.as_secs();
     // Stored values are canonical, so a submitted address must be too; an
     // uncanonicalizable value is simply an identity that cannot exist.
     // Size denial and padding work before verifying anything, so an upgraded
@@ -166,6 +192,7 @@ async fn attempt_login(
         .bind(request.app_id)
         .bind(request.identity_kind)
         .bind(&identity)
+        .bind(grace)
         .fetch_optional(pool)
         .await?;
     let Some(snapshot) = snapshot else {
@@ -196,6 +223,7 @@ async fn attempt_login(
         .bind(request.app_id)
         .bind(request.identity_kind)
         .bind(&identity)
+        .bind(grace)
         .fetch_optional(&mut *tx)
         .await?;
     let Some(row) = row else {
@@ -238,7 +266,7 @@ async fn attempt_login(
         .bind(request.org_id)
         .bind(request.app_id)
         .bind(SessionState::Issued)
-        .bind(ttl.as_secs())
+        .bind(policy.ttl.as_secs())
         .bind(&digest.as_bytes()[..])
         .bind(locked.credential_id)
         .bind(locked.identity_id)
@@ -252,6 +280,7 @@ async fn attempt_login(
         user_id: locked.user_id,
         expires_at: expires_at.to_jiff(),
         token,
+        identity_verified: locked.identity_state == IdentityState::Verified,
     }))
 }
 
@@ -293,7 +322,14 @@ impl LoginContext<'_> {
         (self.account_state == AccountState::Active).ok_or(AuthError::AccountInactive)?;
         (self.app_grant_state == AppGrantState::Granted).ok_or(AuthError::GrantInactive)?;
         (self.identity_state != IdentityState::Disabled).ok_or(AuthError::IdentityDisabled)?;
+        self.identity_admitted.ok_or(AuthError::IdentityUnverified)?;
         (self.credential_state == CredentialState::Active).ok_or(AuthError::CredentialInactive)
+    }
+}
+
+impl From<SessionTtl> for LoginPolicy {
+    fn from(ttl: SessionTtl) -> Self {
+        Self { ttl, unverified_grace: UnverifiedGrace::NONE }
     }
 }
 
@@ -309,6 +345,7 @@ impl fmt::Debug for LoginContext<'_> {
             .field("credential_state", &self.credential_state)
             .field("credential_hash", &"<redacted>")
             .field("app_state", &self.app_state)
+            .field("identity_admitted", &self.identity_admitted)
             .finish()
     }
 }

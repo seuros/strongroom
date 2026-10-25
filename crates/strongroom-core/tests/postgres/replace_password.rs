@@ -358,7 +358,14 @@ async fn version_nine_upgrade_is_atomic_keeps_sessions_and_revokes_public_execut
     genuine_version(&pool, &schema, 8).await;
     seed(&pool).await;
     let receipt = import(&pool, IMPORT, true).await;
-    let session = attempt(&pool, IMPORTED, OLD_PASSWORD).await.expect("login at version 8");
+    // Today's login statements need version 10; bind a session as 0.1 did.
+    let token = preexisting_bound_session(
+        &pool,
+        receipt.user_id,
+        receipt.identity_id,
+        receipt.credential_id,
+    )
+    .await;
     sqlx::raw_sql(AssertSqlSafe(format!(
         "CREATE FUNCTION {schema}.fail_v9() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN RAISE EXCEPTION 'injected ledger failure'; END $$;
@@ -385,13 +392,13 @@ async fn version_nine_upgrade_is_atomic_keeps_sessions_and_revokes_public_execut
     .expect("remove injection");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 8, to: 9 }
+        MigrationOutcome::Upgraded { from: 8, to: 10 }
     );
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("repeat"),
         MigrationOutcome::AlreadyPresent
     );
-    load_session(&pool, &session.token).await.expect("009 leaves sessions alone");
+    load_session(&pool, &token).await.expect("009 and 010 leave verified sessions alone");
     assert!(
         !publicly_executable(&pool, "replace_provisioned_password(uuid,uuid,text,text,text)").await
     );
@@ -400,6 +407,6 @@ async fn version_nine_upgrade_is_atomic_keeps_sessions_and_revokes_public_execut
         Ok(ReplacementOutcome::Replaced { revoked_credential_id, .. })
             if revoked_credential_id == receipt.credential_id
     );
-    denied(&pool, &session.token).await;
+    denied(&pool, &token).await;
     cleanup(&pool, &schema).await;
 }

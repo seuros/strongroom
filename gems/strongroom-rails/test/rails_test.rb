@@ -136,6 +136,23 @@ class RailsAdapterTest < Minitest::Test
     assert_equal replacement, @browser.cookie_jar["strongroom_users"]
   end
 
+  def test_only_registering_accounts_reach_the_registration_routes
+    users = Rails.application.config.x.strongroom_accounts.fetch(:users)
+    admin = Rails.application.config.x.strongroom_accounts.fetch(:admin)
+    receipt = {"user_id" => SecureRandom.uuid, "identity_id" => SecureRandom.uuid, "identity_state" => "Unverified"}
+    @service_transport.instance_variable_get(:@responses) << response(status: 201, data: receipt)
+    registered = users.register_account(external_id: "app-1", identity: "new@example.test", password: "correct horse")
+    assert registered.created
+    assert_equal ["/accounts/users/service/registrations"], @service_transport.requests.map { it[:path] }
+    [-> { admin.register_account(external_id: "x", identity: "x@example.test", password: "x" * 12) },
+     -> { admin.cancel_registration(external_id: "x") },
+     -> { admin.issue_verification(user_id: SecureRandom.uuid) }].each do |call|
+      assert_match(/not enabled for admin/, assert_raises(Strongroom::ConfigurationError, &call).message)
+    end
+    assert_match(/no service_endpoint/, assert_raises(Strongroom::ConfigurationError) { admin.events }.message)
+    assert_equal 1, @service_transport.requests.size, "refusals never reach the kernel"
+  end
+
   def test_configuration_is_explicit_and_registration_is_policy_only
     admin = Rails.application.config.x.strongroom_accounts.fetch(:admin)
     refute admin.register

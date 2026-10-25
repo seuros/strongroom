@@ -2,6 +2,7 @@
 # The harness sets STRONGROOM_ADMIN_LISTEN to a free loopback port per run.
 [server]
 listen = "__LISTEN__"
+service_listen = "__SERVICE_LISTEN__"
 
 [database]
 url = "__DATABASE_URL__"
@@ -32,11 +33,14 @@ identity_keys_per_shard = 1024
 # No [cookies] table: the kernel's default `__Host-strongroom_session` is what
 # the gem's default `cookie_base` must read.
 
+# Registration on the service listener; the harness puts a fresh key in this
+# variable. No grace: an unverified identity cannot log in.
 [accounts.users]
 table = "users"
-register = true # Deliberately still no registration endpoint.
+register = true
 org_id = "00000000-0000-7000-8000-000000000001"
 app_id = "00000000-0000-7000-8000-000000000002"
+service_key_env = "STRONGROOM_RAILS_USERS_SERVICE_KEY"
 
 [accounts.admin]
 table = "admin_users"

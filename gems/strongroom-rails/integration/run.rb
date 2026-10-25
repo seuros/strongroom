@@ -35,6 +35,9 @@ class RealBackendValidation
       raise IntegrationFailure, "build both release daemon binaries first" unless File.executable?(File.join(@bin, name))
     end
     @schema = "strongroom_rails_#{SecureRandom.hex(12)}"
+    # The namespace's service key, minted per run: only its digest stays in the daemon.
+    @service_key = "srk1_#{SecureRandom.urlsafe_base64(32, false)}"
+    @secrets = [*@secrets, @service_key].sort_by { -it.length }
   end
 
   def run
@@ -136,9 +139,10 @@ class RealBackendValidation
   end
 
   def write_config
-    port, @admin_port = free_ports(2)
+    port, @admin_port, service_port = free_ports(3)
     text = File.read(File.join(FIXTURES, "server.toml"))
       .sub("__LISTEN__", "127.0.0.1:#{port}")
+      .sub("__SERVICE_LISTEN__", "127.0.0.1:#{service_port}")
       .sub('"__DATABASE_URL__"', JSON.generate(@url))
       .sub("__SCHEMA__", @schema)
     @limits = LIMITS.to_h do |key|
@@ -147,6 +151,7 @@ class RealBackendValidation
     end
     @config = private_file("server.toml", text)
     @endpoint = "http://127.0.0.1:#{port}"
+    @service_endpoint = "http://127.0.0.1:#{service_port}"
   end
 
   def free_ports(count)
@@ -159,7 +164,7 @@ class RealBackendValidation
   def start_server
     @server_log = private_file("strongroomd.log", "")
     env = {"STRONGROOM_CONFIG" => @config, "STRONGROOM_ADMIN_LISTEN" => "127.0.0.1:#{@admin_port}",
-           "RUST_LOG" => "info", "NO_COLOR" => "1"}
+           "STRONGROOM_RAILS_USERS_SERVICE_KEY" => @service_key, "RUST_LOG" => "info", "NO_COLOR" => "1"}
     @server = Bundler.with_unbundled_env do
       IntegrationProcess.new(env, File.join(@bin, "strongroomd"), errors: @server_log)
     end
@@ -201,7 +206,8 @@ class RealBackendValidation
     installed = Gem::Installer.at(archive, install_dir: home, ignore_dependencies: true,
       wrappers: false, document: []).install
     context = private_file("context.json", JSON.generate(
-      endpoint: @endpoint, accounts: accounts, login_limits: @limits, gem_root: installed.full_gem_path))
+      endpoint: @endpoint, service_endpoint: @service_endpoint, service_key: @service_key,
+      accounts: accounts, login_limits: @limits, gem_root: installed.full_gem_path))
     gemfile = private_file("Gemfile", File.read(File.join(FIXTURES, "Gemfile")))
     env = {"STRONGROOM_TEST_CONTEXT" => context, "STRONGROOM_TEST_DATABASE_URL" => nil,
            "STRONGROOM_TEST_GEM_VERSION" => package.spec.version.to_s,
@@ -223,10 +229,11 @@ class RealBackendValidation
 
   def verify_database
     snapshot = JSON.parse(sql(File.read(File.join(FIXTURES, "verification.sql"))))
-    expected = {"principals" => 2, "receipts" => 2, "upgraded_credentials" => 2,
-                "upgrade_events" => 2, "rotations" => 2, "live_sessions" => 0}
+    expected = {"principals" => 3, "receipts" => 2, "registrations" => 1, "verified_registrations" => 1,
+                "upgraded_credentials" => 3, "upgrade_events" => 2, "rotations" => 2, "live_sessions" => 0}
     raise IntegrationFailure, "post-test database invariants failed: #{snapshot}" unless snapshot == expected
-    puts "Database verified: two principals/receipts, two bcrypt upgrades, two rotations, zero live sessions."
+    puts "Database verified: two imports and one verified registration, two bcrypt upgrades, " \
+      "two rotations, zero live sessions."
   end
 
   def verify_metrics
@@ -235,14 +242,27 @@ class RealBackendValidation
     logins = reply.body.scan(/^strongroom_login_total\{outcome="([a-z_]+)"\} (\d+)$/)
       .to_h { |outcome, count| [outcome, Integer(count, 10)] }
     others = reply.body.scan(/^(strongroom_[a-z_]+_total) (\d+)$/).to_h { |name, count| [name, Integer(count, 10)] }
-    refusals = 2 + @limits.fetch("identity_burst")
-    expected = {"success" => 5, "refused" => refusals, "invalid" => 0, "forbidden" => 1,
+    # Two wrong passwords, the identity budget's burst and one unverified login.
+    refusals = 3 + @limits.fetch("identity_burst")
+    expected = {"success" => 6, "refused" => refusals, "invalid" => 0, "forbidden" => 1,
                 "throttled_client" => 0, "throttled_global" => 0, "throttled_identity" => 1,
                 "busy" => 0, "unavailable" => 0, "error" => 0}
     unless logins == expected && !others.empty? && others.values.all?(&:zero?)
       raise IntegrationFailure, "daemon metrics #{logins} #{others} differ from the expected #{expected}"
     end
-    puts "Metrics verified: 5 logins, #{refusals} refusals, 1 forbidden, 1 identity throttle, " \
+    service = reply.body.scan(/^(strongroom_(?:registration|registration_cancel|verification_issue|verify)_total)\{outcome="([a-z_]+)"\} (\d+)$/)
+      .to_h { |name, outcome, count| ["#{name}:#{outcome}", Integer(count, 10)] }.select { |_, count| count.positive? }
+    expected_service = {"strongroom_registration_total:created" => 3, "strongroom_registration_total:replayed" => 1,
+                        "strongroom_registration_total:refused" => 3, "strongroom_registration_cancel_total:cancelled" => 2,
+                        "strongroom_registration_cancel_total:refused" => 2,
+                        "strongroom_verification_issue_total:issued" => 1,
+                        "strongroom_verification_issue_total:refused" => 2, "strongroom_verify_total:verified" => 1,
+                        "strongroom_verify_total:already_verified" => 1, "strongroom_verify_total:invalid" => 1,
+                        "strongroom_verify_total:forbidden" => 1}
+    unless service == expected_service
+      raise IntegrationFailure, "service metrics #{service} differ from the expected #{expected_service}"
+    end
+    puts "Metrics verified: 6 logins, #{refusals} refusals, 1 forbidden, 1 identity throttle, " \
       "no client/global throttles, busy answers, timeouts or errors."
   end
 end

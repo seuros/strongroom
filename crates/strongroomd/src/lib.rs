@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use sqlx::PgPool;
-use strongroom_core::config::{ADMIN_LISTEN_ENV, Config, SchemaName};
+use strongroom_core::config::{ADMIN_LISTEN_ENV, Config, SchemaName, ServiceKeys};
 use strongroom_core::db::migrations::{self, LATEST_VERSION, MigrationOutcome};
 use strongroom_core::db::pool::{self, Timeouts};
 use strongroom_core::db::prune;
 use strongroom_http::admin::AdminState;
 use strongroom_http::public::PublicState;
+use strongroom_http::service::ServiceState;
 use strongroom_http::{Limits, ServeError, Shutdown};
 use tokio::task::JoinSet;
 use tracing::level_filters::LevelFilter;
@@ -29,17 +30,54 @@ mod replace_password;
 /// Pool shutdown after the drain; connections still out by then are abandoned.
 const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Checks the schema, then serves the public API and health endpoints until
-/// SIGTERM/SIGINT.
+/// What the daemon reads before its runtime starts.
+pub struct Boot {
+    cli: cli::Public,
+    config: Config,
+    service_keys: ServiceKeys,
+}
+
+/// Sets up logging, loads the config and takes the service keys out of the
+/// environment: only their digests stay in memory, and no thread or child
+/// process can read the variables afterwards.
+///
+/// Call it from `main` before starting any runtime or thread: it changes the
+/// process environment.
 ///
 /// # Errors
 ///
-/// Fails when tracing, the config, the database, the schema check or a listener
-/// cannot be set up, or when a listener stops with an error.
-pub async fn run_public(cli: cli::Public) -> anyhow::Result<()> {
+/// Fails when tracing, the config or a service key cannot be set up. The
+/// variables are removed even then.
+pub fn boot_public(cli: cli::Public) -> anyhow::Result<Boot> {
     init_tracing()?;
-
     let config = load_config(&cli.config, |key| env::var_os(key))?;
+    // A missing key must stop the boot before anything connects.
+    let service_keys = config.accounts.service_keys(|key| env::var_os(key));
+    for variable in config.accounts.service_key_vars() {
+        forget_variable(variable);
+    }
+    let service_keys = service_keys.context("reading service keys")?;
+    Ok(Boot { cli, config, service_keys })
+}
+
+/// Removes `variable` from the process environment.
+#[allow(unsafe_code)]
+fn forget_variable(variable: &str) {
+    // SAFETY: only `boot_public` calls this, and `main` calls `boot_public`
+    // before it builds the Tokio runtime: the process has a single thread, so
+    // nothing reads or writes the environment concurrently.
+    unsafe { env::remove_var(variable) };
+}
+
+/// Checks the schema, then serves the public API, health endpoints and, when
+/// configured, the service API until SIGTERM/SIGINT.
+///
+/// # Errors
+///
+/// Fails when the database, the schema check or a listener cannot be set up,
+/// or when a listener stops with an error.
+pub async fn run_public(boot: Boot) -> anyhow::Result<()> {
+    let Boot { cli, config, service_keys } = boot;
     if config.server.listen.ip().is_loopback() && config.server.trusted_proxies.is_empty() {
         tracing::warn!(
             "loopback listener without server.trusted_proxies: clients behind a local proxy \
@@ -57,20 +95,37 @@ pub async fn run_public(cli: cli::Public) -> anyhow::Result<()> {
         return Err(error);
     }
 
-    let state = PublicState::new(pool.clone(), &config).context("rendering the session cookie")?;
+    let state = PublicState::new(pool.clone(), &config)
+        .context("rendering the session cookie and verification redirects")?;
     let health = AdminState::new(pool.clone(), config.database.schema.clone(), state.metrics());
+    let service = config
+        .server
+        .service_listen
+        .map(|addr| {
+            ServiceState::new(pool.clone(), &config, &service_keys, state.metrics())
+                .map(|s| (addr, s))
+        })
+        .transpose()?;
     let listener = strongroom_http::bind(config.server.listen).await?;
     let admin = strongroom_http::bind(config.server.admin_listen).await?;
+    let service = match service {
+        Some((addr, state)) => Some((strongroom_http::bind(addr).await?, state)),
+        None => None,
+    };
     let shutdown = Shutdown::new(termination().context("installing signal handlers")?);
     tracing::info!(
         listen = %config.server.listen,
         admin = %config.server.admin_listen,
-        "serving the public API and health endpoints",
+        service = %config.server.service_listen.map_or_else(|| "-".to_owned(), |addr| addr.to_string()),
+        "serving the public API, health endpoints and service API",
     );
     let limits = Limits::public(&config.server);
     let mut servers = JoinSet::new();
     servers.spawn(strongroom_http::public::serve(listener, state, limits, shutdown.guard()));
     servers.spawn(strongroom_http::admin::serve(admin, health, shutdown.guard()));
+    if let Some((listener, state)) = service {
+        servers.spawn(strongroom_http::service::serve(listener, state, limits, shutdown.guard()));
+    }
     let grace = Duration::from_secs(config.server.shutdown_grace_seconds.get().into());
     let served = drain(shutdown, servers, grace).await;
     if tokio::time::timeout(POOL_CLOSE_TIMEOUT, pool.close()).await.is_err() {
@@ -120,8 +175,9 @@ async fn prune(config: &Config, limit: u32) -> anyhow::Result<()> {
     pool.close().await;
     let swept = swept.context("pruning sessions and events")?;
     println!(
-        "expired {} sessions, deleted {} sessions and {} events (limit {limit} per class)",
-        swept.expired, swept.sessions, swept.events
+        "expired {} sessions, deleted {} sessions, {} verification links and {} events \
+         (limit {limit} per class)",
+        swept.expired, swept.sessions, swept.tokens, swept.events
     );
     Ok(())
 }

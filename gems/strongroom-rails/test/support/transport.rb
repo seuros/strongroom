@@ -2,13 +2,11 @@
 
 # MOCKED: upstream protocol fixtures only. These do not exercise the Rust server.
 class QueueTransport
-  attr_reader :requests
+  attr_reader :requests, :endpoint
 
-  def initialize(*responses)
-    @responses, @requests = responses, []
+  def initialize(*responses, endpoint: Fixtures::ENDPOINT)
+    @responses, @requests, @endpoint = responses, [], endpoint
   end
-
-  def endpoint = Fixtures::ENDPOINT
 
   def call(method, path, headers:, body: nil)
     @requests << {method: method, path: path, headers: headers, body: body}
@@ -54,7 +52,7 @@ class StatefulTransport
   def issue(login:)
     @token = "sr1_#{SecureRandom.urlsafe_base64(32, false)}"
     @metadata = @metadata.merge("session_id" => SecureRandom.uuid)
-    data = login ? @metadata.slice("session_id", "user_id", "expires_at") : @metadata
+    data = login ? @metadata.slice("session_id", "user_id", "expires_at", "identity_verified") : @metadata
     response(data: data, headers: {"set-cookie" => "__Host-strongroom_session_#{@namespace}=#{@token}; Path=/; Secure; HttpOnly; SameSite=Lax"})
   end
 end

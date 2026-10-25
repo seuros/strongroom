@@ -2,11 +2,15 @@
 //! Table names are metadata, never kernel SQL or permission to create tables.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 
 use serde::Deserialize;
 use uuid::Uuid;
 
+use zeroize::Zeroizing;
+
 use super::{ConfigError, SchemaName, invalid};
+use crate::auth::service_key::ServiceKeyDigest;
 use crate::auth::session::SessionScope;
 
 /// Omitted/empty retains the legacy single-scope endpoints.
@@ -19,18 +23,52 @@ pub struct AccountsConfig(BTreeMap<String, AccountConfig>);
 pub struct AccountConfig {
     /// Allowlisted application-adapter table; Strongroom never queries it.
     pub table: AdapterTable,
-    /// Future registration policy only; no registration route exists yet.
+    /// Self-service registration and verification links on the service
+    /// listener, and link confirmation on the public one. Needs `service_key_env`.
     #[serde(default)]
     pub register: bool,
     /// Trusted namespace binding, not taken from a login request.
     pub org_id: Uuid,
     pub app_id: Uuid,
+    /// Environment variable holding this namespace's service key.
+    #[serde(default)]
+    pub service_key_env: Option<EnvName>,
+    /// How long a verification link stays valid.
+    #[serde(default)]
+    pub verification_ttl_hours: VerificationTtl,
+    /// How long an unverified identity may still log in, from its creation.
+    #[serde(default)]
+    pub unverified_grace_hours: UnverifiedGrace,
+    /// `NOTIFY strongroom_events` for this namespace's feed events. Off by
+    /// default: NOTIFY serializes notifying commits across the whole server.
+    #[serde(default)]
+    pub notify_events: bool,
 }
 
 /// A plain adapter table identifier, not SQL, a path or a schema-qualified name.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct AdapterTable(SchemaName);
+
+/// An environment variable name: `[A-Z_][A-Z0-9_]*`, at most 128 bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct EnvName(String);
+
+/// Hours a verification link stays valid: 1 to 720 (30 days).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "u16")]
+pub struct VerificationTtl(u16);
+
+/// Hours an unverified identity may log in and keep its sessions after its
+/// creation: 0 (never) to 8760 (one year). Verified identities are unaffected.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "u16")]
+pub struct UnverifiedGrace(u16);
+
+/// Each namespace's service key digest, read from its environment at boot.
+#[derive(Debug, Default, Clone)]
+pub struct ServiceKeys(BTreeMap<String, ServiceKeyDigest>);
 
 impl TryFrom<String> for AdapterTable {
     type Error = ConfigError;
@@ -49,10 +87,95 @@ impl AdapterTable {
     }
 }
 
+impl TryFrom<String> for EnvName {
+    type Error = ConfigError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let bytes = value.as_bytes();
+        (bytes.first().is_some_and(|b| b.is_ascii_uppercase() || *b == b'_')
+            && bytes.len() <= 128
+            && bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'))
+        .ok_or(invalid(
+            "accounts.service_key_env",
+            "must be an environment variable name: [A-Z_][A-Z0-9_]*, at most 128 bytes",
+        ))?;
+        Ok(Self(value))
+    }
+}
+
+impl EnvName {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl VerificationTtl {
+    #[must_use]
+    pub const fn hours(self) -> u16 {
+        self.0
+    }
+
+    /// Lifetime in seconds, as bound to Postgres `bigint` parameters.
+    #[must_use]
+    pub const fn as_secs(self) -> i64 {
+        self.0 as i64 * 3600
+    }
+}
+
+impl Default for VerificationTtl {
+    fn default() -> Self {
+        Self(72)
+    }
+}
+
+impl TryFrom<u16> for VerificationTtl {
+    type Error = ConfigError;
+
+    fn try_from(hours: u16) -> Result<Self, Self::Error> {
+        (1..=720)
+            .contains(&hours)
+            .ok_or(invalid("accounts.verification_ttl_hours", "must be between 1 and 720 hours"))?;
+        Ok(Self(hours))
+    }
+}
+
+impl UnverifiedGrace {
+    /// An unverified identity never authenticates.
+    pub const NONE: Self = Self(0);
+
+    #[must_use]
+    pub const fn hours(self) -> u16 {
+        self.0
+    }
+
+    /// The grace in seconds, as bound to Postgres `bigint` parameters.
+    #[must_use]
+    pub const fn as_secs(self) -> i64 {
+        self.0 as i64 * 3600
+    }
+}
+
+impl TryFrom<u16> for UnverifiedGrace {
+    type Error = ConfigError;
+
+    fn try_from(hours: u16) -> Result<Self, Self::Error> {
+        (hours <= 8760).ok_or(invalid(
+            "accounts.unverified_grace_hours",
+            "must be between 0 and 8760 hours (one year)",
+        ))?;
+        Ok(Self(hours))
+    }
+}
+
 impl AccountConfig {
     #[must_use]
     pub const fn scope(&self) -> SessionScope {
-        SessionScope { org_id: self.org_id, app_id: self.app_id }
+        SessionScope {
+            org_id: self.org_id,
+            app_id: self.app_id,
+            unverified_grace: self.unverified_grace_hours,
+        }
     }
 }
 
@@ -69,6 +192,61 @@ impl AccountsConfig {
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &AccountConfig)> {
         self.0.iter().map(|(name, account)| (name.as_str(), account))
+    }
+
+    /// Whether any namespace is served on the service listener.
+    #[must_use]
+    pub fn uses_service_listener(&self) -> bool {
+        self.0.values().any(|account| account.service_key_env.is_some())
+    }
+
+    /// The apps whose feed events send `NOTIFY strongroom_events`.
+    pub fn notify_apps(&self) -> impl Iterator<Item = Uuid> {
+        self.0.values().filter(|account| account.notify_events).map(|account| account.app_id)
+    }
+
+    /// The environment variables holding service keys, one per keyed namespace.
+    pub fn service_key_vars(&self) -> impl Iterator<Item = &str> {
+        self.0.values().filter_map(|account| account.service_key_env.as_ref().map(EnvName::as_str))
+    }
+
+    /// Reads and digests each configured service key from `env`.
+    ///
+    /// Only the daemon calls this: operator commands never need the keys.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::ServiceKey`] naming the namespace and variable when the
+    /// variable is unset, not UTF-8, malformed, or holds another namespace's key.
+    pub fn service_keys(
+        &self,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<ServiceKeys, ConfigError> {
+        let mut keys = BTreeMap::new();
+        for (name, account) in &self.0 {
+            let Some(variable) = &account.service_key_env else {
+                continue;
+            };
+            let refuse = |reason| ConfigError::ServiceKey {
+                namespace: name.clone(),
+                variable: variable.as_str().to_owned(),
+                reason,
+            };
+            let value = env(variable.as_str()).ok_or_else(|| refuse("is not set"))?;
+            // Zeroized on every path, including a value that is not UTF-8.
+            let bytes = Zeroizing::new(value.into_encoded_bytes());
+            let value = str::from_utf8(&bytes).map_err(|_| refuse("is not valid UTF-8"))?;
+            let digest = ServiceKeyDigest::from_key(value).map_err(|_| {
+                refuse(
+                    "must hold `srk1_` followed by 43 base64url characters encoding 32 random \
+                     bytes",
+                )
+            })?;
+            let shared = keys.values().any(|other: &ServiceKeyDigest| other.same_key(&digest));
+            (!shared).ok_or_else(|| refuse("holds the same key as another namespace"))?;
+            keys.insert(name.clone(), digest);
+        }
+        Ok(ServiceKeys(keys))
     }
 
     pub(super) fn validate(&self) -> Result<(), ConfigError> {
@@ -98,15 +276,33 @@ impl AccountsConfig {
                 other_name != name
                     && (other.org_id == account.org_id
                         || other.app_id == account.app_id
-                        || other.table == account.table)
+                        || other.table == account.table
+                        || (other.service_key_env.is_some()
+                            && other.service_key_env == account.service_key_env))
             }) {
                 return Err(invalid(
                     "accounts",
-                    "namespaces must have distinct orgs, apps and adapter tables",
+                    "namespaces must have distinct orgs, apps, adapter tables and service keys",
                 ));
             }
+            (!account.register || account.service_key_env.is_some())
+                .ok_or(invalid("accounts.register", "needs `service_key_env`"))?;
         }
         Ok(())
+    }
+}
+
+impl ServiceKeys {
+    /// The digest for `namespace`, when it has a service key.
+    #[must_use]
+    pub fn get(&self, namespace: &str) -> Option<&ServiceKeyDigest> {
+        self.0.get(namespace)
+    }
+
+    /// Builds the set directly, for embedders that hold their keys elsewhere.
+    #[must_use]
+    pub fn from_digests(keys: impl IntoIterator<Item = (String, ServiceKeyDigest)>) -> Self {
+        Self(keys.into_iter().collect())
     }
 }
 

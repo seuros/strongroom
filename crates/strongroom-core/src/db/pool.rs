@@ -105,15 +105,24 @@ pub async fn schema_version(
         .await
 }
 
+/// The setting the `events_notify` trigger reads: comma-separated app IDs.
+pub const NOTIFY_APPS_SETTING: &str = "strongroom.notify_apps";
+
 fn options(config: &DatabaseConfig, timeouts: Timeouts) -> Result<PgConnectOptions, sqlx::Error> {
     let millis = |duration: Duration| duration.as_millis().to_string();
-    Ok(config.url.parse::<PgConnectOptions>()?.options([
+    let options = config.url.parse::<PgConnectOptions>()?.options([
         ("search_path", config.schema.as_str().to_owned()),
         ("client_min_messages", "error".to_owned()),
         ("statement_timeout", millis(timeouts.statement)),
         ("lock_timeout", millis(timeouts.lock)),
         ("idle_in_transaction_session_timeout", millis(timeouts.idle_in_transaction)),
-    ]))
+    ]);
+    // Unset means no app notifies: the trigger reads a missing setting as empty.
+    if config.notify_apps.is_empty() {
+        return Ok(options);
+    }
+    let apps = config.notify_apps.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+    Ok(options.options([(NOTIFY_APPS_SETTING, apps)]))
 }
 
 #[cfg(test)]

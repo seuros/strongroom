@@ -12,14 +12,21 @@ const fn active() -> LoginContext<'static> {
         credential_state: CredentialState::Active,
         credential_hash: "",
         app_state: "Active",
+        identity_admitted: true,
     }
 }
 
 #[test]
 fn ensure_active_checks_every_layer() {
-    let cases: [(LoginContext<'static>, Result<(), AuthError>); 7] = [
+    let unverified = LoginContext { identity_state: IdentityState::Unverified, ..active() };
+    let cases: [(LoginContext<'static>, Result<(), AuthError>); 8] = [
         (active(), Ok(())),
-        (LoginContext { identity_state: IdentityState::Unverified, ..active() }, Ok(())),
+        // Inside its grace period; the database decides that by its own clock.
+        (unverified, Ok(())),
+        (
+            LoginContext { identity_admitted: false, ..unverified },
+            Err(AuthError::IdentityUnverified),
+        ),
         (LoginContext { app_state: "Disabled", ..active() }, Err(AuthError::AppInactive)),
         (
             LoginContext { account_state: AccountState::Suspended, ..active() },
@@ -30,7 +37,11 @@ fn ensure_active_checks_every_layer() {
             Err(AuthError::GrantInactive),
         ),
         (
-            LoginContext { identity_state: IdentityState::Disabled, ..active() },
+            LoginContext {
+                identity_state: IdentityState::Disabled,
+                identity_admitted: false,
+                ..active()
+            },
             Err(AuthError::IdentityDisabled),
         ),
         (

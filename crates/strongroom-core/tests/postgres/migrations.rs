@@ -48,7 +48,7 @@ async fn startup_upgrades_version_three_once_without_revoking_new_tokens() {
     .expect("legacy retired bearer");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade version 3"),
-        MigrationOutcome::Upgraded { from: 3, to: 9 }
+        MigrationOutcome::Upgraded { from: 3, to: 10 }
     );
     let states: Vec<String> = sqlx::query_scalar("SELECT state FROM sessions")
         .fetch_all(&pool)
@@ -74,7 +74,7 @@ async fn startup_upgrades_version_three_once_without_revoking_new_tokens() {
             .fetch_all(&pool)
             .await
             .expect("version history");
-    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     cleanup(&pool, &schema).await;
 }
 
@@ -304,7 +304,7 @@ async fn legacy_upgrade_preserves_data_and_patches_session_functions() {
     assert_eq!(legacy_lookup, 1, "legacy lookup ignores suspension");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 1, to: 9 }
+        MigrationOutcome::Upgraded { from: 1, to: 10 }
     );
     let retired: String = sqlx::query_scalar("SELECT state FROM sessions WHERE id = $1")
         .bind(session)
@@ -404,5 +404,43 @@ async fn failed_upgrade_rolls_back_ledger_and_earlier_ddl() {
     .await
     .expect("session default");
     assert_eq!(default, "uuidv4()", "DDL before the failing statement must roll back");
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_migration_gives_up_on_a_busy_table_instead_of_queueing_traffic_behind_it() {
+    let (pool, schema) = database("busytable").await;
+    genuine_version(&pool, &schema, 9).await;
+    // A long transaction that has read `events`, as a busy login or report has.
+    let mut reader = pool.begin().await.expect("reader");
+    sqlx::query("SELECT count(*) FROM events").execute(&mut *reader).await.expect("read events");
+    let started = std::time::Instant::now();
+    let error = migrations::run(&pool, &schema).await.expect_err("the events lock is taken");
+    let waited = started.elapsed();
+    assert_eq!(
+        error.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref(),
+        Some("55P03"),
+        "lock_not_available: {error}"
+    );
+    assert!(waited >= std::time::Duration::from_secs(3), "{waited:?}");
+    assert!(waited < std::time::Duration::from_secs(9), "the serving bound is 10s: {waited:?}");
+    // Nothing of 010 stayed behind, and the reader was never disturbed.
+    let (version, tokens_reshaped): (i64, bool) = sqlx::query_as(
+        "SELECT (SELECT max(version) FROM _strongroom_migrations),
+                EXISTS (SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = $1 AND table_name = 'tokens'
+                          AND column_name = 'token_digest')",
+    )
+    .bind(schema.as_str())
+    .fetch_one(&mut *reader)
+    .await
+    .expect("rolled back");
+    assert_eq!((version, tokens_reshaped), (9, false));
+    reader.commit().await.expect("reader done");
+    assert_eq!(
+        migrations::run(&pool, &schema).await.expect("retry"),
+        MigrationOutcome::Upgraded { from: 9, to: 10 }
+    );
     cleanup(&pool, &schema).await;
 }
