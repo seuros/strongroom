@@ -273,9 +273,12 @@ async fn lookup_takes_no_row_locks_at_all() {
     .await
     .expect("a lookup must not wait for the app row");
     assert_eq!(loaded.expect("read while the app row is locked").session_id, session.session_id);
+    // Only this database's backends: on a shared server, other databases'
+    // transactions hold transaction ID locks of their own.
     let locked_by_reads: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_locks WHERE locktype IN ('tuple', 'transactionid')
-         AND pid <> pg_backend_pid() AND pid <> $1",
+        "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+         WHERE l.locktype IN ('tuple', 'transactionid') AND a.datname = current_database()
+           AND l.pid <> pg_backend_pid() AND l.pid <> $1",
     )
     .bind(
         sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
