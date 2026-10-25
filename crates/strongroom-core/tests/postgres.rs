@@ -65,6 +65,8 @@ mod passwords;
 mod provision;
 #[path = "postgres/prune.rs"]
 mod prune_tests;
+#[path = "postgres/recovery.rs"]
+mod recovery;
 #[path = "postgres/registration.rs"]
 mod registration;
 #[path = "postgres/replace_password.rs"]
@@ -203,7 +205,7 @@ async fn cleanup(pool: &PgPool, schema: &SchemaName) {
 }
 
 /// Upgrade files 002 onward, in order.
-const UPGRADE_SQL: [&str; 9] = [
+const UPGRADE_SQL: [&str; 10] = [
     include_str!("../migrations/002_session_access.sql"),
     include_str!("../migrations/003_password_credentials.sql"),
     include_str!("../migrations/004_session_secrets.sql"),
@@ -213,6 +215,7 @@ const UPGRADE_SQL: [&str; 9] = [
     include_str!("../migrations/008_session_binding.sql"),
     include_str!("../migrations/009_password_replacement.sql"),
     include_str!("../migrations/010_registration.sql"),
+    include_str!("../migrations/011_recovery.sql"),
 ];
 
 /// A genuine schema at `version`, built from the migration files themselves

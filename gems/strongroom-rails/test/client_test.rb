@@ -257,4 +257,50 @@ class ClientTest < Minitest::Test
     }
     assert_raises(Strongroom::ConfigurationError) { client(QueueTransport.new, namespace: "../admin") }
   end
+  def test_password_change_rotates_the_session_and_types_its_refusals
+    rotated = fixture("session").merge("session_id" => "00000000-0000-7000-8000-0000000000bb")
+    transport = QueueTransport.new(response(data: rotated, headers: issued_headers), response(data: rotated))
+    changed = client(transport).change_password(token: wire, current_password: "old password", new_password: "new password")
+    assert_equal [wire, rotated["session_id"]], [changed.token.reveal, changed.session.session_id]
+    first, second = transport.requests
+    assert_equal [:post, "/accounts/users/auth/password"], [first[:method], first[:path]]
+    assert_equal ["Bearer #{wire}", "1"], [first[:headers]["Authorization"], first[:headers]["X-Strongroom-Request"]]
+    assert_equal({"current_password" => "old password", "new_password" => "new password"}, JSON.parse(first[:body]))
+    assert_equal "/accounts/users/me", second[:path], "the rotated session is confirmed through /me"
+    refute_includes changed.inspect, wire
+
+    { response(status: 401, data: {"error" => "invalid credentials"}) => Strongroom::Unauthorized,
+      response(status: 409, data: {"error" => "identity_unverified"}) => Strongroom::IdentityUnverified,
+      response(status: 409, data: {"error" => "credential_changed"}) => Strongroom::CredentialChanged,
+      response(status: 409, data: {"error" => "made_up"}) => Strongroom::ProtocolError,
+      response(status: 422, data: {"error" => "invalid_password", "reason" => "made_up"}) => Strongroom::ProtocolError,
+      response(status: 429, headers: {"retry-after" => "7"}) => Strongroom::RateLimited,
+      response(status: 503, headers: {"retry-after" => "1"}) => Strongroom::Busy }.each do |reply, type|
+      error = assert_raises(type) {
+        client(QueueTransport.new(reply)).change_password(token: wire, current_password: "a", new_password: "b")
+      }
+      assert_equal 7, error.retry_after if reply.status == 429
+      refute_includes error.message, "old password"
+    end
+    error = assert_raises(Strongroom::InvalidPassword) {
+      client(QueueTransport.new(response(status: 422, data: {"error" => "invalid_password", "reason" => "too_short"})))
+        .change_password(token: wire, current_password: "a", new_password: "b")
+    }
+    assert_equal "too_short", error.reason
+    # A rotated session that /me does not confirm is revoked, never returned.
+    transport = QueueTransport.new(response(data: rotated, headers: issued_headers), response(data: fixture("session")),
+      response(status: 204))
+    assert_raises(Strongroom::ProtocolError) {
+      client(transport).change_password(token: wire, current_password: "a", new_password: "b")
+    }
+    assert_equal [:delete, "/accounts/users/auth/logout"], [transport.requests.last[:method], transport.requests.last[:path]]
+    [[nil, "b"], ["a", 7]].each do |current, new|
+      assert_raises(Strongroom::InvalidRequest) {
+        client(QueueTransport.new).change_password(token: wire, current_password: current, new_password: new)
+      }
+    end
+    assert_raises(Strongroom::Unauthorized) {
+      client(QueueTransport.new).change_password(token: "srr1_#{"A" * 43}", current_password: "a", new_password: "b")
+    }
+  end
 end

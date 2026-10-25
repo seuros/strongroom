@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use strongroom_core::auth::verification::{VerificationToken, Verify, consume_verification};
 
 use super::accounts::Account;
+use super::audit::shown;
 use super::client::Client;
 use super::response::{ApiError, json};
 use super::{PublicState, read_body};
@@ -94,10 +95,7 @@ fn record(state: &PublicState, account: &Account, client: Client, outcome: Verif
         target: "strongroom::verify",
         outcome = %outcome.label(),
         account = %account.name(),
-        client = %client.ip.map_or_else(|| "-".to_owned(), |ip| ip.to_string()),
+        client = %shown(client.ip),
         "verification link confirmed",
     );
 }
-
-#[cfg(test)]
-mod tests;

@@ -259,7 +259,7 @@ async fn app_lock_upgrade_is_atomic_and_preserves_existing_tokens() {
     .expect("remove injection");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 4, to: 10 }
+        MigrationOutcome::Upgraded { from: 4, to: migrations::LATEST_VERSION }
     );
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("repeat"),

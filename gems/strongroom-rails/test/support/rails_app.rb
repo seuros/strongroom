@@ -113,6 +113,12 @@ class AdapterTestController < ActionController::Base
     record = strongroom_rotate(namespace: :users)
     render json: {id: record.id}
   end
+
+  def change_password
+    record = strongroom_change_password(namespace: :users, current_password: params.fetch(:current_password),
+      new_password: params.fetch(:new_password))
+    render json: {id: record.id}
+  end
 end
 
 class AdapterApiController < ActionController::API
@@ -182,6 +188,7 @@ AdapterTestApp.routes.draw do
   get "/admin/me", to: "adapter_test#admin_me"
   delete "/logout", to: "adapter_test#logout"
   post "/rotate", to: "adapter_test#rotate"
+  post "/password", to: "adapter_test#change_password"
   post "/api/login", to: "adapter_api#login"
   post "/api/limited_login", to: "adapter_api#limited_login"
   get "/api/me", to: "adapter_api#me"

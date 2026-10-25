@@ -16,6 +16,14 @@ module Strongroom
   class AlreadyVerified < Conflict; end
   class IdentityDisabled < Conflict; end
 
+  # A password change for an unverified identity: nobody has proven they own
+  # the address, so knowing its password proves nothing. Nothing changed.
+  class IdentityUnverified < Conflict; end
+
+  # A password change from a session issued with a password the identity no
+  # longer logs in with: sign in again, then change it. Nothing changed.
+  class CredentialChanged < Conflict; end
+
   # The feed cursor names a point the kernel's database has not reached (it was
   # restored, failed over or copied): drop the cursor and read from the start.
   class CursorAhead < Conflict; end

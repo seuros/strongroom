@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use usage_rs::{Args, Cli, Subcommands};
 
-/// Strongroom daemon: serves `/auth/*`, `/me` and verification links.
+/// Strongroom daemon: serves `/auth/*`, `/me`, verification and recovery links.
 ///
 /// Also the service API on its own listener when configured, and health
 /// endpoints on the loopback admin listener. Refuses to start unless the

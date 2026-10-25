@@ -48,7 +48,7 @@ async fn startup_upgrades_version_three_once_without_revoking_new_tokens() {
     .expect("legacy retired bearer");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade version 3"),
-        MigrationOutcome::Upgraded { from: 3, to: 10 }
+        MigrationOutcome::Upgraded { from: 3, to: migrations::LATEST_VERSION }
     );
     let states: Vec<String> = sqlx::query_scalar("SELECT state FROM sessions")
         .fetch_all(&pool)
@@ -74,7 +74,7 @@ async fn startup_upgrades_version_three_once_without_revoking_new_tokens() {
             .fetch_all(&pool)
             .await
             .expect("version history");
-    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert!(versions.iter().copied().eq(1..=migrations::LATEST_VERSION), "{versions:?}");
     cleanup(&pool, &schema).await;
 }
 
@@ -304,7 +304,7 @@ async fn legacy_upgrade_preserves_data_and_patches_session_functions() {
     assert_eq!(legacy_lookup, 1, "legacy lookup ignores suspension");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 1, to: 10 }
+        MigrationOutcome::Upgraded { from: 1, to: migrations::LATEST_VERSION }
     );
     let retired: String = sqlx::query_scalar("SELECT state FROM sessions WHERE id = $1")
         .bind(session)
@@ -440,7 +440,7 @@ async fn a_migration_gives_up_on_a_busy_table_instead_of_queueing_traffic_behind
     reader.commit().await.expect("reader done");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("retry"),
-        MigrationOutcome::Upgraded { from: 9, to: 10 }
+        MigrationOutcome::Upgraded { from: 9, to: migrations::LATEST_VERSION }
     );
     cleanup(&pool, &schema).await;
 }

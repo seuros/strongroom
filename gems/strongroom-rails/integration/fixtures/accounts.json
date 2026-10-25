@@ -10,5 +10,11 @@
     "app_id": "00000000-0000-7000-8000-000000000012",
     "identity": "imported@example.test",
     "password": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  "recovered": {
+    "org_id": "00000000-0000-7000-8000-000000000001",
+    "app_id": "00000000-0000-7000-8000-000000000002",
+    "identity": "recovered@example.test",
+    "password": "legacy-pässword"
   }
 }

@@ -17,6 +17,7 @@ use throttle_machines::{GcraParams, KeyedGcra};
 const CONFIG: &str = include_str!("../../tests/fixtures/config.toml");
 
 mod load;
+mod namespaced;
 
 /// `(method, uri, headers, body, expected status, expected body)`.
 type Case<'a> = (Method, &'a str, Headers<'a>, &'a str, StatusCode, &'a str);
@@ -435,6 +436,40 @@ async fn session_endpoints_share_a_bound_and_never_queue() {
     let me = send(&app, request(Method::GET, "/me", &[], "")).await;
     assert_eq!(me.status, StatusCode::UNAUTHORIZED);
     assert_eq!(state.session_slots.available_permits(), 2);
+}
+
+#[tokio::test]
+async fn rotation_spends_client_and_session_budgets_before_the_database() {
+    let n = |value: u16| value.try_into().expect("nonzero");
+    let state = state_with(|config| {
+        config.rotation_limits.session_burst = n(2);
+        config.rotation_limits.session_period_seconds = n(u16::MAX);
+        config.rotation_limits.client_burst = n(5);
+        config.rotation_limits.client_period_seconds = n(u16::MAX);
+    });
+    let metrics = state.metrics();
+    let app = service(router(state));
+    let token = || {
+        let token = SessionToken::generate().expect("token");
+        format!("Bearer {}", token.expose().as_str())
+    };
+    let rotating = |bearer: &str, peer: &str| {
+        from_peer(request(Method::POST, "/auth/rotate", &[("authorization", bearer)], ""), ip(peer))
+    };
+    // One token: twice to the (closed) database, then refused before it.
+    let first = token();
+    let same = statuses(&app, (0..3).map(|_| rotating(&first, "198.51.100.7"))).await;
+    assert_eq!(same, [503, 503, 429], "per presented token");
+    let refused = send(&app, rotating(&first, "203.0.113.9")).await;
+    assert_eq!(refused.text(), r#"{"error":"rotation rate limited"}"#);
+    assert!(refused.headers.contains_key(header::RETRY_AFTER));
+    // Fresh tokens from the first client spend its own budget: five in all.
+    let fresh = statuses(&app, (0..3).map(|_| rotating(&token(), "198.51.100.7"))).await;
+    assert_eq!(fresh, [503, 503, 429], "per client");
+    // A missing or malformed credential is refused before any budget.
+    let unknown = send(&app, rotating("Bearer nope", "198.51.100.7")).await;
+    assert_eq!(unknown.status, StatusCode::UNAUTHORIZED);
+    assert!(metrics.render().contains("strongroom_rotations_rate_limited_total 3"));
 }
 
 #[tokio::test]

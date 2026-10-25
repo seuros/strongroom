@@ -9,8 +9,14 @@
 //!
 //! Registration takes the global budget before its body, then the identity
 //! budget and a work slot. Verification issuing takes the global budget, then
-//! the user's. A followed verification link takes the client's budget, then
-//! the global one.
+//! the user's; recovery issuing the global budget before its body, then the
+//! identity's. A followed verification link takes the client's budget, then
+//! the global one; a followed recovery link the same, then a work slot. A
+//! password change takes the global budget before its body and, once its
+//! session is known, the user's budget and a work slot. A rotation takes the
+//! client's budget, the router-wide one and the presented token's, all before
+//! the database. Cancellations and event feed reads take a router-wide budget
+//! of their own.
 //!
 //! No step queues. Budgets are per process, reset on restart and not shared
 //! between instances.
@@ -22,7 +28,9 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use strongroom_core::config::{
-    LoginLimits, RegistrationLimits, VerificationIssueLimits, VerifyLimits,
+    EventFeedLimits, LoginLimits, PasswordChangeLimits, RecoveryIssueLimits, RecoveryLimits,
+    RegistrationCancelLimits, RegistrationLimits, RotationLimits, VerificationIssueLimits,
+    VerifyLimits,
 };
 use throttle_machines::{Decision, GcraParams, KeyedGcra};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -44,6 +52,17 @@ pub enum Limiter {
     IssueUser,
     VerifyClient,
     VerifyGlobal,
+    RecoveryIssueGlobal,
+    RecoveryIssueIdentity,
+    RecoveryClient,
+    RecoveryGlobal,
+    PasswordChangeGlobal,
+    PasswordChangeUser,
+    CancelGlobal,
+    FeedGlobal,
+    RotationClient,
+    RotationGlobal,
+    RotationSession,
 }
 
 impl Limiter {
@@ -54,6 +73,16 @@ impl Limiter {
             Self::RegistrationGlobal | Self::RegistrationIdentity => "registration rate limited",
             Self::IssueGlobal | Self::IssueUser => "verification rate limited",
             Self::VerifyClient | Self::VerifyGlobal => "verify rate limited",
+            Self::RecoveryIssueGlobal | Self::RecoveryIssueIdentity => {
+                "recovery issue rate limited"
+            }
+            Self::RecoveryClient | Self::RecoveryGlobal => "recovery rate limited",
+            Self::PasswordChangeGlobal | Self::PasswordChangeUser => "password change rate limited",
+            Self::CancelGlobal => "cancellation rate limited",
+            Self::FeedGlobal => "event feed rate limited",
+            Self::RotationClient | Self::RotationGlobal | Self::RotationSession => {
+                "rotation rate limited"
+            }
         }
     }
 }
@@ -88,6 +117,49 @@ pub struct IssueAdmission {
 pub struct VerifyAdmission {
     clients: KeyedGcra<IpAddr>,
     global: KeyedGcra<()>,
+}
+
+/// New recovery links: router-wide before the body, then per identity (no
+/// mail-bombing an address, whether or not it has an account).
+#[derive(Debug)]
+pub struct RecoveryIssueAdmission {
+    global: KeyedGcra<()>,
+    identities: KeyedGcra<[u8; 32]>,
+}
+
+/// Followed recovery links on the public listener: per client and router-wide,
+/// then a work slot for the hash.
+#[derive(Debug)]
+pub struct RecoveryAdmission {
+    clients: KeyedGcra<IpAddr>,
+    global: KeyedGcra<()>,
+    workers: Semaphore,
+}
+
+/// Password changes on the public listener. Their caller is often the
+/// application's server, so the budgets are router-wide and per user.
+#[derive(Debug)]
+pub struct PasswordChangeAdmission {
+    global: KeyedGcra<()>,
+    users: KeyedGcra<Uuid>,
+    workers: Semaphore,
+}
+
+/// Explicit rotations: per client, router-wide, then per presented token, so a
+/// stolen session cannot be rotated (and its row held) as fast as a client
+/// can ask.
+#[derive(Debug)]
+pub struct RotationAdmission {
+    clients: KeyedGcra<IpAddr>,
+    global: KeyedGcra<()>,
+    sessions: KeyedGcra<[u8; 32]>,
+}
+
+/// One router-wide budget for a route family without a key of its own.
+#[derive(Debug)]
+pub struct Breaker {
+    limiter: Limiter,
+    budget: KeyedGcra<()>,
 }
 
 /// `attempts` per `period` sustained, bursting to `burst`, over at most
@@ -232,6 +304,154 @@ impl IssueAdmission {
     pub fn admit(&self, user: Uuid) -> Result<(), ApiError> {
         allow(Limiter::IssueGlobal, self.global.check(&()))?;
         allow(Limiter::IssueUser, self.users.check(&user))
+    }
+}
+
+impl RecoveryIssueAdmission {
+    pub fn new(limits: RecoveryIssueLimits) -> Self {
+        Self {
+            global: breaker(
+                limits.global_attempts,
+                limits.global_period_seconds,
+                limits.global_burst,
+            ),
+            identities: budget(
+                ONE,
+                limits.identity_period_seconds,
+                limits.identity_burst,
+                limits.identity_keys_per_shard,
+            ),
+        }
+    }
+
+    /// Before the body is read.
+    pub fn admit(&self) -> Result<(), ApiError> {
+        allow(Limiter::RecoveryIssueGlobal, self.global.check(&()))
+    }
+
+    /// After the body, before the database: charged for unknown identities too.
+    pub fn identity(&self, identity_key: &[u8; 32]) -> Result<(), ApiError> {
+        allow(Limiter::RecoveryIssueIdentity, self.identities.check(identity_key))
+    }
+}
+
+impl RecoveryAdmission {
+    pub fn new(limits: RecoveryLimits) -> Self {
+        Self {
+            clients: budget(
+                limits.client_attempts,
+                limits.client_period_seconds,
+                limits.client_burst,
+                limits.client_keys_per_shard,
+            ),
+            global: breaker(
+                limits.global_attempts,
+                limits.global_period_seconds,
+                limits.global_burst,
+            ),
+            workers: Semaphore::new(usize::from(limits.max_in_flight.get())),
+        }
+    }
+
+    /// Before the body is read.
+    pub fn admit(&self, client: IpAddr) -> Result<(), ApiError> {
+        allow(Limiter::RecoveryClient, self.clients.check(&client))?;
+        allow(Limiter::RecoveryGlobal, self.global.check(&()))
+    }
+
+    /// A slot held through the database and hash work.
+    pub fn work(&self) -> Result<SemaphorePermit<'_>, ApiError> {
+        self.workers.try_acquire().map_err(|_| ApiError::Saturated)
+    }
+}
+
+impl PasswordChangeAdmission {
+    pub fn new(limits: PasswordChangeLimits) -> Self {
+        Self {
+            global: breaker(
+                limits.global_attempts,
+                limits.global_period_seconds,
+                limits.global_burst,
+            ),
+            users: budget(
+                ONE,
+                limits.user_period_seconds,
+                limits.user_burst,
+                limits.user_keys_per_shard,
+            ),
+            workers: Semaphore::new(usize::from(limits.max_in_flight.get())),
+        }
+    }
+
+    /// Before the body is read.
+    pub fn admit(&self) -> Result<(), ApiError> {
+        allow(Limiter::PasswordChangeGlobal, self.global.check(&()))
+    }
+
+    /// Once the session names its user: the user's budget, then a work slot
+    /// held through the verification, the hash and the database work.
+    pub fn work(&self, user: Uuid) -> Result<SemaphorePermit<'_>, ApiError> {
+        allow(Limiter::PasswordChangeUser, self.users.check(&user))?;
+        self.workers.try_acquire().map_err(|_| ApiError::Saturated)
+    }
+}
+
+impl RotationAdmission {
+    pub fn new(limits: RotationLimits) -> Self {
+        Self {
+            clients: budget(
+                limits.client_attempts,
+                limits.client_period_seconds,
+                limits.client_burst,
+                limits.client_keys_per_shard,
+            ),
+            global: breaker(
+                limits.global_attempts,
+                limits.global_period_seconds,
+                limits.global_burst,
+            ),
+            sessions: budget(
+                ONE,
+                limits.session_period_seconds,
+                limits.session_burst,
+                limits.session_keys_per_shard,
+            ),
+        }
+    }
+
+    /// Before the database; `session` is the presented token's digest.
+    pub fn admit(&self, client: IpAddr, session: &[u8; 32]) -> Result<(), ApiError> {
+        allow(Limiter::RotationClient, self.clients.check(&client))?;
+        allow(Limiter::RotationGlobal, self.global.check(&()))?;
+        allow(Limiter::RotationSession, self.sessions.check(session))
+    }
+}
+
+impl Breaker {
+    pub fn cancellations(limits: RegistrationCancelLimits) -> Self {
+        Self {
+            limiter: Limiter::CancelGlobal,
+            budget: breaker(
+                limits.global_attempts,
+                limits.global_period_seconds,
+                limits.global_burst,
+            ),
+        }
+    }
+
+    pub fn feed(limits: EventFeedLimits) -> Self {
+        Self {
+            limiter: Limiter::FeedGlobal,
+            budget: breaker(
+                limits.global_attempts,
+                limits.global_period_seconds,
+                limits.global_burst,
+            ),
+        }
+    }
+
+    pub fn admit(&self) -> Result<(), ApiError> {
+        allow(self.limiter, self.budget.check(&()))
     }
 }
 

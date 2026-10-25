@@ -75,6 +75,12 @@ module Strongroom
     def self.refusal = [ProtocolError, "invalid verification token"]
   end
 
+  # A recovery link's secret, `srr1_...`: mail it, never log it.
+  class RecoveryToken < Credential
+    def self.prefix = "srr1_"
+    def self.refusal = [ProtocolError, "invalid recovery token"]
+  end
+
   # A namespace's service key, `srk1_...`, sent only to the service listener.
   class ServiceKey < Credential
     def self.prefix = "srk1_"

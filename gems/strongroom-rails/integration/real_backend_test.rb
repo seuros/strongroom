@@ -185,6 +185,78 @@ class RealBackendRegistrationTest < Minitest::Test
     assert_kind_of Time, drained.oldest_at
   end
 
+  def test_a_password_change_keeps_the_session_that_asked_and_ends_the_others
+    users = service_client
+    identity, renewed = "changer@example.test", "a changed passphrase"
+    created = verified_registration(users, "rails-change", identity)
+    asking = users.login(identity: identity, password: PASSWORD)
+    other = users.login(identity: identity, password: PASSWORD)
+    assert_raises(Strongroom::Unauthorized) {
+      users.change_password(token: asking.token, current_password: "not the password", new_password: renewed)
+    }
+    assert_equal asking.session, users.session(token: asking.token), "a wrong current password changes nothing"
+    weak = assert_raises(Strongroom::InvalidPassword) {
+      users.change_password(token: asking.token, current_password: PASSWORD, new_password: "weak")
+    }
+    assert_equal "too_short", weak.reason
+    changed = users.change_password(token: asking.token, current_password: PASSWORD, new_password: renewed)
+    refute_equal asking.token.reveal, changed.token.reveal
+    assert_equal created.user_id, changed.session.user_id
+    assert_equal changed.session, users.session(token: changed.token), "the session that asked continues"
+    [asking, other].each { |retired| assert_raises(Strongroom::Unauthorized) { users.session(token: retired.token) } }
+    assert_raises(Strongroom::Unauthorized) { users.login(identity: identity, password: PASSWORD) }
+    fresh = users.login(identity: identity, password: renewed)
+    [fresh, changed].each { |session| assert_nil users.logout(token: session.token) }
+    assert_includes feed_of(users, created.user_id, until_type: "PasswordChange"), "PasswordChange"
+  end
+
+  def test_a_recovery_ends_every_session_and_the_new_password_logs_in
+    users = service_client
+    identity, recovered = "recovering@example.test", "a recovered passphrase"
+    created = verified_registration(users, "rails-recover", identity)
+    sessions = Array.new(2) { users.login(identity: identity, password: PASSWORD) }
+    assert_raises(Strongroom::NotFound) { users.issue_recovery(identity: "nobody@example.test") }
+    link = users.issue_recovery(identity: " Recovering@Example.TEST")
+    assert_equal created.user_id, link.user_id
+    refute_includes link.inspect, link.token.reveal
+    weak = complete_recovery(link.token.reveal, "weak")
+    assert_equal [422, {"error" => "invalid_password", "reason" => "too_short"}], [weak.status, JSON.parse(weak.body)]
+    sessions.each { |live| users.session(token: live.token) }
+    done = complete_recovery(link.token.reveal, recovered)
+    assert_equal [200, {"status" => "recovered"}], [done.status, JSON.parse(done.body)]
+    again = complete_recovery(link.token.reveal, recovered)
+    assert_equal [400, {"error" => "invalid_token", "reason" => "invalid"}], [again.status, JSON.parse(again.body)]
+    sessions.each { |ended| assert_raises(Strongroom::Unauthorized) { users.session(token: ended.token) } }
+    assert_raises(Strongroom::Unauthorized) { users.login(identity: identity, password: PASSWORD) }
+    assert_nil users.logout(token: users.login(identity: identity, password: recovered).token)
+    types = feed_of(users, created.user_id, until_type: "RecoveryComplete")
+    assert_equal %w[RecoveryIssue RecoveryComplete Revoke Revoke], types.drop_while { it != "RecoveryIssue" }.first(4)
+
+    # An address never verified: completing a recovery proves the mailbox.
+    pending = users.register(external_id: "rails-recover-unverified", identity: "unverified@example.test",
+      password: PASSWORD)
+    assert_raises(Strongroom::Unauthorized) { users.login(identity: "unverified@example.test", password: PASSWORD) }
+    link = users.issue_recovery(identity: "unverified@example.test")
+    assert_equal 200, complete_recovery(link.token.reveal, recovered).status
+    issued = users.login(identity: "unverified@example.test", password: recovered)
+    assert_equal pending.user_id, issued.session.user_id
+    assert issued.session.identity_verified
+    assert_nil users.logout(token: issued.token)
+  end
+
+  def test_an_imported_account_recovers_like_a_registered_one
+    users, data = service_client, account_data("recovered")
+    session = users.login(identity: data.fetch("identity"), password: data.fetch("password"))
+    link = users.issue_recovery(identity: data.fetch("identity"))
+    assert_equal data.fetch("user_id"), link.user_id
+    assert_equal 200, complete_recovery(link.token.reveal, "an imported passphrase").status
+    assert_raises(Strongroom::Unauthorized) { users.session(token: session.token) }
+    assert_raises(Strongroom::Unauthorized) {
+      users.login(identity: data.fetch("identity"), password: data.fetch("password"))
+    }
+    assert_nil users.logout(token: users.login(identity: data.fetch("identity"), password: "an imported passphrase").token)
+  end
+
   def test_a_squatted_address_is_cancelled_and_registered_again
     users = service_client
     squat = users.register(external_id: "rails-squat", identity: "squatted@example.test", password: PASSWORD)
@@ -196,6 +268,39 @@ class RealBackendRegistrationTest < Minitest::Test
     assert_nil users.cancel_registration(external_id: "rails-owner")
   end
 end
+
+module RealBackendRegistrationSupport
+  # Registers `identity` and confirms its link as the application's page would.
+  def verified_registration(users, external_id, identity)
+    created = users.register(external_id: external_id, identity: identity, password: RealBackendRegistrationTest::PASSWORD)
+    link = users.issue_verification(user_id: created.user_id)
+    confirmed = public_post("/accounts/users/verify", token: link.token.reveal)
+    raise "verification failed: #{confirmed.status}" unless confirmed.status == 200
+    created
+  end
+
+  # `POST /accounts/users/recovery` from the application's page.
+  def complete_recovery(token, password) = public_post("/accounts/users/recovery", token: token, password: password)
+
+  def public_post(path, **body)
+    transport = Strongroom::NetHTTPTransport.new(endpoint: REAL_BACKEND.fetch("endpoint"))
+    transport.call(:post, path, headers: {"Content-Type" => "application/json", "X-Strongroom-Request" => "1"},
+      body: JSON.generate(body))
+  end
+
+  # The types of the feed's events for `user_id`, once `until_type` is among
+  # them: the feed waits for every older transaction on the server.
+  def feed_of(users, user_id, until_type:)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 20
+    loop do
+      types = users.events(limit: 500).events.select { it.user_id == user_id }.map(&:type)
+      return types if types.include?(until_type) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      sleep 0.05
+    end
+  end
+end
+
+RealBackendRegistrationTest.include(RealBackendRegistrationSupport)
 
 class RealBackendRailsTest < Minitest::Test
   include RealBackendFixture

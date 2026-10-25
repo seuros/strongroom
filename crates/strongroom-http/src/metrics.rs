@@ -122,6 +122,66 @@ outcomes! {
     }
 }
 
+outcomes! {
+    /// How one request for a recovery link ended.
+    RecoveryIssueOutcome: "strongroom_recovery_issue_total",
+        "Recovery links requested, by outcome." {
+        Issued => "issued",
+        /// No usable identity, or an invalid request.
+        Refused => "refused",
+        Unauthorized => "unauthorized",
+        Throttled => "throttled",
+        Error => "error",
+    }
+}
+
+outcomes! {
+    /// How one recovery link completion ended.
+    RecoveryOutcome: "strongroom_recovery_total", "Recovery links completed, by outcome." {
+        Recovered => "recovered",
+        Expired => "expired",
+        Invalid => "invalid",
+        /// The `[passwords]` policy refused the new password; the link is unused.
+        InvalidPassword => "invalid_password",
+        /// Not JSON, unknown fields, or oversized.
+        Malformed => "malformed",
+        /// Browser policy (origin or intent header).
+        Forbidden => "forbidden",
+        Throttled => "throttled",
+        /// No work slot.
+        Busy => "busy",
+        /// Database wait deadline (pool, lock or statement).
+        Unavailable => "unavailable",
+        Error => "error",
+    }
+}
+
+outcomes! {
+    /// How one password change ended.
+    PasswordChangeOutcome: "strongroom_password_change_total", "Password changes by outcome." {
+        Changed => "changed",
+        /// A wrong current password.
+        Refused => "refused",
+        InvalidSession => "invalid_session",
+        /// The `[passwords]` policy refused the new password.
+        InvalidPassword => "invalid_password",
+        /// An unverified identity, or a session whose credential is not the
+        /// identity's current one.
+        Conflict => "conflict",
+        /// Not JSON, unknown fields, or oversized.
+        Malformed => "malformed",
+        /// Browser policy (origin or intent header).
+        Forbidden => "forbidden",
+        Throttled => "throttled",
+        /// No work slot.
+        Busy => "busy",
+        /// Database wait deadline (pool, lock or statement), or the presented
+        /// session mid-rotation.
+        Unavailable => "unavailable",
+        Error => "error",
+    }
+}
+
 /// Counters for one [`Outcome`] family, indexed by declaration order.
 #[derive(Debug)]
 struct Counters<const N: usize>([AtomicU64; N]);
@@ -158,8 +218,12 @@ pub struct Metrics {
     issues: Counters<{ IssueOutcome::ALL.len() }>,
     cancels: Counters<{ CancelOutcome::ALL.len() }>,
     verifies: Counters<{ VerifyOutcome::ALL.len() }>,
+    recovery_issues: Counters<{ RecoveryIssueOutcome::ALL.len() }>,
+    recoveries: Counters<{ RecoveryOutcome::ALL.len() }>,
+    password_changes: Counters<{ PasswordChangeOutcome::ALL.len() }>,
     sessions_busy: AtomicU64,
     rotations_throttled: AtomicU64,
+    rotations_rate_limited: AtomicU64,
     connections_refused: AtomicU64,
     request_timeouts: AtomicU64,
 }
@@ -185,12 +249,28 @@ impl Metrics {
         self.verifies.add(outcome);
     }
 
+    pub fn recovery_issue(&self, outcome: RecoveryIssueOutcome) {
+        self.recovery_issues.add(outcome);
+    }
+
+    pub fn recovery(&self, outcome: RecoveryOutcome) {
+        self.recoveries.add(outcome);
+    }
+
+    pub fn password_change(&self, outcome: PasswordChangeOutcome) {
+        self.password_changes.add(outcome);
+    }
+
     pub fn session_busy(&self) {
         self.sessions_busy.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn rotation_throttled(&self) {
         self.rotations_throttled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn rotation_rate_limited(&self) {
+        self.rotations_rate_limited.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn connection_refused(&self) {
@@ -204,12 +284,15 @@ impl Metrics {
     /// Prometheus text exposition format 0.0.4.
     #[must_use]
     pub fn render(&self) -> String {
-        let mut out = String::with_capacity(2048);
+        let mut out = String::with_capacity(4096);
         self.logins.render::<LoginOutcome>(&mut out);
         self.registrations.render::<RegistrationOutcome>(&mut out);
         self.issues.render::<IssueOutcome>(&mut out);
         self.cancels.render::<CancelOutcome>(&mut out);
         self.verifies.render::<VerifyOutcome>(&mut out);
+        self.recovery_issues.render::<RecoveryIssueOutcome>(&mut out);
+        self.recoveries.render::<RecoveryOutcome>(&mut out);
+        self.password_changes.render::<PasswordChangeOutcome>(&mut out);
         for (name, help, counter) in [
             (
                 "strongroom_session_busy_total",
@@ -220,6 +303,11 @@ impl Metrics {
                 "strongroom_rotations_throttled_total",
                 "Rotations refused by the minimum interval between rotations.",
                 &self.rotations_throttled,
+            ),
+            (
+                "strongroom_rotations_rate_limited_total",
+                "Rotations refused by [rotation_limits] before the database.",
+                &self.rotations_rate_limited,
             ),
             (
                 "strongroom_connections_refused_total",

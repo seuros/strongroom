@@ -63,7 +63,10 @@ async fn service_routes_exist_only_for_keyed_namespaces() {
         (Method::POST, "/accounts/users/service/registrations", StatusCode::BAD_REQUEST),
         (Method::POST, "/accounts/users/service/verifications", StatusCode::BAD_REQUEST),
         (Method::POST, "/accounts/users/service/registrations/cancel", StatusCode::BAD_REQUEST),
+        (Method::POST, "/accounts/users/service/recoveries", StatusCode::BAD_REQUEST),
         (Method::GET, "/accounts/admin/service/events", StatusCode::NOT_FOUND),
+        (Method::POST, "/accounts/admin/service/recoveries", StatusCode::NOT_FOUND),
+        (Method::POST, "/accounts/users/recovery", StatusCode::NOT_FOUND),
         (Method::POST, "/accounts/admin/service/registrations", StatusCode::NOT_FOUND),
         (Method::POST, "/accounts/users/auth/login", StatusCode::NOT_FOUND),
         (Method::GET, "/accounts/users/me", StatusCode::NOT_FOUND),
@@ -73,13 +76,14 @@ async fn service_routes_exist_only_for_keyed_namespaces() {
         let reply = send(&app, call(method.clone(), path, &[], "{")).await;
         assert_eq!(reply.status, status, "{method} {path}: {}", reply.text());
     }
-    // A key without registration serves the feed alone.
+    // A key without registration serves the feed and recovery links alone.
     let feed_only = served(state_with(|config| {
         let toml = format!("{BASE}\n{ACCOUNTS}").replace("register = true", "register = false");
         *config = toml.parse().expect("feed-only namespace");
     }));
     for (method, path, status) in [
         (Method::GET, "/accounts/users/service/events", StatusCode::SERVICE_UNAVAILABLE),
+        (Method::POST, "/accounts/users/service/recoveries", StatusCode::BAD_REQUEST),
         (Method::POST, "/accounts/users/service/registrations", StatusCode::NOT_FOUND),
         (Method::POST, "/accounts/users/service/registrations/cancel", StatusCode::NOT_FOUND),
         (Method::POST, "/accounts/users/service/verifications", StatusCode::NOT_FOUND),
@@ -197,6 +201,25 @@ async fn registrations_are_validated_at_the_boundary() {
         assert_eq!(reply.status, status, "{body}");
         assert_eq!(error(&reply), expected, "{body}");
     }
+    for (body, expected) in [
+        ("{", "invalid json"),
+        (r#"{"identity_kind":"email"}"#, "invalid json"),
+        (r#"{"identity_kind":"email","identity":"a@example.test","user_id":"x"}"#, "invalid json"),
+        (r#"{"identity_kind":"email","identity":""}"#, "invalid recovery request"),
+        (
+            r#"{"identity_kind":"email","identity":"a\u0000@example.test"}"#,
+            "invalid recovery request",
+        ),
+        (r#"{"identity_kind":"username","identity":"a@example.test"}"#, "invalid recovery request"),
+    ] {
+        let reply =
+            send(&app, call(Method::POST, "/accounts/users/service/recoveries", &[], body)).await;
+        assert_eq!(
+            (reply.status, error(&reply)),
+            (StatusCode::BAD_REQUEST, serde_json::json!({ "error": expected })),
+            "{body}"
+        );
+    }
     for body in
         ["{", r#"{"user_id":"x"}"#, r#"{"user_id":"00000000-0000-7000-8000-000000000003","x":1}"#]
     {
@@ -255,6 +278,59 @@ async fn registration_and_issue_budgets_refuse_with_their_own_messages() {
     );
 }
 
+#[tokio::test]
+async fn recovery_cancel_and_feed_budgets_refuse_before_any_work() {
+    let n = |value: u16| value.try_into().expect("nonzero");
+    let app = served(state_with(|config| {
+        config.recovery_issue_limits.identity_burst = n(1);
+        config.recovery_issue_limits.global_burst = n(3);
+        config.recovery_issue_limits.global_period_seconds = n(u16::MAX);
+        config.registration_cancel_limits.global_burst = n(1);
+        config.registration_cancel_limits.global_period_seconds = n(u16::MAX);
+        config.event_feed_limits.global_burst = n(1);
+        config.event_feed_limits.global_period_seconds = n(u16::MAX);
+    }));
+    let path = "/accounts/users/service/recoveries";
+    let body = |identity: &str| {
+        serde_json::json!({ "identity_kind": "email", "identity": identity }).to_string()
+    };
+    // Reaches the (closed) database once; then the address's budget is spent,
+    // whatever its spelling and whether or not it has an account.
+    let statuses = [
+        send(&app, call(Method::POST, path, &[], body("Who@Example.test"))).await.status,
+        send(&app, call(Method::POST, path, &[], body(" who@example.TEST "))).await.status,
+        send(&app, call(Method::POST, path, &[], body("other@example.test"))).await.status,
+    ];
+    assert_eq!(
+        statuses,
+        [
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE
+        ]
+    );
+    let polls = Arc::new(AtomicUsize::new(0));
+    let limited =
+        send(&app, call(Method::POST, path, &[], Body::new(PendingBody(Arc::clone(&polls))))).await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(error(&limited), serde_json::json!({"error": "recovery issue rate limited"}));
+    assert_eq!(polls.load(Ordering::Relaxed), 0, "the router-wide budget comes before the body");
+    for (method, path, message) in [
+        (Method::POST, "/accounts/users/service/registrations/cancel", "cancellation rate limited"),
+        (Method::GET, "/accounts/users/service/events", "event feed rate limited"),
+    ] {
+        let first = send(&app, call(method.clone(), path, &[], r#"{"external_id":"x"}"#)).await;
+        assert_eq!(first.status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {}", first.text());
+        let polls = Arc::new(AtomicUsize::new(0));
+        let pending = Body::new(PendingBody(Arc::clone(&polls)));
+        let refused = send(&app, call(method, path, &[], pending)).await;
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert_eq!(error(&refused), serde_json::json!({ "error": message }));
+        assert!(refused.headers.contains_key(header::RETRY_AFTER));
+        assert_eq!(polls.load(Ordering::Relaxed), 0, "{path}: refused before the body");
+    }
+}
+
 #[test]
 fn feed_queries_are_strict() {
     let cursor = "AQAAAAAAAAAB_____________________w";
@@ -307,10 +383,26 @@ async fn service_decisions_are_counted_and_logged_without_secrets() {
             .status,
         send(&app, call(Method::POST, path, &[], weak)).await.status,
         send(&app, call(Method::POST, path, &[], REGISTRATION)).await.status,
+        send(
+            &app,
+            call(
+                Method::POST,
+                "/accounts/users/service/recoveries",
+                &[],
+                r#"{"identity_kind":"email","identity":"New.User@example.test"}"#,
+            ),
+        )
+        .await
+        .status,
     ];
     assert_eq!(
         statuses,
-        [StatusCode::UNAUTHORIZED, StatusCode::BAD_REQUEST, StatusCode::SERVICE_UNAVAILABLE]
+        [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::BAD_REQUEST,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE
+        ]
     );
     let counters = metrics.render();
     for outcome in ["unauthorized", "refused", "busy"] {
@@ -319,8 +411,13 @@ async fn service_decisions_are_counted_and_logged_without_secrets() {
     }
     let text = log.text();
     let lines: Vec<_> = text.lines().filter(|line| line.contains("service decision")).collect();
-    assert_eq!(lines.len(), 3, "{text}");
+    assert_eq!(lines.len(), 4, "{text}");
     assert!(lines[1].contains("reason=invalid registration request"), "{}", lines[1]);
+    assert!(lines[3].contains(r#"action="recovery" outcome="error""#), "{}", lines[3]);
+    assert!(
+        counters.contains("strongroom_recovery_issue_total{outcome=\"error\"} 1"),
+        "{counters}"
+    );
     for secret in [KEY, &KEY[5..], OTHER_KEY, "correct horse", "new.user", "New.User"] {
         assert!(!text.contains(secret), "{secret} leaked into {text}");
     }

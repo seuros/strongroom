@@ -296,7 +296,7 @@ async fn refuse<T>(password: &str, reason: AuthError) -> Result<T, Error> {
 /// The class only ever rises: a failed read keeps the last one and warns, never
 /// falls back to cheaper work, and does not fail the login it was serving.
 /// Between reads, the credentials the login path reads still raise it.
-async fn refresh_refusal_cost(pool: &PgPool) {
+pub(super) async fn refresh_refusal_cost(pool: &PgPool) {
     if !inventory_refresh_due() {
         return;
     }

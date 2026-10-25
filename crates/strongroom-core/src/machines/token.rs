@@ -1,4 +1,4 @@
-//! A one-time link token: a verification link today, a recovery link later.
+//! A one-time link token: a verification link or a recovery link.
 
 persisted_machine! {
     name: Token,

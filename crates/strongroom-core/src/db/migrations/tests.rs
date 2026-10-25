@@ -240,3 +240,110 @@ fn registration_upgrade_is_scoped_keeps_strict_entry_points_and_one_feed_type_li
         assert!(sql.contains(&format!("REVOKE ALL ON FUNCTION another_project.{function}(")));
     }
 }
+
+#[test]
+fn recovery_upgrade_is_private_locks_in_login_order_and_never_waits_on_other_sessions() {
+    let sql = RECOVERY_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
+    assert!(!sql.contains("{{"));
+    assert!(!sql.replace("strongroom.notify_apps", "").contains("strongroom."));
+    for name in [
+        "another_project.events_feed_idx",
+        "another_project.notify_event",
+        "another_project.password_credential",
+        "another_project.issue_recovery_token",
+        "another_project.complete_recovery",
+        "another_project.change_password",
+        "another_project.identity_admitted",
+    ] {
+        assert!(sql.contains(name), "{name}");
+    }
+    // The credential a recovery replaces is the one a login verifies.
+    let squeeze = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let login = SESSION_BINDING_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
+    let selection = &login[login.find("SELECT candidate.id").expect("login selection")..];
+    let selection = selection[..selection.find("LIMIT 1").expect("limit") + 7]
+        .replace("= u.id", "= p_user")
+        .replace("= i.id", "= p_identity");
+    assert!(squeeze(&sql).contains(&squeeze(&selection)), "password_credential drifted from login");
+    // The user alone, then the identity, then the namespace's access rows and
+    // the credential: every lock that waits comes in that order, before any
+    // write. Sessions are never waited on (a rotation holding one is about to
+    // want the user row): the caller's own row NOWAIT, every other SKIP LOCKED.
+    assert!(!sql.contains("FOR UPDATE OF s;"), "a session lock that waits");
+    for (function, waits, skips) in [
+        ("issue_recovery_token(", &["FOR SHARE OF a, app, ag, c;"][..], &[][..]),
+        (
+            "complete_recovery(",
+            &["FOR SHARE OF a, app, ag;", "FOR UPDATE OF c;"][..],
+            &["FOR UPDATE OF s SKIP LOCKED"][..],
+        ),
+        (
+            "change_password(",
+            &["FOR SHARE OF a, app, ag;", "FOR UPDATE OF c;"][..],
+            &["FOR UPDATE OF s NOWAIT;", "FOR UPDATE OF s SKIP LOCKED"][..],
+        ),
+        ("replace_provisioned_password(", &["FOR UPDATE OF c;"][..], &[][..]),
+    ] {
+        let body =
+            &sql[sql.find(&format!("FUNCTION another_project.{function}")).expect("function")..];
+        let body = &body[..body.find("\n$$;").expect("end of function")];
+        let user = body.find("FOR UPDATE OF u;").expect("user lock");
+        // The replacement finds its identity through the receipt: no lock of
+        // its own, only the credential after the user.
+        let mut previous = if function == "replace_provisioned_password(" {
+            user
+        } else {
+            let identity = body.find("FOR UPDATE OF i;").expect("identity lock");
+            assert!(user < identity, "{function}");
+            identity
+        };
+        for step in waits {
+            let at = body.find(step).unwrap_or_else(|| panic!("{function}: {step}"));
+            assert!(previous < at, "{function}: {step}");
+            previous = at;
+        }
+        for step in skips {
+            let at = body.find(step).unwrap_or_else(|| panic!("{function}: {step}"));
+            assert!(previous < at, "{function}: {step} before the waiting locks");
+        }
+        for write in [
+            "UPDATE another_project.tokens",
+            "INSERT INTO another_project.tokens",
+            "UPDATE another_project.sessions",
+            "UPDATE another_project.credentials",
+        ] {
+            if let Some(at) = body.find(write) {
+                assert!(previous < at, "{function}: {write} before its locks");
+            }
+        }
+    }
+    assert_eq!(sql.matches("NOWAIT").count(), 1, "only the caller's own session");
+    // Every path that sets a password revokes recovery links but the change:
+    // a password or a session may be someone else's, a mailbox is not.
+    for function in ["complete_recovery(", "replace_provisioned_password("] {
+        let body =
+            &sql[sql.find(&format!("FUNCTION another_project.{function}")).expect("function")..];
+        let body = &body[..body.find("\n$$;").expect("end of function")];
+        assert!(body.contains("t.kind = 'recovery' AND t.state = 'Issued'"), "{function}");
+    }
+    let change = &sql[sql.find("FUNCTION another_project.change_password(").expect("change")..];
+    let change = &change[..change.find("\n$$;").expect("end of function")];
+    assert!(!change.contains("another_project.tokens"), "a change leaves recovery links alone");
+    // Sessions end per (org, user): no app filter on either revocation.
+    for function in ["complete_recovery(", "change_password("] {
+        let body =
+            &sql[sql.find(&format!("FUNCTION another_project.{function}")).expect("function")..];
+        let locked = &body[body.find("WITH locked AS").expect("locked set")..];
+        let locked = &locked[..locked.find("SKIP LOCKED").expect("skip")];
+        assert!(!locked.contains("app_id"), "{function}: {locked}");
+    }
+    assert_eq!(sql.matches("FROM PUBLIC;").count(), 4);
+    for function in [
+        "issue_recovery_token",
+        "complete_recovery",
+        "change_password",
+        "replace_provisioned_password",
+    ] {
+        assert!(sql.contains(&format!("REVOKE ALL ON FUNCTION another_project.{function}(")));
+    }
+}

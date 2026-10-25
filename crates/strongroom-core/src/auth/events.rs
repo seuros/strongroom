@@ -20,18 +20,10 @@ use uuid::Uuid;
 use super::session::SessionScope;
 use crate::error::Error;
 
-/// Event types the feed carries. `Issue` and `Rotate` stay in the audit log:
-/// they are per-request session noise.
-pub const FEED_EVENTS: [&str; 8] = [
-    "Provision",
-    "Register",
-    "RegistrationCancel",
-    "VerificationIssue",
-    "IdentityVerify",
-    "PasswordHashUpgrade",
-    "PasswordReplace",
-    "Revoke",
-];
+/// Event types the feed leaves out: per-request session noise that stays in
+/// the audit log. Every other type is an account event the feed carries, so a
+/// new one needs no index rebuild.
+pub const FEED_EXCLUDED: [&str; 2] = ["Issue", "Rotate"];
 
 /// A position in the feed: after this event. Opaque on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,8 +88,8 @@ struct EventRow {
     xact: String,
 }
 
-/// The type list and predicates must stay identical to `events_feed_idx` in
-/// migration 010, or the planner cannot use it.
+/// The predicates must stay identical to `events_feed_idx` in migration 011,
+/// or the planner cannot use it.
 macro_rules! feed_sql {
     ($after:literal) => {
         concat!(
@@ -109,8 +101,7 @@ macro_rules! feed_sql {
        e.xact_id::text AS xact
 FROM events e
 WHERE e.app_id = $1 AND e.org_id = $2 AND e.xact_id IS NOT NULL
-  AND e.event_type IN ('Provision', 'Register', 'RegistrationCancel', 'VerificationIssue',
-                       'IdentityVerify', 'PasswordHashUpgrade', 'PasswordReplace', 'Revoke')
+  AND e.event_type NOT IN ('Issue', 'Rotate')
   AND e.xact_id < pg_snapshot_xmin(pg_current_snapshot())",
             $after,
             "
@@ -131,8 +122,7 @@ const CURSOR_AHEAD_SQL: &str = "SELECT $1::text::xid8 >= pg_snapshot_xmax(pg_cur
 const OLDEST_SQL: &str = "\
 SELECT e.at FROM events e
 WHERE e.app_id = $1 AND e.org_id = $2 AND e.xact_id IS NOT NULL
-  AND e.event_type IN ('Provision', 'Register', 'RegistrationCancel', 'VerificationIssue',
-                       'IdentityVerify', 'PasswordHashUpgrade', 'PasswordReplace', 'Revoke')
+  AND e.event_type NOT IN ('Issue', 'Rotate')
 ORDER BY e.xact_id, e.id
 LIMIT 1";
 

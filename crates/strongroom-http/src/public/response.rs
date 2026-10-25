@@ -9,6 +9,8 @@ use rama::http::header::{self, InvalidHeaderValue};
 use rama::http::service::web::response::{IntoResponse, Json};
 use rama::http::{HeaderValue, Response, StatusCode};
 use serde::ser::{Serialize, SerializeMap, Serializer};
+use strongroom_core::auth::password_change::PasswordChangeError;
+use strongroom_core::auth::recovery::RecoveryError;
 use strongroom_core::auth::registration::RegistrationError;
 use strongroom_core::config::PasswordRefusal;
 use strongroom_core::{AuthError, Error};
@@ -22,13 +24,14 @@ pub enum ApiError {
     Rejected(StatusCode, &'static str),
     /// Admission budget exhausted; independent of account existence or status.
     Throttled(Limiter, Duration),
-    /// A service request that conflicts with stored state, by code:
-    /// `binding_conflict`, `identity_taken` or `already_verified`.
+    /// A request that conflicts with stored state, by code: `binding_conflict`,
+    /// `identity_taken`, `already_verified`, `identity_disabled`,
+    /// `cursor_ahead`, `identity_unverified` or `credential_changed`.
     Conflict(&'static str),
     /// A new password the policy refuses, with the reason to report.
     InvalidPassword(PasswordRefusal),
-    /// A verification token that is unknown, revoked or expired: `invalid`
-    /// or `expired`.
+    /// A verification or recovery token that is unknown, used, revoked or
+    /// expired: `invalid` or `expired`.
     InvalidToken(&'static str),
     /// The session rotated too recently for the configured minimum interval.
     /// Unlike a denial this keeps the presented session usable.
@@ -62,6 +65,33 @@ impl ApiError {
     pub const NOT_FOUND: Self = Self::Rejected(StatusCode::NOT_FOUND, "not found");
     pub const INVALID_REGISTRATION: Self =
         Self::Rejected(StatusCode::BAD_REQUEST, "invalid registration request");
+    pub const INVALID_RECOVERY: Self =
+        Self::Rejected(StatusCode::BAD_REQUEST, "invalid recovery request");
+    pub const IDENTITY_UNVERIFIED: Self = Self::Conflict("identity_unverified");
+}
+
+impl From<RecoveryError> for ApiError {
+    fn from(err: RecoveryError) -> Self {
+        match err {
+            RecoveryError::InvalidRequest => Self::INVALID_RECOVERY,
+            RecoveryError::InvalidPassword(reason) => Self::InvalidPassword(reason),
+            RecoveryError::Core(core) => core.into(),
+        }
+    }
+}
+
+impl From<PasswordChangeError> for ApiError {
+    fn from(err: PasswordChangeError) -> Self {
+        match err {
+            PasswordChangeError::InvalidSession => Self::INVALID_SESSION,
+            // Rendered like a refused login: `invalid credentials`.
+            PasswordChangeError::InvalidCredentials => Self::Auth(AuthError::InvalidCredentials),
+            PasswordChangeError::IdentityUnverified => Self::IDENTITY_UNVERIFIED,
+            PasswordChangeError::CredentialChanged => Self::Conflict("credential_changed"),
+            PasswordChangeError::InvalidPassword(reason) => Self::InvalidPassword(reason),
+            PasswordChangeError::Core(core) => core.into(),
+        }
+    }
 }
 
 impl From<RegistrationError> for ApiError {

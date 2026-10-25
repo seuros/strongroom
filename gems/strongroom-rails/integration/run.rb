@@ -229,11 +229,16 @@ class RealBackendValidation
 
   def verify_database
     snapshot = JSON.parse(sql(File.read(File.join(FIXTURES, "verification.sql"))))
-    expected = {"principals" => 3, "receipts" => 2, "registrations" => 1, "verified_registrations" => 1,
-                "upgraded_credentials" => 3, "upgrade_events" => 2, "rotations" => 2, "live_sessions" => 0}
+    # Imports: users, admin and the recovered one. Registrations kept: rails-7
+    # and the three the change and recovery tests verify (by link or by the
+    # recovery itself). Argon2id rows: three imports upgraded or recovered,
+    # rails-7, and an old plus a new credential for each changed or recovered
+    # registration. Rotations: two explicit, one by the password change.
+    expected = {"principals" => 7, "receipts" => 3, "registrations" => 4, "verified_registrations" => 4,
+                "upgraded_credentials" => 11, "upgrade_events" => 3, "rotations" => 3, "live_sessions" => 0}
     raise IntegrationFailure, "post-test database invariants failed: #{snapshot}" unless snapshot == expected
-    puts "Database verified: two imports and one verified registration, two bcrypt upgrades, " \
-      "two rotations, zero live sessions."
+    puts "Database verified: three imports and four verified registrations, three bcrypt upgrades, " \
+      "a password change and three recoveries, three rotations, zero live sessions."
   end
 
   def verify_metrics
@@ -242,28 +247,37 @@ class RealBackendValidation
     logins = reply.body.scan(/^strongroom_login_total\{outcome="([a-z_]+)"\} (\d+)$/)
       .to_h { |outcome, count| [outcome, Integer(count, 10)] }
     others = reply.body.scan(/^(strongroom_[a-z_]+_total) (\d+)$/).to_h { |name, count| [name, Integer(count, 10)] }
-    # Two wrong passwords, the identity budget's burst and one unverified login.
-    refusals = 3 + @limits.fetch("identity_burst")
-    expected = {"success" => 6, "refused" => refusals, "invalid" => 0, "forbidden" => 1,
+    # Two wrong passwords, the identity budget's burst, two unverified logins
+    # and four old passwords after a change or recovery.
+    refusals = 7 + @limits.fetch("identity_burst")
+    expected = {"success" => 15, "refused" => refusals, "invalid" => 0, "forbidden" => 1,
                 "throttled_client" => 0, "throttled_global" => 0, "throttled_identity" => 1,
                 "busy" => 0, "unavailable" => 0, "error" => 0}
     unless logins == expected && !others.empty? && others.values.all?(&:zero?)
       raise IntegrationFailure, "daemon metrics #{logins} #{others} differ from the expected #{expected}"
     end
-    service = reply.body.scan(/^(strongroom_(?:registration|registration_cancel|verification_issue|verify)_total)\{outcome="([a-z_]+)"\} (\d+)$/)
+    families = "registration|registration_cancel|verification_issue|verify|recovery_issue|recovery|password_change"
+    service = reply.body.scan(/^(strongroom_(?:#{families})_total)\{outcome="([a-z_]+)"\} (\d+)$/)
       .to_h { |name, outcome, count| ["#{name}:#{outcome}", Integer(count, 10)] }.select { |_, count| count.positive? }
-    expected_service = {"strongroom_registration_total:created" => 3, "strongroom_registration_total:replayed" => 1,
+    expected_service = {"strongroom_registration_total:created" => 6, "strongroom_registration_total:replayed" => 1,
                         "strongroom_registration_total:refused" => 3, "strongroom_registration_cancel_total:cancelled" => 2,
                         "strongroom_registration_cancel_total:refused" => 2,
-                        "strongroom_verification_issue_total:issued" => 1,
-                        "strongroom_verification_issue_total:refused" => 2, "strongroom_verify_total:verified" => 1,
+                        "strongroom_verification_issue_total:issued" => 3,
+                        "strongroom_verification_issue_total:refused" => 2, "strongroom_verify_total:verified" => 3,
                         "strongroom_verify_total:already_verified" => 1, "strongroom_verify_total:invalid" => 1,
-                        "strongroom_verify_total:forbidden" => 1}
+                        "strongroom_verify_total:forbidden" => 1,
+                        "strongroom_recovery_issue_total:issued" => 3, "strongroom_recovery_issue_total:refused" => 1,
+                        "strongroom_recovery_total:recovered" => 3, "strongroom_recovery_total:invalid" => 1,
+                        "strongroom_recovery_total:invalid_password" => 1,
+                        "strongroom_password_change_total:changed" => 1,
+                        "strongroom_password_change_total:refused" => 1,
+                        "strongroom_password_change_total:invalid_password" => 1}
     unless service == expected_service
       raise IntegrationFailure, "service metrics #{service} differ from the expected #{expected_service}"
     end
-    puts "Metrics verified: 6 logins, #{refusals} refusals, 1 forbidden, 1 identity throttle, " \
-      "no client/global throttles, busy answers, timeouts or errors."
+    puts "Metrics verified: 15 logins, #{refusals} refusals, 1 forbidden, 1 identity throttle, " \
+      "no client/global throttles, busy answers, timeouts or errors; registration, link, recovery and " \
+      "password change outcomes exact."
   end
 end
 

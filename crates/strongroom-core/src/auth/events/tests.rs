@@ -1,6 +1,7 @@
 use super::*;
 
-const REGISTRATION_SQL: &str = include_str!("../../../migrations/010_registration.sql");
+/// The migration that last defined the feed's index and notify trigger.
+const FEED_SQL: &str = include_str!("../../../migrations/011_recovery.sql");
 
 #[test]
 fn cursors_are_opaque_strict_and_round_trip() {
@@ -34,15 +35,13 @@ fn page_sizes_are_bounded() {
     }
 }
 
-/// The query, the partial index and the notify trigger must agree on the
-/// carried types, or the planner cannot use the index or a listener misses one.
+/// The query, the partial index and the notify trigger must agree on what the
+/// feed leaves out, or the planner cannot use the index or a listener misses one.
 #[test]
-fn the_feed_query_index_and_trigger_name_the_same_events() {
-    let quoted = FEED_EVENTS.map(|kind| format!("'{kind}'"));
-    let index =
-        &REGISTRATION_SQL[REGISTRATION_SQL.find("CREATE INDEX events_feed_idx").expect("index")..];
-    let trigger = &REGISTRATION_SQL
-        [REGISTRATION_SQL.find("CREATE TRIGGER events_notify").expect("trigger")..];
+fn the_feed_query_index_and_trigger_leave_out_the_same_events() {
+    let quoted = FEED_EXCLUDED.map(|kind| format!("'{kind}'"));
+    let index = &FEED_SQL[FEED_SQL.find("CREATE INDEX events_feed_idx").expect("index")..];
+    let trigger = &FEED_SQL[FEED_SQL.find("CREATE TRIGGER events_notify").expect("trigger")..];
     for (label, sql) in [
         ("first page", FIRST_PAGE_SQL),
         ("next page", NEXT_PAGE_SQL),
@@ -50,10 +49,12 @@ fn the_feed_query_index_and_trigger_name_the_same_events() {
         ("index", index),
         ("trigger", trigger),
     ] {
-        let list = &sql[sql.find("event_type IN (").expect("type list")..];
+        let list = &sql[sql.find("event_type NOT IN (").expect("type list")..];
         let list = &list[..list.find(')').expect("closed list")];
-        let named: Vec<&str> = list["event_type IN (".len()..].split(',').map(str::trim).collect();
+        let named: Vec<&str> =
+            list["event_type NOT IN (".len()..].split(',').map(str::trim).collect();
         assert_eq!(named, quoted, "{label}");
+        assert!(!sql[..sql.find("event_type NOT IN (").expect("list")].contains("event_type IN ("));
     }
     for sql in [FIRST_PAGE_SQL, NEXT_PAGE_SQL] {
         assert!(sql.contains("e.xact_id IS NOT NULL"));
@@ -62,5 +63,8 @@ fn the_feed_query_index_and_trigger_name_the_same_events() {
     }
     assert!(!FIRST_PAGE_SQL.contains("$4"));
     assert!(NEXT_PAGE_SQL.contains("(e.xact_id, e.id) > ($4::text::xid8, $5::uuid)"));
-    assert!(index.contains("(app_id, xact_id, id)\n    WHERE xact_id IS NOT NULL"));
+    assert!(index.contains(concat!(
+        "(app_id, xact_id, id)\n",
+        "    WHERE xact_id IS NOT NULL AND event_type NOT IN ('Issue', 'Rotate');"
+    )));
 }

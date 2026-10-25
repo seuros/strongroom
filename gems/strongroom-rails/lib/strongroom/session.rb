@@ -37,10 +37,10 @@ module Strongroom
     end
   end
 
-  # A verification link's secret. Put it in the URL fragment of a link to your
-  # own page, whose button posts it to the kernel; nothing here is safe to log
+  # A link's secret and its expiry. Put the token in the URL fragment of a link
+  # to your own page, which posts it to the kernel; nothing here is safe to log
   # or serialize.
-  class Verification
+  class Link
     attr_reader :token, :expires_at
 
     def initialize(token:, expires_at:)
@@ -48,16 +48,33 @@ module Strongroom
       freeze
     end
 
-    def inspect = "#<Strongroom::Verification expires_at=#{expires_at.iso8601} token=[FILTERED]>"
+    def inspect = "#<#{self.class.name} expires_at=#{expires_at.iso8601} token=[FILTERED]>"
     alias to_s inspect
     def pretty_print(printer) = printer.text(inspect)
 
     def as_json(*)
-      raise TypeError, "verification links must not be serialized"
+      raise TypeError, "links must not be serialized"
     end
 
     def marshal_dump
-      raise TypeError, "verification links must not be serialized"
+      raise TypeError, "links must not be serialized"
     end
+  end
+
+  # A verification link: its page's button confirms the address.
+  class Verification < Link; end
+
+  # A recovery link for `user_id`: its page asks for a new password and posts
+  # both to the kernel.
+  class Recovery < Link
+    attr_reader :user_id
+
+    def initialize(token:, expires_at:, user_id:)
+      @user_id = user_id
+      super(token: token, expires_at: expires_at)
+    end
+
+    def inspect = "#<Strongroom::Recovery user_id=#{user_id} expires_at=#{expires_at.iso8601} token=[FILTERED]>"
+    alias to_s inspect
   end
 end

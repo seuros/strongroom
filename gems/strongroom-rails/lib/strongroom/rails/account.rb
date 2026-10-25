@@ -48,6 +48,18 @@ module Strongroom
         client.issue_verification(user_id: user_id)
       end
 
+      # A recovery link for the account holding `identity`; needs only the
+      # service key, so imported and registered accounts alike can recover.
+      def issue_recovery(identity:)
+        client.issue_recovery(identity: identity)
+      end
+
+      # Changes the password of `token`'s session and returns it rotated onto
+      # the new one; prefer the controller helper, which also replaces the cookie.
+      def change_password(token:, current_password:, new_password:)
+        client.change_password(token: token, current_password: current_password, new_password: new_password)
+      end
+
       # The namespace's event feed; needs only the service key.
       def events(after: nil, limit: 100)
         client.events(after: after, limit: limit)

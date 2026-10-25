@@ -23,6 +23,9 @@ pub enum Error {
     /// OS randomness failed while issuing a verification link.
     #[error("verification token generation failed")]
     VerificationTokenGeneration,
+    /// OS randomness failed while issuing a recovery link.
+    #[error("recovery token generation failed")]
+    RecoveryTokenGeneration,
 }
 
 /// Internal reason an authentication attempt or session lookup was refused.

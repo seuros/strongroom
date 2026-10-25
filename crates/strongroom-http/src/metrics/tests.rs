@@ -10,6 +10,7 @@ fn renders_every_counter_in_prometheus_text() {
     metrics.request_timeout();
     metrics.session_busy();
     metrics.rotation_throttled();
+    metrics.rotation_rate_limited();
     let text = metrics.render();
     for line in [
         "# TYPE strongroom_login_total counter",
@@ -18,6 +19,7 @@ fn renders_every_counter_in_prometheus_text() {
         "strongroom_login_total{outcome=\"error\"} 0",
         "strongroom_session_busy_total 1",
         "strongroom_rotations_throttled_total 1",
+        "strongroom_rotations_rate_limited_total 1",
         "strongroom_connections_refused_total 1",
         "strongroom_request_timeouts_total 1",
     ] {
@@ -27,13 +29,17 @@ fn renders_every_counter_in_prometheus_text() {
 }
 
 #[test]
-fn service_and_verify_outcomes_have_their_own_families() {
+fn service_verify_recovery_and_change_outcomes_have_their_own_families() {
     let metrics = Metrics::default();
     metrics.registration(RegistrationOutcome::Created);
     metrics.registration(RegistrationOutcome::Replayed);
     metrics.registration(RegistrationOutcome::Replayed);
     metrics.issue(IssueOutcome::Throttled);
     metrics.verify(VerifyOutcome::AlreadyVerified);
+    metrics.recovery_issue(RecoveryIssueOutcome::Issued);
+    metrics.recovery(RecoveryOutcome::InvalidPassword);
+    metrics.password_change(PasswordChangeOutcome::Changed);
+    metrics.password_change(PasswordChangeOutcome::Refused);
     let text = metrics.render();
     for line in [
         "# TYPE strongroom_registration_total counter",
@@ -44,6 +50,11 @@ fn service_and_verify_outcomes_have_their_own_families() {
         "strongroom_verification_issue_total{outcome=\"issued\"} 0",
         "strongroom_verify_total{outcome=\"already_verified\"} 1",
         "strongroom_verify_total{outcome=\"verified\"} 0",
+        "strongroom_recovery_issue_total{outcome=\"issued\"} 1",
+        "strongroom_recovery_total{outcome=\"invalid_password\"} 1",
+        "strongroom_recovery_total{outcome=\"recovered\"} 0",
+        "strongroom_password_change_total{outcome=\"changed\"} 1",
+        "strongroom_password_change_total{outcome=\"refused\"} 1",
         "strongroom_login_total{outcome=\"success\"} 0",
     ] {
         assert!(text.lines().any(|found| found == line), "missing {line:?} in\n{text}");
@@ -52,6 +63,9 @@ fn service_and_verify_outcomes_have_their_own_families() {
         ("strongroom_registration_total{", RegistrationOutcome::ALL.len()),
         ("strongroom_verification_issue_total{", IssueOutcome::ALL.len()),
         ("strongroom_verify_total{", VerifyOutcome::ALL.len()),
+        ("strongroom_recovery_issue_total{", RecoveryIssueOutcome::ALL.len()),
+        ("strongroom_recovery_total{", RecoveryOutcome::ALL.len()),
+        ("strongroom_password_change_total{", PasswordChangeOutcome::ALL.len()),
     ] {
         assert_eq!(text.matches(family).count(), outcomes, "{family}");
     }

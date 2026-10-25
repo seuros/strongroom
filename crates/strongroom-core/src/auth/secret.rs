@@ -84,3 +84,71 @@ impl Secret {
         &self.0
     }
 }
+
+/// Declares a one-time link token over [`Secret`], with a five-byte prefix:
+/// generated from OS randomness, parsed strictly, exposed only on request and
+/// stored only as its digest. No `Display`, `Clone` or serialization; `Debug`
+/// is redacted, and its parse error never echoes the input.
+macro_rules! link_token {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident;
+        $(#[$invalid_meta:meta])*
+        pub struct $invalid:ident = $message:literal;
+        kind: $kind:expr,
+        generation: $generation:expr $(,)?
+    ) => {
+        $(#[$meta])*
+        pub struct $name {
+            secret: $crate::auth::secret::Secret,
+        }
+
+        $(#[$invalid_meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, ::thiserror::Error)]
+        #[error($message)]
+        pub struct $invalid;
+
+        impl $name {
+            /// Exact wire length: a five-byte prefix plus 43 base64url characters.
+            pub const WIRE_LEN: usize = $kind.wire_len();
+
+            /// Generates a fresh 256-bit secret using OS cryptographic randomness.
+            ///
+            /// # Errors
+            ///
+            /// The kind's generation error when the OS random source fails.
+            pub fn generate() -> Result<Self, $crate::Error> {
+                $crate::auth::secret::Secret::generate()
+                    .map(|secret| Self { secret })
+                    .map_err(|_| $generation)
+            }
+
+            /// The wire form to mail, in a buffer zeroized on drop. Never log it.
+            #[must_use]
+            pub fn expose(&self) -> ::zeroize::Zeroizing<String> {
+                self.secret.expose(&$kind)
+            }
+
+            fn digest(&self) -> [u8; 32] {
+                self.secret.digest(&$kind)
+            }
+        }
+
+        impl ::std::str::FromStr for $name {
+            type Err = $invalid;
+
+            fn from_str(wire: &str) -> Result<Self, Self::Err> {
+                $crate::auth::secret::Secret::parse(&$kind, wire)
+                    .map(|secret| Self { secret })
+                    .ok_or($invalid)
+            }
+        }
+
+        impl ::std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                f.write_str(concat!(stringify!($name), "(<redacted>)"))
+            }
+        }
+    };
+}
+pub(super) use link_token;

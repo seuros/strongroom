@@ -36,6 +36,9 @@ pub struct AccountConfig {
     /// How long a verification link stays valid.
     #[serde(default)]
     pub verification_ttl_hours: VerificationTtl,
+    /// How long a recovery link stays valid.
+    #[serde(default)]
+    pub recovery_ttl_minutes: RecoveryTtl,
     /// How long an unverified identity may still log in, from its creation.
     #[serde(default)]
     pub unverified_grace_hours: UnverifiedGrace,
@@ -59,6 +62,11 @@ pub struct EnvName(String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "u16")]
 pub struct VerificationTtl(u16);
+
+/// Minutes a recovery link stays valid: 5 to 1440 (one day).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "u16")]
+pub struct RecoveryTtl(u16);
 
 /// Hours an unverified identity may log in and keep its sessions after its
 /// creation: 0 (never) to 8760 (one year). Verified identities are unaffected.
@@ -137,6 +145,39 @@ impl TryFrom<u16> for VerificationTtl {
             .contains(&hours)
             .ok_or(invalid("accounts.verification_ttl_hours", "must be between 1 and 720 hours"))?;
         Ok(Self(hours))
+    }
+}
+
+impl RecoveryTtl {
+    #[must_use]
+    pub const fn minutes(self) -> u16 {
+        self.0
+    }
+
+    /// Lifetime in seconds, as bound to Postgres `bigint` parameters.
+    #[must_use]
+    pub const fn as_secs(self) -> i64 {
+        self.0 as i64 * 60
+    }
+}
+
+/// Thirty minutes: long enough for a mail to arrive, short enough that a link
+/// left in an inbox stops working the same day.
+impl Default for RecoveryTtl {
+    fn default() -> Self {
+        Self(30)
+    }
+}
+
+impl TryFrom<u16> for RecoveryTtl {
+    type Error = ConfigError;
+
+    fn try_from(minutes: u16) -> Result<Self, Self::Error> {
+        (5..=1440).contains(&minutes).ok_or(invalid(
+            "accounts.recovery_ttl_minutes",
+            "must be between 5 and 1440 minutes (one day)",
+        ))?;
+        Ok(Self(minutes))
     }
 }
 

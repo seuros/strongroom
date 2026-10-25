@@ -1,6 +1,6 @@
 //! The service API, for the application's server only: registration and its
-//! cancellation, verification links and the event feed of each namespace with
-//! a service key.
+//! cancellation, verification and recovery links and the event feed of each
+//! namespace with a service key.
 //!
 //! It is served on its own listener (`server.service_listen`), never on the
 //! public one. Every request carries the namespace's key in
@@ -21,18 +21,23 @@ use rama::net::uri::QueryRef;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use strongroom_core::auth::events::{Event, EventCursor, EventLimit, FeedError, list_events};
+use strongroom_core::auth::recovery::{RecoveryIssue, issue_recovery};
 use strongroom_core::auth::registration::{
     RegistrationReceipt, RegistrationRequest, cancel_registration, register,
 };
 use strongroom_core::auth::service_key::ServiceKeyDigest;
 use strongroom_core::auth::session::SessionScope;
 use strongroom_core::auth::verification::{Issue, issue_verification};
-use strongroom_core::config::{Config, PasswordPolicy, ServiceKeys, VerificationTtl};
+use strongroom_core::config::{Config, PasswordPolicy, RecoveryTtl, ServiceKeys, VerificationTtl};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
-use crate::metrics::{CancelOutcome, IssueOutcome, Metrics, Outcome as _, RegistrationOutcome};
-use crate::public::admission::{IssueAdmission, RegistrationAdmission, identity_key};
+use crate::metrics::{
+    CancelOutcome, IssueOutcome, Metrics, Outcome as _, RecoveryIssueOutcome, RegistrationOutcome,
+};
+use crate::public::admission::{
+    Breaker, IssueAdmission, RecoveryIssueAdmission, RegistrationAdmission, identity_key,
+};
 use crate::public::read_body;
 use crate::public::response::{ApiError, json};
 use crate::{Limits, ServeError, ShutdownGuard};
@@ -59,8 +64,12 @@ struct ServiceAccount {
     key: ServiceKeyDigest,
     register: bool,
     verification_ttl: VerificationTtl,
+    recovery_ttl: RecoveryTtl,
     registration: RegistrationAdmission,
     issue: IssueAdmission,
+    recovery: RecoveryIssueAdmission,
+    cancel: Breaker,
+    feed: Breaker,
 }
 
 /// A namespace configures `service_key_env`, but no key was supplied for it.
@@ -97,8 +106,12 @@ impl ServiceState {
                     key,
                     register: account.register,
                     verification_ttl: account.verification_ttl_hours,
+                    recovery_ttl: account.recovery_ttl_minutes,
                     registration: RegistrationAdmission::new(config.registration_limits),
                     issue: IssueAdmission::new(config.verification_issue_limits),
+                    recovery: RecoveryIssueAdmission::new(config.recovery_issue_limits),
+                    cancel: Breaker::cancellations(config.registration_cancel_limits),
+                    feed: Breaker::feed(config.event_feed_limits),
                 })
             })
             .collect::<Result<_, _>>()?;
@@ -106,8 +119,9 @@ impl ServiceState {
     }
 }
 
-/// Service routes over `state`: events for every keyed namespace, and
-/// registrations, their cancellation and verifications for those that register.
+/// Service routes over `state`: events and recovery links for every keyed
+/// namespace, and registrations, their cancellation and verifications for
+/// those that register.
 #[must_use]
 pub fn router(state: ServiceState) -> Router {
     let state = Arc::new(state);
@@ -123,7 +137,9 @@ pub fn router(state: ServiceState) -> Router {
                 )
                 .with_post(format!("{}/verifications", routes.prefix), endpoint(Action::Issue));
         }
-        router = router.with_get(format!("{}/events", routes.prefix), endpoint(Action::Events));
+        router = router
+            .with_post(format!("{}/recoveries", routes.prefix), endpoint(Action::Recover))
+            .with_get(format!("{}/events", routes.prefix), endpoint(Action::Events));
     }
     router
 }
@@ -148,6 +164,7 @@ enum Action {
     Register,
     Cancel,
     Issue,
+    Recover,
     Events,
 }
 
@@ -172,6 +189,7 @@ impl Service<Request> for Endpoint {
                 Action::Register => registration(state, account, req).await,
                 Action::Cancel => cancellation(state, account, req).await,
                 Action::Issue => verification(state, account, req).await,
+                Action::Recover => recovery(state, account, req).await,
                 Action::Events => events(state, account, &req).await,
             },
         };
@@ -179,6 +197,7 @@ impl Service<Request> for Endpoint {
             Action::Register => record_registration(state, account, &result),
             Action::Cancel => record_cancel(state, account, &result),
             Action::Issue => record_issue(state, account, &result),
+            Action::Recover => record_recovery(state, account, &result),
             Action::Events => {}
         }
         Ok(result.unwrap_or_else(IntoResponse::into_response))
@@ -249,6 +268,22 @@ struct VerificationResponse<'a> {
     expires_at: Timestamp,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryBody<'a> {
+    #[serde(borrow)]
+    identity_kind: Cow<'a, str>,
+    #[serde(borrow)]
+    identity: Cow<'a, str>,
+}
+
+#[derive(Serialize)]
+struct RecoveryResponse<'a> {
+    token: &'a str,
+    expires_at: Timestamp,
+    user_id: Uuid,
+}
+
 #[derive(Serialize)]
 struct EventsResponse {
     events: Vec<EventBody>,
@@ -304,6 +339,7 @@ async fn cancellation(
     account: &ServiceAccount,
     req: Request,
 ) -> Result<Response, ApiError> {
+    account.cancel.admit()?;
     let bytes = read_body(req).await?;
     let body: CancelBody<'_> =
         serde_json::from_slice(&bytes).map_err(|_| ApiError::INVALID_JSON)?;
@@ -333,11 +369,61 @@ async fn verification(
     }
 }
 
+/// A recovery link for an identity of the namespace. An unknown or unusable
+/// identity answers `404`: the application must answer its own users the same
+/// way either way, or this tells anyone who can ask whether an address has an
+/// account.
+async fn recovery(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: Request,
+) -> Result<Response, ApiError> {
+    account.recovery.admit()?;
+    let bytes = read_body(req).await?;
+    let body: RecoveryBody<'_> =
+        serde_json::from_slice(&bytes).map_err(|_| ApiError::INVALID_JSON)?;
+    // Keyed by the identity the database stores, whether or not it exists, so
+    // spellings share the budget and unknown addresses spend it too.
+    (body.identity_kind == strongroom_core::domain::identity::EMAIL_KIND)
+        .ok_or(ApiError::INVALID_RECOVERY)?;
+    let identity =
+        strongroom_core::domain::identity::canonical(&body.identity_kind, &body.identity)
+            .map_err(|_| ApiError::INVALID_RECOVERY)?;
+    let key = identity_key(
+        b"strongroom:recovery-admission:v1:",
+        account.scope.org_id,
+        &body.identity_kind,
+        &identity,
+    );
+    account.recovery.identity(&key)?;
+    let issued = issue_recovery(
+        &state.pool,
+        account.scope,
+        &body.identity_kind,
+        &identity,
+        account.recovery_ttl,
+    )
+    .await?;
+    match issued {
+        RecoveryIssue::Issued(issued) => {
+            let token = issued.token.expose();
+            let body = RecoveryResponse {
+                token: &token,
+                expires_at: issued.expires_at,
+                user_id: issued.user_id,
+            };
+            Ok(json(StatusCode::CREATED, body, None))
+        }
+        RecoveryIssue::NotFound => Err(ApiError::NOT_FOUND),
+    }
+}
+
 async fn events(
     state: &ServiceState,
     account: &ServiceAccount,
     req: &Request,
 ) -> Result<Response, ApiError> {
+    account.feed.admit()?;
     // Strict: a percent-encoded cursor or limit is refused, never decoded.
     let query = req.uri().query().map(QueryRef::as_encoded_str);
     let (after, limit) = feed_query(query.as_deref())?;
@@ -459,6 +545,24 @@ fn record_issue(
     };
     state.metrics.issue(outcome);
     logged(account, "verification", outcome.label(), result);
+}
+
+fn record_recovery(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    result: &Result<Response, ApiError>,
+) {
+    let outcome = match result {
+        Ok(_) => RecoveryIssueOutcome::Issued,
+        Err(error) => match refusal(error) {
+            Refusal::Unauthorized => RecoveryIssueOutcome::Unauthorized,
+            Refusal::Throttled => RecoveryIssueOutcome::Throttled,
+            Refusal::Refused => RecoveryIssueOutcome::Refused,
+            Refusal::Busy | Refusal::Error => RecoveryIssueOutcome::Error,
+        },
+    };
+    state.metrics.recovery_issue(outcome);
+    logged(account, "recovery", outcome.label(), result);
 }
 
 /// One `info` line per decision: the fixed reason, never the request.

@@ -72,7 +72,7 @@ fn classify(result: &Result<Response, ApiError>) -> (LoginOutcome, Option<String
         ApiError::Overloaded(_) => (LoginOutcome::Unavailable, None),
         ApiError::Rejected(StatusCode::FORBIDDEN, _) => (LoginOutcome::Forbidden, None),
         ApiError::Rejected(_, message) => (LoginOutcome::Invalid, Some((*message).to_owned())),
-        // Rotation throttling and the service routes' refusals never reach
+        // Rotation throttling and the other routes' refusals never reach
         // here: only logins are audited.
         ApiError::RotationThrottled(_)
         | ApiError::Throttled(
@@ -81,7 +81,18 @@ fn classify(result: &Result<Response, ApiError>) -> (LoginOutcome, Option<String
             | Limiter::IssueGlobal
             | Limiter::IssueUser
             | Limiter::VerifyClient
-            | Limiter::VerifyGlobal,
+            | Limiter::VerifyGlobal
+            | Limiter::RecoveryIssueGlobal
+            | Limiter::RecoveryIssueIdentity
+            | Limiter::RecoveryClient
+            | Limiter::RecoveryGlobal
+            | Limiter::PasswordChangeGlobal
+            | Limiter::PasswordChangeUser
+            | Limiter::CancelGlobal
+            | Limiter::FeedGlobal
+            | Limiter::RotationClient
+            | Limiter::RotationGlobal
+            | Limiter::RotationSession,
             _,
         )
         | ApiError::Conflict(_)
@@ -93,7 +104,7 @@ fn classify(result: &Result<Response, ApiError>) -> (LoginOutcome, Option<String
 }
 
 /// `-` for a field the attempt never reached.
-fn shown<T: Display>(value: Option<T>) -> impl Display {
+pub(super) fn shown<T: Display>(value: Option<T>) -> impl Display {
     fmt::from_fn(move |f| match &value {
         Some(value) => value.fmt(f),
         None => f.write_str("-"),

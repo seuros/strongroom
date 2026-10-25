@@ -352,6 +352,30 @@ async fn postgres_grace_admits_unverified_logins_and_expired_links_say_so() {
         (rotated.status, body(&rotated)["identity_verified"].clone()),
         (StatusCode::OK, json!(false))
     );
+    // Nobody has proven they own an unverified address, so knowing its
+    // password proves nothing: a change is refused and nothing changes.
+    let successor = bearer(&rotated);
+    let change = json!({
+        "current_password": "correct horse battery", "new_password": "a squatter's choice",
+    });
+    let refused = send(
+        &public,
+        request(
+            Method::POST,
+            "/accounts/users/auth/password",
+            &[("authorization", &successor)],
+            change.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (refused.status, body(&refused)),
+        (StatusCode::CONFLICT, json!({"error": "identity_unverified"}))
+    );
+    assert!(!refused.headers.contains_key(header::SET_COOKIE));
+    assert_eq!(me(&public, &successor).await["identity_verified"], false);
+    let unchanged = send(&public, login("graced@example.test", "correct horse battery")).await;
+    assert_eq!(unchanged.status, StatusCode::OK, "the password is unchanged");
 
     let user = json!({ "user_id": body(&created)["user_id"] }).to_string();
     let issued =
@@ -395,5 +419,251 @@ async fn postgres_a_cursor_ahead_of_the_database_is_refused() {
         (refused.status, body(&refused)),
         (StatusCode::CONFLICT, json!({"error": "cursor_ahead"}))
     );
+    drop_schema(pool, &config).await;
+}
+
+/// A recovery link for `identity` in the users namespace, as the service API answers it.
+async fn recovery_link(
+    service: &impl rama::Service<Request, Output = Response, Error = Infallible>,
+    identity: &str,
+) -> serde_json::Value {
+    let ask = json!({ "identity_kind": "email", "identity": identity }).to_string();
+    let issued =
+        send(service, call(Method::POST, "/accounts/users/service/recoveries", &[], ask)).await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.text());
+    body(&issued)
+}
+
+/// `POST /accounts/users/recovery` from the application's page.
+fn recovering(token: &str, password: &str) -> Request {
+    let body = json!({ "token": token, "password": password }).to_string();
+    request(
+        Method::POST,
+        "/accounts/users/recovery",
+        &[("origin", "https://app.example.test")],
+        body,
+    )
+}
+
+async fn status_of(
+    public: &impl rama::Service<Request, Output = Response, Error = Infallible>,
+    req: Request,
+) -> StatusCode {
+    send(public, req).await.status
+}
+
+fn me_with(bearer: &str) -> Request {
+    request(Method::GET, "/accounts/users/me", &[("authorization", bearer)], "")
+}
+
+/// The types in the users namespace's feed, in order.
+async fn feed_types(
+    service: &impl rama::Service<Request, Output = Response, Error = Infallible>,
+) -> (Vec<String>, String) {
+    let feed =
+        send(service, call(Method::GET, "/accounts/users/service/events?limit=500", &[], "")).await;
+    assert_eq!(feed.status, StatusCode::OK, "{}", feed.text());
+    let feed = body(&feed);
+    let types = feed["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|event| event["type"].as_str().expect("type").to_owned())
+        .collect();
+    (types, feed.to_string())
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_recovery_completes_once_ends_every_session_and_verifies_a_registration() {
+    let mut config = config();
+    let pool = prepared(&mut config).await;
+    let Apps { public, service } = apps(&pool, &config);
+    // The seeded principal, with two live sessions.
+    let first = bearer(&send(&public, login("same@example.test", "seeded-password")).await);
+    let second = bearer(&send(&public, login("same@example.test", "seeded-password")).await);
+    let link = recovery_link(&service, " Same@Example.TEST").await;
+    let mut fields: Vec<&str> =
+        link.as_object().expect("object").keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["expires_at", "token", "user_id"]);
+    let token = link["token"].as_str().expect("token").to_owned();
+    assert!(token.starts_with("srr1_") && token.len() == 48, "{token}");
+    assert_eq!(link["user_id"], me(&public, &first).await["user_id"]);
+    let expires_at: Timestamp = link["expires_at"].as_str().expect("expiry").parse().expect("time");
+    let lifetime = expires_at.duration_since(Timestamp::now()).as_secs();
+    assert!((29 * 60..=30 * 60).contains(&lifetime), "{lifetime}s: the 30-minute default");
+    for (ask, status, expected) in [
+        (
+            json!({"identity_kind": "email", "identity": "nobody@example.test"}),
+            StatusCode::NOT_FOUND,
+            json!({"error": "not found"}),
+        ),
+        (
+            json!({"identity_kind": "username", "identity": "same@example.test"}),
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid recovery request"}),
+        ),
+    ] {
+        let reply = send(
+            &service,
+            call(Method::POST, "/accounts/users/service/recoveries", &[], ask.to_string()),
+        )
+        .await;
+        assert_eq!((reply.status, body(&reply)), (status, expected), "{ask}");
+    }
+
+    // A refused password, or a request without intent, leaves the link unused.
+    let weak = send(&public, recovering(&token, "weak")).await;
+    assert_eq!(
+        (weak.status, body(&weak)),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error": "invalid_password", "reason": "too_short"})
+        )
+    );
+    let mut no_intent = recovering(&token, "staple battery horse");
+    no_intent.headers_mut().remove("x-strongroom-request");
+    assert_eq!(status_of(&public, no_intent).await, StatusCode::FORBIDDEN);
+    me(&public, &first).await;
+    let recovered = send(&public, recovering(&token, "staple battery horse")).await;
+    assert_eq!(recovered.status, StatusCode::OK, "{}", recovered.text());
+    assert_eq!(body(&recovered), json!({ "status": "recovered" }));
+    assert_eq!(recovered.headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://app.example.test");
+    let again = send(&public, recovering(&token, "staple battery horse")).await;
+    assert_eq!(
+        (again.status, body(&again)),
+        (StatusCode::BAD_REQUEST, json!({"error": "invalid_token", "reason": "invalid"}))
+    );
+    for session in [&first, &second] {
+        assert_eq!(status_of(&public, me_with(session)).await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        status_of(&public, login("same@example.test", "seeded-password")).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let renewed = send(&public, login("same@example.test", "staple battery horse")).await;
+    assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.text());
+    // The admin namespace's principal with the same address is another one.
+    let admin = json!({
+        "identity_kind": "email", "identity": "same@example.test", "password": "seeded-password",
+    });
+    let admin = request(Method::POST, "/accounts/admin/auth/login", &[], admin.to_string());
+    assert_eq!(status_of(&public, admin).await, StatusCode::OK);
+
+    // A registration whose address was never verified: the recovery proves it.
+    let receipt = register_once(&service).await;
+    assert_eq!(
+        status_of(&public, login("new@example.test", "correct horse battery")).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let link = recovery_link(&service, "new@example.test").await;
+    assert_eq!(link["user_id"], receipt["user_id"]);
+    let token = link["token"].as_str().expect("token").to_owned();
+    assert_eq!(
+        status_of(&public, recovering(&token, "a brand new passphrase")).await,
+        StatusCode::OK
+    );
+    let verified = send(&public, login("new@example.test", "a brand new passphrase")).await;
+    assert_eq!(
+        (verified.status, body(&verified)["identity_verified"].clone()),
+        (StatusCode::OK, json!(true))
+    );
+
+    let (types, text) = feed_types(&service).await;
+    for kind in ["RecoveryIssue", "RecoveryComplete", "IdentityVerify", "Revoke"] {
+        assert!(types.iter().any(|found| found == kind), "{kind} in {types:?}");
+    }
+    assert_eq!(types.iter().filter(|kind| *kind == "RecoveryComplete").count(), 2);
+    assert!(!text.contains(&token) && !text.contains(&token[5..]) && !text.contains("argon2"));
+    drop_schema(pool, &config).await;
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_password_change_rotates_the_caller_onto_the_new_password_and_ends_the_rest() {
+    let mut config = config();
+    let pool = prepared(&mut config).await;
+    let Apps { public, service } = apps(&pool, &config);
+    let first = bearer(&send(&public, login("same@example.test", "seeded-password")).await);
+    let second = bearer(&send(&public, login("same@example.test", "seeded-password")).await);
+    let changing = |session: &str, current: &str, new: &str| {
+        let body = json!({ "current_password": current, "new_password": new }).to_string();
+        // The application's server: no Origin, just the intent header.
+        request(Method::POST, "/accounts/users/auth/password", &[("authorization", session)], body)
+    };
+    let wrong = send(&public, changing(&first, "not-the-password", "staple battery horse")).await;
+    assert_eq!(
+        (wrong.status, body(&wrong)),
+        (StatusCode::UNAUTHORIZED, json!({"error": "invalid credentials"}))
+    );
+    assert!(!wrong.headers.contains_key(header::SET_COOKIE));
+    let weak = send(&public, changing(&first, "seeded-password", "weak")).await;
+    assert_eq!(
+        (weak.status, body(&weak)),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error": "invalid_password", "reason": "too_short"})
+        )
+    );
+    let before = me(&public, &first).await;
+    me(&public, &second).await;
+
+    let changed = send(&public, changing(&first, "seeded-password", "staple battery horse")).await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.text());
+    let metadata = body(&changed);
+    let mut fields: Vec<&str> =
+        metadata.as_object().expect("object").keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        ["app_id", "expires_at", "identity_verified", "org_id", "session_id", "user_id"]
+    );
+    assert!(!changed.text().contains("sr1_"), "the token travels in Set-Cookie only");
+    let current = bearer(&changed);
+    let continued = me(&public, &current).await;
+    assert_eq!(continued["session_id"], metadata["session_id"]);
+    assert_eq!(continued["user_id"], before["user_id"]);
+    assert_ne!(continued["session_id"], before["session_id"]);
+    for retired in [&first, &second] {
+        assert_eq!(status_of(&public, me_with(retired)).await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        status_of(&public, login("same@example.test", "seeded-password")).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // A browser on the application's page changes it with its cookie.
+    let cookie = send(&public, login("same@example.test", "staple battery horse")).await;
+    let pair = cookie.headers[header::SET_COOKIE]
+        .to_str()
+        .expect("cookie")
+        .split(';')
+        .next()
+        .expect("pair")
+        .to_owned();
+    let body_text =
+        json!({ "current_password": "staple battery horse", "new_password": "a third passphrase" })
+            .to_string();
+    let browser = send(
+        &public,
+        request(
+            Method::POST,
+            "/accounts/users/auth/password",
+            &[("cookie", &pair), ("origin", "https://app.example.test")],
+            body_text,
+        ),
+    )
+    .await;
+    assert_eq!(browser.status, StatusCode::OK, "{}", browser.text());
+    assert_eq!(browser.headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://app.example.test");
+    assert_ne!(
+        browser.headers[header::SET_COOKIE].to_str().expect("cookie").split(';').next(),
+        Some(pair.as_str())
+    );
+    me(&public, &bearer(&browser)).await;
+    assert_eq!(status_of(&public, me_with(&current)).await, StatusCode::UNAUTHORIZED);
+    let (types, _) = feed_types(&service).await;
+    assert_eq!(types.iter().filter(|kind| *kind == "PasswordChange").count(), 2, "{types:?}");
     drop_schema(pool, &config).await;
 }

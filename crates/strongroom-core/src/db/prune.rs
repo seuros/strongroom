@@ -1,6 +1,6 @@
 //! Bounded retention sweep: mark sessions past their expiry, then delete
-//! terminal sessions, verification links and audit events older than the
-//! configured retention.
+//! terminal sessions, verification and recovery links and audit events older
+//! than the configured retention.
 //!
 //! Every statement is bounded by `limit` rows and skips rows another sweep (or a
 //! live request) has locked, so a sweep never blocks serving traffic and never
@@ -17,7 +17,8 @@ pub struct PruneReport {
     pub expired: u64,
     /// Terminal session rows deleted beyond the retention window.
     pub sessions: u64,
-    /// Verification links deleted beyond the retention window after their expiry.
+    /// Verification and recovery links deleted beyond the retention window
+    /// after their expiry.
     pub tokens: u64,
     /// Audit events deleted beyond the retention window.
     pub events: u64,

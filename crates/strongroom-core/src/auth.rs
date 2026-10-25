@@ -3,7 +3,9 @@
 pub mod events;
 pub mod login;
 pub mod password;
+pub mod password_change;
 pub mod provision;
+pub mod recovery;
 pub mod registration;
 pub mod replacement;
 mod secret;

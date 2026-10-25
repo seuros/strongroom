@@ -1,4 +1,4 @@
-//! `strongroomd`: the API daemon (`/auth/*`, `/me`, verification links, the
+//! `strongroomd`: the API daemon (`/auth/*`, `/me`, verification and recovery links, the
 //! service API, health).
 
 use anyhow::Context as _;

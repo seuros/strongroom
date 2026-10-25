@@ -32,14 +32,15 @@ async fn settled(pool: &PgPool, after: Option<EventCursor>, count: usize) -> Eve
     }
 }
 
-async fn insert_event(executor: impl sqlx::PgExecutor<'_>) -> Uuid {
+async fn insert_event(executor: impl sqlx::PgExecutor<'_>, kind: &str) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO events (org_id, app_id, actor_type, subject_type, event_type, user_id)
-         VALUES ($1, $2, 'system', 'session', 'Revoke', $3) RETURNING id",
+         VALUES ($1, $2, 'system', 'session', $4, $3) RETURNING id",
     )
     .bind(ORG)
     .bind(APP)
     .bind(USER)
+    .bind(kind)
     .fetch_one(executor)
     .await
     .expect("feed event")
@@ -196,10 +197,15 @@ async fn an_event_that_commits_after_a_later_one_is_never_skipped() {
     let start = settled(&pool, None, 0).await.next;
     // The earlier transaction writes its event first, then stays open.
     let mut earlier = pool.begin().await.expect("earlier transaction");
-    let first = insert_event(&mut *earlier).await;
+    let first = insert_event(&mut *earlier, "Revoke").await;
     let mut later = pool.begin().await.expect("later transaction");
-    let second = insert_event(&mut *later).await;
+    // A type the feed has never named is an account event all the same; only
+    // the per-request session noise stays out.
+    let second = insert_event(&mut *later, "SomeFutureAccountEvent").await;
     later.commit().await.expect("the later transaction commits first");
+    for noise in ["Issue", "Rotate"] {
+        insert_event(&mut *earlier, noise).await;
+    }
     assert!(first < second, "time-ordered IDs put the uncommitted event first");
 
     // A reader ordering by ID alone would hand out `second` now and move its
@@ -263,11 +269,27 @@ async fn feed_events_notify_opted_in_apps_with_the_app_id_only() {
         .expect("a cancel notification")
         .expect("listener connection");
     assert_eq!(notification.payload(), APP.to_string());
-    let feed = settled(&pool, None, 3).await;
-    let last = feed.events.last().expect("events");
+    // Migration 011 recreated the trigger: its events notify too.
+    strongroom_core::auth::recovery::issue_recovery(
+        &notifying,
+        scope(0),
+        "email",
+        "user@example.com",
+        strongroom_core::config::RecoveryTtl::default(),
+    )
+    .await
+    .expect("recovery link");
+    let notification = tokio::time::timeout(Duration::from_secs(5), listener.recv())
+        .await
+        .expect("a recovery notification")
+        .expect("listener connection");
+    assert_eq!(notification.payload(), APP.to_string());
+    let feed = settled(&pool, None, 4).await;
+    let kinds: Vec<(&str, Option<Uuid>)> =
+        feed.events.iter().map(|event| (event.event_type.as_str(), event.user_id)).collect();
     assert_eq!(
-        (last.event_type.as_str(), last.user_id),
-        ("RegistrationCancel", Some(cancelled.user_id))
+        kinds[kinds.len() - 2..],
+        [("RegistrationCancel", Some(cancelled.user_id)), ("RecoveryIssue", Some(USER))]
     );
     notifying.close().await;
     drop(listener);

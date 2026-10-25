@@ -243,7 +243,7 @@ async fn version_six_upgrade_is_atomic_preserves_tokens_and_revokes_public_execu
     .expect("remove injection");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 5, to: 10 }
+        MigrationOutcome::Upgraded { from: 5, to: migrations::LATEST_VERSION }
     );
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("repeat"),

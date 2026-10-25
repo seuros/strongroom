@@ -175,8 +175,8 @@ async fn prune(config: &Config, limit: u32) -> anyhow::Result<()> {
     pool.close().await;
     let swept = swept.context("pruning sessions and events")?;
     println!(
-        "expired {} sessions, deleted {} sessions, {} verification links and {} events \
-         (limit {limit} per class)",
+        "expired {} sessions, deleted {} sessions, {} verification and recovery links and {} \
+         events (limit {limit} per class)",
         swept.expired, swept.sessions, swept.tokens, swept.events
     );
     Ok(())

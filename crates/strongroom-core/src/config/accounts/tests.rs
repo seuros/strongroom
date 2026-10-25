@@ -34,6 +34,8 @@ fn parses_named_account_mappings_with_closed_registration_default() {
     for account in [users, admin] {
         assert_eq!(account.verification_ttl_hours.hours(), 72);
         assert_eq!(account.verification_ttl_hours.as_secs(), 72 * 3600);
+        assert_eq!(account.recovery_ttl_minutes.minutes(), 30);
+        assert_eq!(account.recovery_ttl_minutes.as_secs(), 30 * 60);
         assert_eq!(account.unverified_grace_hours, UnverifiedGrace::NONE);
         assert_eq!(account.scope().unverified_grace, UnverifiedGrace::NONE);
     }
@@ -49,12 +51,13 @@ fn parses_named_account_mappings_with_closed_registration_default() {
     let graced = self::config(&ACCOUNTS.replace(
         "register = true",
         "register = true\nunverified_grace_hours = 48\nverification_ttl_hours = 1\n\
-         notify_events = true",
+         notify_events = true\nrecovery_ttl_minutes = 5",
     ))
     .expect("namespace policy");
     let users = graced.accounts.get("users").expect("users");
     assert_eq!(users.scope().unverified_grace.as_secs(), 48 * 3600);
     assert_eq!(users.verification_ttl_hours.hours(), 1);
+    assert_eq!(users.recovery_ttl_minutes.as_secs(), 300);
     // The opted-in apps reach every connection the database config opens.
     assert_eq!(&*graced.database.notify_apps, [users.app_id]);
 }
@@ -102,6 +105,9 @@ fn rejects_unsafe_names_tables_scope_aliases_and_unknown_options() {
         ("register = true", "register = true\nverification_ttl_hours = 721"),
         ("register = true", "register = true\nunverified_grace_hours = 8761"),
         ("register = true", "register = true\nunverified_grace_hours = -1"),
+        ("register = true", "register = true\nrecovery_ttl_minutes = 4"),
+        ("register = true", "register = true\nrecovery_ttl_minutes = 1441"),
+        ("register = true", "register = true\nrecovery_ttl_minutes = \"30m\""),
         ("register = true", "endpoint = \"/login\""),
         ("register = true", "plugin = \"custom.rb\""),
         ("app_id =", "application ="),

@@ -40,6 +40,11 @@ class StatefulTransport
       authorized ? response(data: @metadata) : response(status: 401)
     when [:post, "auth/rotate"]
       authorized ? issue(login: false) : response(status: 401)
+    when [:post, "auth/password"]
+      passwords = JSON.parse(body)
+      return response(status: 401) unless authorized && passwords["current_password"] == @password
+      @password = passwords["new_password"]
+      issue(login: false)
     when [:delete, "auth/logout"]
       return response(status: 500) unless revocable
       @token = nil if authorized

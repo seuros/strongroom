@@ -55,7 +55,7 @@ async fn counts(pool: &PgPool) -> [i64; 6] {
     row.into()
 }
 
-const NEW_USER_LOGIN: LoginRequest<'static> = LoginRequest {
+pub const NEW_USER_LOGIN: LoginRequest<'static> = LoginRequest {
     org_id: ORG,
     app_id: APP,
     identity_kind: "email",
@@ -546,7 +546,7 @@ async fn cancelling_refuses_rather_than_deadlocking_with_a_rotation_in_flight() 
 /// has yet to take its shared lock on the identity. `operation` must queue on
 /// the user and hold nothing the login needs next; with the identity locked
 /// first, this is a deadlock.
-async fn while_a_login_holds_the_user<T>(
+pub async fn while_a_login_holds_the_user<T>(
     pool: &PgPool,
     operation: impl std::future::Future<Output = T>,
 ) -> T {

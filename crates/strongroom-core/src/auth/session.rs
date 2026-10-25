@@ -366,25 +366,29 @@ impl Rotation {
                 Ok(Self::TooSoon(Duration::try_from_secs_f64(wait).unwrap_or(Duration::ZERO)))
             }
             "rotated" => {
-                let expires_at: jiff_sqlx::Timestamp = row.try_get("expires_at")?;
-                Ok(Self::Issued(IssuedSession {
-                    session: SessionInfo {
-                        session_id: row.try_get("session_id")?,
-                        org_id: row.try_get("org_id")?,
-                        app_id: row.try_get("app_id")?,
-                        user_id: row.try_get("user_id")?,
-                        expires_at: expires_at.to_jiff(),
-                        state: SessionState::Issued,
-                        identity_verified: row.try_get("identity_verified")?,
-                    },
-                    token: successor,
-                }))
+                Ok(Self::Issued(IssuedSession { session: successor_info(row)?, token: successor }))
             }
             other => Err(Error::Db(sqlx::Error::Protocol(format!(
                 "unsupported rotate_session outcome `{other}`"
             )))),
         }
     }
+}
+
+/// The successor a rotation or a password change issued, from its row's
+/// `session_id`, `org_id`, `app_id`, `user_id`, `expires_at` and
+/// `identity_verified`.
+pub(super) fn successor_info(row: &PgRow) -> Result<SessionInfo, sqlx::Error> {
+    let expires_at: jiff_sqlx::Timestamp = row.try_get("expires_at")?;
+    Ok(SessionInfo {
+        session_id: row.try_get("session_id")?,
+        org_id: row.try_get("org_id")?,
+        app_id: row.try_get("app_id")?,
+        user_id: row.try_get("user_id")?,
+        expires_at: expires_at.to_jiff(),
+        state: SessionState::Issued,
+        identity_verified: row.try_get("identity_verified")?,
+    })
 }
 
 #[cfg(test)]

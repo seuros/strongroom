@@ -173,7 +173,52 @@ class RailsAdapterTest < Minitest::Test
     assert_raises(ActionController::RoutingError) { AdapterTestApp.routes.recognize_path("/register", method: :post) }
     refute_includes ActiveSupport::JSON.encode(Strongroom::Token.new(wire)), wire
     filter = ActiveSupport::ParameterFilter.new(Rails.application.config.filter_parameters)
-    filtered = filter.filter("identity" => "same@example.test", "password" => "x", "identity_kind" => "email")
+    filtered = filter.filter("identity" => "same@example.test", "password" => "x", "identity_kind" => "email",
+      "current_password" => "x", "new_password" => "y", "recovery_token" => "srr1_x")
     assert_equal ["[FILTERED]"], filtered.values.uniq
+  end
+
+  def test_password_change_replaces_the_cookie_and_keeps_the_user_signed_in
+    assert_equal 200, login.status
+    old = @browser.cookie_jar["strongroom_users"]
+    change = ->(current, new, csrf: @csrf) {
+      @browser.post("https://www.example.com/password", JSON.generate(current_password: current, new_password: new),
+        {"CONTENT_TYPE" => "application/json", "HTTP_X_CSRF_TOKEN" => csrf})
+      @browser.last_response
+    }
+    assert_equal({"error" => "csrf required"}, JSON.parse(change.("user-password", "a new password", csrf: "x").body))
+    assert_equal 401, change.("wrong-password", "a new password").status
+    assert_equal old, @browser.cookie_jar["strongroom_users"], "a refused change keeps the session's cookie"
+    reply = change.("user-password", "a new password")
+    assert_equal [200, {"id" => 42}], [reply.status, JSON.parse(reply.body)]
+    assert_equal [[:post, "/accounts/users/auth/password"], [:get, "/accounts/users/me"]],
+      @users_transport.requests.last(2), "the rotated session is confirmed before its cookie is issued"
+    replacement = @browser.cookie_jar["strongroom_users"]
+    refute_equal old, replacement
+    refute_includes replacement, "sr1_"
+    @browser.get("https://www.example.com/me")
+    assert_equal 200, @browser.last_response.status, "the user stays signed in"
+    @browser.set_cookie("strongroom_users=#{old}; Path=/; Secure; HttpOnly", URI("https://www.example.com/"))
+    @browser.get("https://www.example.com/me")
+    assert_equal 401, @browser.last_response.status
+    assert_equal 401, login.status, "the old password is gone"
+    assert_equal 200, login(password: "a new password").status
+  end
+
+  def test_recovery_links_need_only_the_service_key_never_registration
+    service = service_transport(response(status: 201, data: {"token" => "srr1_#{"A" * 42}Q",
+      "expires_at" => "2099-01-01T00:00:00Z", "user_id" => fixture("session")["user_id"]}))
+    keyed = client(QueueTransport.new, namespace: "staff", org_id: SecureRandom.uuid, app_id: SecureRandom.uuid,
+      service: service)
+    staff = Strongroom::Rails::Account.new(client: keyed, table: "staff", model: SyntheticStaff,
+      resolve: ->(_) {}, eligible: ->(_) { true })
+    refute staff.register
+    recovery = staff.issue_recovery(identity: "staff@example.test")
+    assert_kind_of Strongroom::Recovery, recovery
+    assert_equal ["/accounts/staff/service/recoveries"], service.requests.map { it[:path] }
+    admin = Rails.application.config.x.strongroom_accounts.fetch(:admin)
+    assert_match(/no service_endpoint/, assert_raises(Strongroom::ConfigurationError) {
+      admin.issue_recovery(identity: "admin@example.test")
+    }.message)
   end
 end

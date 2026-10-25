@@ -1,5 +1,6 @@
-//! Password login, explicit session rotation/logout, read-only `/me` and the
-//! confirmation of the verification links registration issues.
+//! Password login, explicit session rotation/logout, read-only `/me`,
+//! self-service password change, and the confirmation of the verification and
+//! recovery links the service API issues.
 
 use std::borrow::Cow;
 use std::convert::Infallible;
@@ -24,7 +25,7 @@ use strongroom_core::auth::session::{
 use strongroom_core::auth::session::{
     load_session_in_scope, revoke_session_in_scope, rotate_session_in_scope,
 };
-use strongroom_core::config::{Config, SessionConfig};
+use strongroom_core::config::{Config, PasswordPolicy, SessionConfig};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -37,12 +38,16 @@ mod audit;
 mod browser;
 mod client;
 mod cookie;
+mod password;
+mod recovery;
 pub(crate) mod response;
 mod verify;
 
 use crate::metrics::Metrics;
 use accounts::Account;
-use admission::{LoginAdmission, VerifyAdmission};
+use admission::{
+    LoginAdmission, PasswordChangeAdmission, RecoveryAdmission, RotationAdmission, VerifyAdmission,
+};
 use audit::{IdentityTags, LoginAudit};
 use browser::{BrowserPolicy, OriginPermit};
 use client::ClientResolver;
@@ -60,8 +65,16 @@ pub struct PublicState {
     pool: PgPool,
     sessions: SessionConfig,
     login: LoginAdmission,
+    /// Explicit rotations, per client, router-wide and per presented token.
+    rotation: RotationAdmission,
     /// Followed verification links, per client and router-wide.
     verify: VerifyAdmission,
+    /// Followed recovery links, per client and router-wide, then a work slot.
+    recovery: RecoveryAdmission,
+    /// Password changes, router-wide and per user, then a work slot.
+    password_change: PasswordChangeAdmission,
+    /// What a new password must satisfy, at recovery and change alike.
+    passwords: PasswordPolicy,
     /// `/me`, rotation and logout share this bound; they never queue.
     session_slots: Semaphore,
     clients: ClientResolver,
@@ -84,7 +97,11 @@ impl PublicState {
             pool,
             sessions: config.sessions,
             login: LoginAdmission::new(config.login_limits),
+            rotation: RotationAdmission::new(config.rotation_limits),
             verify: VerifyAdmission::new(config.verify_limits),
+            recovery: RecoveryAdmission::new(config.recovery_limits),
+            password_change: PasswordChangeAdmission::new(config.password_change_limits),
+            passwords: config.passwords,
             session_slots: Semaphore::new(usize::from(config.server.max_session_requests.get())),
             clients: ClientResolver::new(&config.server.trusted_proxies),
             browser: BrowserPolicy::new(&config.browser)?,
@@ -112,17 +129,23 @@ pub fn router(state: PublicState) -> Router {
 fn shared_router(state: &Arc<PublicState>) -> Router {
     let mut router = Router::new();
     for (account, routes) in state.accounts.iter().enumerate() {
-        // Link confirmation exists only where registration does.
-        let actions = Action::ALL
-            .into_iter()
-            .filter(|action| !matches!(action, Action::Verify) || routes.registers);
+        // Link confirmation exists only where registration does, recovery
+        // where links can be issued, and password change in named namespaces.
+        let actions = Action::ALL.into_iter().filter(|action| match action {
+            Action::Verify => routes.registers,
+            Action::Recover => routes.recovers,
+            Action::ChangePassword => routes.scope.is_some(),
+            Action::Login | Action::Rotate | Action::Logout | Action::Me => true,
+        });
         for action in actions {
             let path = format!("{}{}", routes.prefix(), action.path());
             let endpoint = Endpoint { state: Arc::clone(state), account, action };
             router = match action {
-                Action::Login | Action::Rotate | Action::Verify => {
-                    router.with_post(&path, endpoint.clone())
-                }
+                Action::Login
+                | Action::Rotate
+                | Action::Verify
+                | Action::Recover
+                | Action::ChangePassword => router.with_post(&path, endpoint.clone()),
                 Action::Logout => router.with_delete(&path, endpoint.clone()),
                 Action::Me => router.with_get(&path, endpoint.clone()),
             }
@@ -140,10 +163,22 @@ enum Action {
     Me,
     /// Only on namespaces that register.
     Verify,
+    /// Only on namespaces with a service key.
+    Recover,
+    /// Only on named namespaces.
+    ChangePassword,
 }
 
 impl Action {
-    const ALL: [Self; 5] = [Self::Login, Self::Logout, Self::Rotate, Self::Me, Self::Verify];
+    const ALL: [Self; 7] = [
+        Self::Login,
+        Self::Logout,
+        Self::Rotate,
+        Self::Me,
+        Self::Verify,
+        Self::Recover,
+        Self::ChangePassword,
+    ];
 
     const fn path(self) -> &'static str {
         match self {
@@ -151,14 +186,18 @@ impl Action {
             Self::Logout => "/auth/logout",
             Self::Rotate => "/auth/rotate",
             Self::Me => "/me",
-            // Exactly this path: proxies route it by exact match.
+            // Exactly these paths: proxies route them by exact match.
             Self::Verify => "/verify",
+            Self::Recover => "/recovery",
+            Self::ChangePassword => "/auth/password",
         }
     }
 
     const fn method(self) -> &'static str {
         match self {
-            Self::Login | Self::Rotate | Self::Verify => "POST",
+            Self::Login | Self::Rotate | Self::Verify | Self::Recover | Self::ChangePassword => {
+                "POST"
+            }
             Self::Logout => "DELETE",
             Self::Me => "GET",
         }
@@ -198,14 +237,16 @@ impl Endpoint {
         }
         let mut audit = LoginAudit::new(account.name(), state.clients.resolve(&req));
         let (permit, result) = self.dispatch(state, account, req, &mut audit).await;
+        // Link confirmation, recovery and password change record what they
+        // decide; none answers 403 itself, so a 403 is the browser policy's,
+        // made before the handler ran.
+        let forbidden = matches!(result, Err(ApiError::Rejected(StatusCode::FORBIDDEN, _)));
         match self.action {
             Action::Login => audit.finish(&result, &state.metrics),
-            // Confirmation records what it decides; it never answers 403
-            // itself, so a 403 is the browser policy's, made before it ran.
-            Action::Verify
-                if matches!(result, Err(ApiError::Rejected(StatusCode::FORBIDDEN, _))) =>
-            {
-                verify::refused(state, account, audit.client());
+            Action::Verify if forbidden => verify::refused(state, account, audit.client()),
+            Action::Recover if forbidden => recovery::refused(state, account, audit.client()),
+            Action::ChangePassword if forbidden => {
+                password::refused(state, account, audit.client());
             }
             _ => {}
         }
@@ -232,9 +273,10 @@ impl Endpoint {
         if mutation && let Err(error) = BrowserPolicy::intent(req.headers()) {
             return (Some(permit), Err(error));
         }
-        // Logins have their own admission; the session endpoints share one bound.
+        // Logins, links and password changes have their own admission; the
+        // session endpoints share one bound.
         let session_slot = match self.action {
-            Action::Login | Action::Verify => None,
+            Action::Login | Action::Verify | Action::Recover | Action::ChangePassword => None,
             Action::Rotate | Action::Logout | Action::Me => {
                 if let Ok(slot) = state.session_slots.try_acquire() {
                     Some(slot)
@@ -246,10 +288,12 @@ impl Endpoint {
         };
         let result = match self.action {
             Action::Login => login(state, account, req, audit).await,
-            Action::Rotate => rotate(state, account, req).await,
+            Action::Rotate => rotate(state, account, audit.client(), req).await,
             Action::Logout => logout(state, account, req).await,
             Action::Me => me(state, account, req).await,
             Action::Verify => verify::confirm(state, account, audit.client(), req).await,
+            Action::Recover => recovery::complete(state, account, audit.client(), req).await,
+            Action::ChangePassword => password::change(state, account, audit.client(), req).await,
         };
         drop(session_slot);
         (Some(permit), result)
@@ -383,9 +427,15 @@ async fn me(state: &PublicState, account: &Account, req: Request) -> Result<Resp
 async fn rotate(
     state: &PublicState,
     account: &Account,
+    client: client::Client,
     req: Request,
 ) -> Result<Response, ApiError> {
     let token = account.cookie.token(req.headers()).ok_or(ApiError::INVALID_SESSION)?;
+    // Every attempt locks its session row: bound how fast one can be held.
+    if let Err(refused) = state.rotation.admit(client.key(), token.digest().as_bytes()) {
+        state.metrics.rotation_rate_limited();
+        return Err(refused);
+    }
     let rotated = if let Some(scope) = account.scope {
         rotate_session_in_scope(&state.pool, &token, state.sessions, scope).await?
     } else {

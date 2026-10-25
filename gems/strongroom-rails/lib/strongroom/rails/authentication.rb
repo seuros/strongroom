@@ -50,6 +50,22 @@ module Strongroom
         strongroom_resolver.forget(namespace)
       end
 
+      # Changes the password of the request's session and replaces the cookie
+      # with the session rotated onto the new password. Every other session of
+      # the user in the org ends; a wrong current password raises
+      # `Unauthorized`, an unverified identity `IdentityUnverified`, and
+      # neither changes anything.
+      def strongroom_change_password(namespace:, current_password:, new_password:)
+        strongroom_verify_mutation!(:post)
+        account = strongroom_registry.fetch(namespace)
+        token = strongroom_resolver.credential(namespace) or raise Unauthorized, "authentication failed"
+        changed = account.change_password(token: token, current_password: current_password,
+          new_password: new_password)
+        strongroom_publish(account, changed)
+      ensure
+        strongroom_resolver.forget(namespace)
+      end
+
       def strongroom_logout(namespace:)
         strongroom_verify_mutation!(:delete)
         account = strongroom_registry.fetch(namespace)

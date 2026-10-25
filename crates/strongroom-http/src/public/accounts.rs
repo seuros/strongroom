@@ -1,6 +1,7 @@
 //! Fixed namespace routes and trusted scope selection. Adapter tables never
-//! reach SQL. A registering namespace gets its link confirmation route here;
-//! registration itself is served on the service listener only.
+//! reach SQL. A registering namespace gets its link confirmation route here,
+//! and a namespace with a service key its recovery route; registration and
+//! the issuing of links are served on the service listener only.
 
 use rama::http::header::InvalidHeaderValue;
 use strongroom_core::auth::session::SessionScope;
@@ -21,6 +22,9 @@ pub(super) struct Account {
     pub cookie: SessionCookie,
     /// Serves `POST {prefix}/verify`.
     pub registers: bool,
+    /// Serves `POST {prefix}/recovery`: the namespace has a service key, so
+    /// its application can issue recovery links.
+    pub recovers: bool,
 }
 
 impl Account {
@@ -48,6 +52,7 @@ pub(super) fn configure(config: &Config) -> Result<Box<[Account]>, InvalidHeader
             scope: None,
             cookie,
             registers: false,
+            recovers: false,
         }]));
     }
     config
@@ -62,6 +67,7 @@ pub(super) fn configure(config: &Config) -> Result<Box<[Account]>, InvalidHeader
                 scope: Some(account.scope()),
                 cookie: SessionCookie::new(&cookies)?,
                 registers: account.register,
+                recovers: account.service_key_env.is_some(),
             })
         })
         .collect()

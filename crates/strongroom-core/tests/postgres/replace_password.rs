@@ -358,7 +358,7 @@ async fn version_nine_upgrade_is_atomic_keeps_sessions_and_revokes_public_execut
     genuine_version(&pool, &schema, 8).await;
     seed(&pool).await;
     let receipt = import(&pool, IMPORT, true).await;
-    // Today's login statements need version 10; bind a session as 0.1 did.
+    // Today's login statements need the latest version; bind a session as 0.1 did.
     let token = preexisting_bound_session(
         &pool,
         receipt.user_id,
@@ -392,7 +392,7 @@ async fn version_nine_upgrade_is_atomic_keeps_sessions_and_revokes_public_execut
     .expect("remove injection");
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 8, to: 10 }
+        MigrationOutcome::Upgraded { from: 8, to: migrations::LATEST_VERSION }
     );
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("repeat"),

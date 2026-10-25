@@ -2,9 +2,9 @@
 
 Rails adapter for [Strongroom](https://github.com/seuros/strongroom), a Postgres-first authentication kernel
 that acts as your application's security coprocessor: Rails never sees password
-hashes or session secrets. Registration goes through the kernel's service API
-from your server; MFA, password recovery, JWT minting, mail and automatic routes
-are deliberately absent.
+hashes or session secrets. Registration and recovery links go through the
+kernel's service API from your server; MFA, JWT minting, mail and automatic
+routes are deliberately absent.
 
 > **Status: pre-production.** Strongroom has not been audited and is not approved
 > for production traffic or real credential imports.
@@ -34,6 +34,8 @@ Requires Ruby **4.0+** and Rails **8.1+** (currently Rails 8.x).
 - [x] Registration, verification links and the account event feed through the
   kernel's service listener, with the namespace's service key (see
   [Registration](#registration)). Sessions report `identity_verified`.
+- [x] Self-service password change and password recovery links (see
+  [Password change and recovery](#password-change-and-recovery)).
 
 It never finds users by email, creates local accounts, dynamically constantizes
 table names, overrides `current_user`, installs routes or falls back to legacy
@@ -105,7 +107,8 @@ At most 16 are supported; names, tables and same-issuer audiences must be distin
 Pass actual model classes, never class names from parameters/configuration.
 `register` defaults false; `register: true` needs a client configured with
 `service_endpoint:` and `service_key:` and enables `register_account` and
-`issue_verification` on the account. The gem still installs no route.
+`issue_verification` on the account; `issue_recovery` and `events` need only
+the service key. The gem still installs no route.
 
 Controllers opt in explicitly and keep their own frontend response contract:
 
@@ -365,7 +368,8 @@ verifies the address.
 - `events(after: nil, limit: 100)` returns a `Strongroom::EventPage` of
   `Strongroom::Event`s (`Provision`, `Register`, `RegistrationCancel`,
   `VerificationIssue`, `IdentityVerify`, `PasswordHashUpgrade`,
-  `PasswordReplace`, `Revoke`); keep `page.next` and pass it as `after:`.
+  `PasswordReplace`, `Revoke`, `RecoveryIssue`, `RecoveryComplete`,
+  `PasswordChange`); keep `page.next` and pass it as `after:`.
   `next` is `nil` for an empty page: ask again later with the cursor you have.
   `page.oldest_at` is the oldest event the kernel still holds; if your last
   event is older, retention pruned events you never read. `Strongroom::CursorAhead`
@@ -378,6 +382,105 @@ verifies the address.
 Service-key refusals raise `Strongroom::ProtocolError` (a deployment error, not
 a user's), rate limits `Strongroom::RateLimited`/`Busy` with `retry_after`. The
 Railtie maps `Conflict`s to 409, `InvalidPassword` to 422 and `NotFound` to 404.
+
+## Password change and recovery
+
+### Changing a password
+
+A signed-in user changes their password through your controller; the helper
+verifies mutation intent like the others, sends the request's session to the
+kernel and replaces the encrypted cookie with the session the kernel rotated
+onto the new password. The user stays signed in; every other session of theirs
+in the org ends, in every app.
+
+```ruby
+def update # POST; verified CSRF required.
+  user = strongroom_change_password(namespace: :users,
+    current_password: params.require(:current_password), new_password: params.require(:new_password))
+  render json: {id: user.id}
+end
+```
+
+A wrong current password raises `Strongroom::Unauthorized` (401) and changes
+nothing: the session keeps working. A refused new password raises
+`Strongroom::InvalidPassword` with `reason` `too_short`, `too_long` or
+`invalid` (422), before the current password is even checked. An unverified
+identity raises `Strongroom::IdentityUnverified` (409): nobody has proven they
+own the address, so its password proves nothing; have the user confirm it
+first. A session issued with a password the identity no longer logs in with
+raises `Strongroom::CredentialChanged` (409): sign in again. The kernel's
+per-user budget raises `Strongroom::RateLimited` (429). Add your own per-IP
+`rate_limit` too, as for logins. Recovery links the user asked for keep
+working after a change. `client.change_password(token:, current_password:,
+new_password:)` (or `account.change_password`) is the same call without the
+cookie: it returns the rotated `Strongroom::IssuedSession`, confirmed through
+`/me` like a rotation. If that confirmation fails after the kernel made the
+change, the rotated session is logged out before `ProtocolError` is raised:
+the new password is set, and the user signs in with it.
+
+### Recovering a password
+
+Any namespace whose client has `service_endpoint:` and `service_key:` can
+issue recovery links, for imported and registered accounts alike; `register:`
+is not needed. Ask for a link where the mail is built, never in the request
+that asked for it, and never hand the token to a job:
+
+```ruby
+class RecoveriesController < ApplicationController
+  rate_limit to: 5, within: 10.minutes, by: -> { request.remote_ip }, only: :create
+
+  def create # POST; the same answer whether or not the address has an account.
+    RecoveryMailer.with(email: params.require(:email)).reset.deliver_later # the address, never a token
+    head :accepted
+  end
+end
+
+class RecoveryMailer < ApplicationMailer
+  def reset
+    users = Rails.configuration.x.strongroom_accounts.fetch(:users)
+    link = users.issue_recovery(identity: params.fetch(:email))
+    # The fragment of a link to your own page: browsers never send it, so
+    # neither your logs nor a Referer header see the token.
+    @url = "https://app.example.com/password/reset##{link.token.reveal}"
+    mail(to: params.fetch(:email), subject: "Choose a new password")
+  rescue Strongroom::NotFound
+    # No usable account holds the address: without `mail`, nothing is sent.
+  end
+end
+```
+
+`issue_recovery(identity:)` returns a `Strongroom::Recovery` (`token`, a
+`Strongroom::RecoveryToken` redacted everywhere and never a session credential;
+`expires_at`, by default 30 minutes away; `user_id`). Earlier links of that
+address stop working. It raises `Strongroom::NotFound` when no usable account
+holds the address in the namespace: answer your users the same way either way,
+or the form tells anyone which addresses have accounts. If the token must
+travel through a job after all, only in an argument your own
+`ActiveJob::Serializers::ObjectSerializer` encrypts.
+
+The page at `/password/reset` asks for the new password and posts it with the
+fragment to the kernel's public listener (list the page's origin in its
+`[browser] allowed_origins`; the gem does not proxy it):
+
+```js
+const reply = await fetch(`${STRONGROOM_ORIGIN}/accounts/users/recovery`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "X-Strongroom-Request": "1" },
+  body: JSON.stringify({ token: location.hash.slice(1), password: form.password.value }),
+}); // 200 {"status": "recovered"}; 422 {"error": "invalid_password", "reason": ...} keeps the link
+    // usable; 400 {"error": "invalid_token", "reason": "invalid" | "expired"}; 503: retry
+```
+
+A completed recovery sets the new password, ends every session of the user in
+the org (in every app) and their other recovery links, and verifies an address
+that was never verified: following the link proved the mailbox. Send the
+person to your sign-in page afterwards. A second use of the link answers
+`invalid_token`. Links belong to the address across every app of the org.
+
+Do not offer recovery for an address whose registration is still unverified:
+the owner would inherit the account whoever registered it prepared (your
+records for that `external_id`), and `cancel_registration` refuses it once
+verified. Cancel such a registration and let the owner register afresh.
 
 ## Running the daemon
 
@@ -406,8 +509,9 @@ The two gems are versioned separately.
 
 - Keep direct backend access restricted and TLS/service networking trusted.
   Local eligibility checks do not synchronize kernel account state or revoke
-  all remote sessions. Password changes/resets, disablement and MFA enablement
-  still need authoritative credential/state updates and invalidation.
+  all remote sessions. Disablement and MFA enablement still need authoritative
+  credential/state updates and invalidation; password changes and recoveries
+  through the kernel revoke its sessions themselves.
 - Imports remain an existing, confirmed, password-only cohort; registration
   creates unverified accounts the kernel refuses until they are verified (or
   until a configured grace runs out). Real admins and MFA-required accounts
@@ -422,8 +526,8 @@ The two gems are versioned separately.
   Ruby/parser/network/framework copies cannot be reliably erased. Do not log
   headers, cookie jars, passwords, transport bodies or explicit token strings.
   The Railtie adds parameter filters; separately audit proxy/middleware/APM logs.
-- Mail delivery, password recovery and change, bulk mapping orchestration,
-  remote admin operations, deployment SLOs and production approval are not shipped.
+- Mail delivery, bulk mapping orchestration, remote admin operations,
+  deployment SLOs and production approval are not shipped.
 
 ## Local checks (no installs, network or database required)
 
@@ -495,7 +599,8 @@ directory; it may also name the RubyGems launchers of an installed `strongroomd`
   `__Host-` cookie and a free admin port, and waits for `/admin/ready`. If the
   daemon exits, the failure carries its stderr (database URL redacted).
 - Seeds only synthetic org/app bindings, then uses the actual admin CLI to
-  provision two distinct, confirmed password-only principals with the same email.
+  provision three distinct, confirmed password-only principals, two of them with
+  the same email in different namespaces.
   The `admin` fixture is a realm-isolation test, not real admin/MFA migration.
 - Installs a fresh package in a temporary consumer bundle, then uses its real
   Net::HTTP client for login, audience isolation, rotation, reuse detection,
@@ -511,9 +616,16 @@ directory; it may also name the RubyGems launchers of an installed `strongroomd`
   nothing, then confirms it by `POST` on the public listener and logs in with
   `identity_verified` true, reads the event feed, and cancels a squatted
   registration so the address can be registered again.
-- Checks the database for two bcrypt upgrades, one verified registration, two
-  rotations and no live sessions, and the daemon's `/admin/metrics` for the
-  exact login, registration and verification outcomes.
+- Changes a registered account's password: a wrong current password and a weak
+  new one change nothing, the session that asked continues on the new
+  password, its other session and the old password stop working. Recovers a
+  registered account (refused weak password, one-time link, every session
+  ended, the new password logs in), an address that was never verified (the
+  recovery verifies it) and an imported bcrypt account.
+- Checks the database for the imports, the verified registrations, the bcrypt
+  upgrades, the rotations and no live sessions, and the daemon's
+  `/admin/metrics` for the exact login, registration, verification, recovery
+  and password change outcomes.
 - Bounds subprocesses and kills/reaps its owned process groups, drops its schema
   and removes temporary files on completion or handled failure/interruption.
   The caller remains responsible for stopping the supplied PostgreSQL server.

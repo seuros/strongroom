@@ -21,7 +21,8 @@ const SESSION_BINDING_SQL: &str = include_str!("../../migrations/008_session_bin
 const PASSWORD_REPLACEMENT_SQL: &str =
     include_str!("../../migrations/009_password_replacement.sql");
 const REGISTRATION_SQL: &str = include_str!("../../migrations/010_registration.sql");
-const UPGRADES: [(i64, &str); 9] = [
+const RECOVERY_SQL: &str = include_str!("../../migrations/011_recovery.sql");
+const UPGRADES: [(i64, &str); 10] = [
     (2, SESSION_ACCESS_SQL),
     (3, PASSWORD_CREDENTIALS_SQL),
     (4, SESSION_SECRETS_SQL),
@@ -31,6 +32,7 @@ const UPGRADES: [(i64, &str); 9] = [
     (8, SESSION_BINDING_SQL),
     (9, PASSWORD_REPLACEMENT_SQL),
     (10, REGISTRATION_SQL),
+    (11, RECOVERY_SQL),
 ];
 const SCHEMA_PLACEHOLDER: &str = "{{schema}}";
 /// Longest wait for one table lock once the migration holds its advisory lock.

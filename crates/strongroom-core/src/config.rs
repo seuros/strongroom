@@ -18,11 +18,15 @@ mod limits;
 mod network;
 mod passwords;
 pub use accounts::{
-    AccountConfig, AccountsConfig, AdapterTable, EnvName, ServiceKeys, UnverifiedGrace,
-    VerificationTtl,
+    AccountConfig, AccountsConfig, AdapterTable, EnvName, RecoveryTtl, ServiceKeys,
+    UnverifiedGrace, VerificationTtl,
 };
 pub use browser::{BrowserConfig, BrowserOrigin};
-pub use limits::{LoginLimits, RegistrationLimits, VerificationIssueLimits, VerifyLimits};
+pub use limits::{
+    EventFeedLimits, LoginLimits, PasswordChangeLimits, RecoveryIssueLimits, RecoveryLimits,
+    RegistrationCancelLimits, RegistrationLimits, RotationLimits, VerificationIssueLimits,
+    VerifyLimits,
+};
 pub use network::TrustedProxy;
 pub use passwords::{PasswordPolicy, PasswordRefusal};
 
@@ -38,11 +42,23 @@ pub struct Config {
     #[serde(default)]
     pub login_limits: LoginLimits,
     #[serde(default)]
+    pub rotation_limits: RotationLimits,
+    #[serde(default)]
     pub registration_limits: RegistrationLimits,
     #[serde(default)]
     pub verification_issue_limits: VerificationIssueLimits,
     #[serde(default)]
     pub verify_limits: VerifyLimits,
+    #[serde(default)]
+    pub recovery_issue_limits: RecoveryIssueLimits,
+    #[serde(default)]
+    pub recovery_limits: RecoveryLimits,
+    #[serde(default)]
+    pub password_change_limits: PasswordChangeLimits,
+    #[serde(default)]
+    pub registration_cancel_limits: RegistrationCancelLimits,
+    #[serde(default)]
+    pub event_feed_limits: EventFeedLimits,
     #[serde(default)]
     pub passwords: PasswordPolicy,
     #[serde(default)]
@@ -66,9 +82,9 @@ pub struct ServerConfig {
     /// Permit a non-loopback `admin_listen` (e.g. container health probes).
     #[serde(default)]
     pub admin_allow_remote: bool,
-    /// Service API listener: registration, verification links and the event
-    /// feed, authenticated by each namespace's service key. Loopback unless
-    /// `service_allow_remote`. Never the public listener.
+    /// Service API listener: registration, verification and recovery links and
+    /// the event feed, authenticated by each namespace's service key. Loopback
+    /// unless `service_allow_remote`. Never the public listener.
     #[serde(default)]
     pub service_listen: Option<SocketAddr>,
     /// Permit a non-loopback `service_listen` (a private network).
@@ -201,14 +217,15 @@ impl DatabaseConfig {
     }
 }
 
-/// How long terminal sessions, verification links and audit events are kept
-/// for `strongroom-admin prune`.
+/// How long terminal sessions, verification and recovery links and audit
+/// events are kept for `strongroom-admin prune`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetentionConfig {
     /// Days a revoked or expired session row is kept before deletion.
     pub sessions_days: NonZeroU16,
-    /// Days a verification link is kept after its expiry, whatever its state.
+    /// Days a verification or recovery link is kept after its expiry, whatever
+    /// its state.
     pub tokens_days: NonZeroU16,
     /// Days an audit event is kept before deletion.
     pub events_days: NonZeroU16,
@@ -423,6 +440,10 @@ impl Config {
         self.login_limits.validate()?;
         self.registration_limits.validate()?;
         self.verification_issue_limits.validate()?;
+        self.rotation_limits.validate()?;
+        self.recovery_issue_limits.validate()?;
+        self.recovery_limits.validate()?;
+        self.password_change_limits.validate()?;
         self.passwords.validate()?;
         self.database.validate()?;
         self.sessions.validate()?;

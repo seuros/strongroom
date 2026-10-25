@@ -97,15 +97,47 @@ class ServiceClientTest < Minitest::Test
     assert_raises(Strongroom::InvalidRequest) { registering.first.issue_verification(user_id: "not-a-uuid") }
   end
 
+  def test_recovery_links_are_requested_by_address_redacted_and_never_session_credentials
+    recovery = "srr1_#{Base64.urlsafe_encode64("\x03" * 32, padding: false)}"
+    issued = {"token" => recovery, "expires_at" => "2099-01-01T00:00:00.123456Z", "user_id" => USER}
+    c, service = registering(response(status: 201, data: issued))
+    link = c.issue_recovery(identity: " Who@Example.test ")
+    assert_kind_of Strongroom::RecoveryToken, link.token
+    assert_equal [recovery, USER, Time.iso8601(issued["expires_at"])], [link.token.reveal, link.user_id, link.expires_at]
+    [link.inspect, link.to_s, link.token.inspect, YAML.dump(link), YAML.dump(link.token), JSON.generate(link.token)].each do |text|
+      refute_includes text, recovery
+    end
+    assert_includes link.inspect, USER
+    assert_raises(TypeError) { Marshal.dump(link) }
+    assert_raises(TypeError) { link.as_json }
+    request = service.requests.first
+    assert_equal [:post, "/accounts/users/service/recoveries"], [request[:method], request[:path]]
+    assert_equal({"identity_kind" => "email", "identity" => " Who@Example.test "}, JSON.parse(request[:body]))
+    assert_equal SERVICE_KEY, request[:headers]["X-Strongroom-Service-Key"]
+    assert_raises(Strongroom::Unauthorized) { client(QueueTransport.new).session(token: recovery) }
+    { response(status: 404, data: {"error" => "not found"}) => Strongroom::NotFound,
+      response(status: 400, data: {"error" => "invalid recovery request"}) => Strongroom::InvalidRequest,
+      response(status: 429, headers: {"retry-after" => "3"}) => Strongroom::RateLimited,
+      response(status: 201, data: issued.merge("token" => LINK)) => Strongroom::ProtocolError,
+      response(status: 201, data: issued.except("user_id")) => Strongroom::ProtocolError,
+      response(status: 201, data: issued.merge("user_id" => "x")) => Strongroom::ProtocolError }.each do |reply, type|
+      c, = registering(reply)
+      assert_raises(type) { c.issue_recovery(identity: "who@example.test") }
+    end
+    [nil, 7, "\xFF".b].each do |identity|
+      assert_raises(Strongroom::InvalidRequest, identity.inspect) { registering.first.issue_recovery(identity: identity) }
+    end
+  end
+
   def test_the_event_feed_pages_with_opaque_cursors
-    event = {"id" => "00000000-0000-7000-8000-0000000000aa", "type" => "IdentityVerify", "user_id" => USER,
+    event = {"id" => "00000000-0000-7000-8000-0000000000aa", "type" => "RecoveryComplete", "user_id" => USER,
              "identity_id" => IDENTITY, "at" => "2099-01-01T00:00:00Z", "meta" => {"token_id" => USER}}
     c, service = registering(response(data: {"events" => [event], "next" => CURSOR, "oldest_at" => event["at"]}),
       response(data: {"events" => [], "next" => nil, "oldest_at" => nil}))
     page = c.events
     assert_equal CURSOR, page.next
     assert_equal Time.iso8601(event["at"]), page.oldest_at
-    assert_equal ["IdentityVerify", USER, {"token_id" => USER}], [page.events[0].type, page.events[0].user_id,
+    assert_equal ["RecoveryComplete", USER, {"token_id" => USER}], [page.events[0].type, page.events[0].user_id,
       page.events[0].meta]
     assert page.events.frozen? && page.events[0].meta.frozen?
     assert_equal Strongroom::EventPage.new(events: [], next: nil, oldest_at: nil), c.events(after: page.next, limit: 500)

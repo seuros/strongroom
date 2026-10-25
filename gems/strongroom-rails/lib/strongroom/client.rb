@@ -11,7 +11,7 @@ module Strongroom
     CURSOR = /\A[A-Za-z0-9_-]{34}\z/
     IDENTITY_STATES = %w[Unverified Verified Disabled].freeze
     EVENT_TYPES = %w[Provision Register RegistrationCancel VerificationIssue IdentityVerify PasswordHashUpgrade
-      PasswordReplace Revoke].freeze
+      PasswordReplace Revoke RecoveryIssue RecoveryComplete PasswordChange].freeze
     LOGIN = {"session_id" => :uuid, "user_id" => :uuid, "expires_at" => :timestamp,
              "identity_verified" => :boolean}.freeze
     METADATA = LOGIN.merge("org_id" => :uuid, "app_id" => :uuid).freeze
@@ -89,6 +89,32 @@ module Strongroom
       end
     end
 
+    # Changes the password of the identity `token`'s session was issued for and
+    # returns that session rotated onto it, confirmed through `/me` as rotation
+    # is. Every other session of the user in the org ends. A wrong
+    # `current_password` raises `Unauthorized` and leaves the session as it was;
+    # an unverified identity raises `IdentityUnverified`, a session issued with
+    # a password the identity no longer logs in with `CredentialChanged`. If
+    # the change went through but `/me` does not confirm the rotated session,
+    # that session is logged out before `ProtocolError` is raised: the new
+    # password is set and the user signs in with it.
+    def change_password(token:, current_password:, new_password:)
+      unless [current_password, new_password].all? { |value| value.is_a?(String) }
+        raise InvalidRequest, "passwords must be strings"
+      end
+      body = JSON.generate(current_password: current_password, new_password: new_password)
+      raise InvalidRequest, "password change request too large" if body.bytesize > 16_384
+      response = request(:post, "auth/password", token: Token.coerce(token), body: body)
+      issue(response) do |successor|
+        declared = metadata(response)
+        current = session(token: successor)
+        raise ProtocolError, "inconsistent password change response" unless same_session?(declared, current)
+        current
+      end
+    rescue JSON::GeneratorError
+      raise InvalidRequest, "invalid password change payload", cause: nil
+    end
+
     def logout(token:)
       request(:delete, "auth/logout", token: Token.coerce(token), status: 204)
       nil
@@ -149,6 +175,24 @@ module Strongroom
       response = service_request(:post, "verifications", body: JSON.generate(user_id: user_id), statuses: [201])
       values = object(response, {"token" => :string, "expires_at" => :timestamp})
       Verification.new(token: VerificationToken.new(values["token"]), expires_at: values["expires_at"])
+    end
+
+    # A recovery link for the account holding the email address `identity` in
+    # this namespace; earlier recovery links of that address stop working. The
+    # browser completes it: POST {"token", "password"} to
+    # `/accounts/<namespace>/recovery` on the kernel's public listener. Raises
+    # `NotFound` when no usable account holds the address: answer your users
+    # the same way either way.
+    def issue_recovery(identity:)
+      raise InvalidRequest, "identity must be a string" unless identity.is_a?(String)
+      body = JSON.generate(identity_kind: "email", identity: identity)
+      raise InvalidRequest, "recovery request too large" if body.bytesize > 16_384
+      response = service_request(:post, "recoveries", body: body, statuses: [201])
+      values = object(response, {"token" => :string, "expires_at" => :timestamp, "user_id" => :uuid})
+      Recovery.new(token: RecoveryToken.new(values["token"]), expires_at: values["expires_at"],
+        user_id: values["user_id"].freeze)
+    rescue JSON::GeneratorError
+      raise InvalidRequest, "invalid recovery payload", cause: nil
     end
 
     # One page of the namespace's event feed, in commit-safe order.
@@ -244,6 +288,8 @@ module Strongroom
       case response.status
       when 401 then raise Unauthorized, "authentication failed"
       when 403 then raise ProtocolError, "authentication request refused by service policy"
+      when 409 then conflict!(response)
+      when 422 then invalid_password!(response)
       when 429 then raise RateLimited.new(retry_after: retry_after(response))
       when 503 then raise Busy.new(retry_after: retry_after(response))
       when 500..599 then raise Unavailable, "authentication service unavailable"
@@ -273,14 +319,17 @@ module Strongroom
       when 401, 403 then raise ProtocolError, "service key or caller refused by the kernel"
       when 404 then raise NotFound, "not found in this namespace"
       when 409 then conflict!(response)
-      when 422
-        reason = service_error(response)&.fetch("reason", nil)
-        raise InvalidPassword.new(reason: reason) if InvalidPassword::REASONS.include?(reason)
-        raise ProtocolError, "invalid service response"
+      when 422 then invalid_password!(response)
       when 429 then raise RateLimited.new(retry_after: retry_after(response))
       when 503 then raise Busy.new(retry_after: retry_after(response))
       when 500..599 then raise Unavailable, "authentication service unavailable"
       end
+    end
+
+    def invalid_password!(response)
+      reason = service_error(response)&.fetch("reason", nil)
+      raise InvalidPassword.new(reason: reason) if InvalidPassword::REASONS.include?(reason)
+      raise ProtocolError, "invalid authentication response"
     end
 
     def conflict!(response)
@@ -290,6 +339,8 @@ module Strongroom
       when "already_verified" then raise AlreadyVerified, "identity is already verified"
       when "identity_disabled" then raise IdentityDisabled, "identity is disabled"
       when "cursor_ahead" then raise CursorAhead, "feed cursor is ahead of the kernel's database"
+      when "identity_unverified" then raise IdentityUnverified, "identity is not verified"
+      when "credential_changed" then raise CredentialChanged, "session predates the identity's password"
       else raise ProtocolError, "invalid service response"
       end
     end
