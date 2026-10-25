@@ -97,6 +97,20 @@ class ReleaseTest < Minitest::Test
     assert_raises(GemRelease::Error) { RAILS.version("v1.2.3") }
   end
 
+  # A release PR that bumps only the root carries one untitled entry, which
+  # release-please treats as a standalone PR: it tags only when the PR branch's
+  # component (none, for the combined release-please--branches--master) equals
+  # the root's, and a package-name makes that the package name. 0.1.1 was left
+  # untagged that way ("PR component: undefined does not match ... strongroom").
+  def test_a_root_only_release_pr_is_tagged
+    config = JSON.parse(File.read(File.expand_path("../../../release-please-config.json", __dir__)))
+    root, rails = config.fetch("packages").values_at(".", "gems/strongroom-rails")
+    assert_equal false, root.fetch("include-component-in-tag"), "root tags stay v<version>"
+    assert_empty root.slice("package-name", "component"), "the root must have no component"
+    assert_equal "strongroom-rails", rails.fetch("component"), "gem tags stay strongroom-rails-v<version>"
+    refute config.fetch("separate-pull-requests", false), "both trains share one release PR"
+  end
+
   def test_a_source_only_release_refuses_platform_gems
     with_release(name: "strongroom-rails", platforms: [nil]) do |directory|
       assert_equal ["ruby"], RAILS.verify(directory, VERSION).map(&:platform)
