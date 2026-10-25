@@ -78,8 +78,7 @@ built on Rama), `strongroomd` (both binaries) and `strongroom` (re-exports
   `strongroom-admin`.
 - From source: `cargo build --release --locked -p strongroomd` (Rust 1.99+).
 - With Ruby: `gem "strongroomd"`. Platform gems for `x86_64-linux-gnu`,
-  `aarch64-linux-gnu`, `x86_64-linux-musl`, `aarch64-linux-musl`, `arm64-darwin`
-  and `x86_64-darwin` bundle both binaries; `bundle exec strongroomd` and
+  `aarch64-linux-gnu` and `arm64-darwin` bundle both binaries; `bundle exec strongroomd` and
   `bundle exec strongroom-admin` run them after checking their SHA-256 digests
   against the gem's manifest. See [The strongroomd gem](#the-strongroomd-gem).
 

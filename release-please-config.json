@@ -22,6 +22,7 @@
       "release-type": "ruby",
       "package-name": "strongroom-rails",
       "component": "strongroom-rails",
+      "tag-separator": "-",
       "version-file": "lib/strongroom/rails/version.rb",
       "initial-version": "0.1.0",
       "bump-minor-pre-major": true

@@ -9,7 +9,7 @@ built="$2"
 
 case "$tag" in
   strongroom-rails-v*) gem=strongroom-rails version="${tag#strongroom-rails-v}" expected=1 latest=false ;;
-  v*) gem=strongroomd version="${tag#v}" expected=7 latest= ;;
+  v*) gem=strongroomd version="${tag#v}" expected=4 latest= ;;
   *) echo "unknown release tag: $tag" >&2; exit 1 ;;
 esac
 

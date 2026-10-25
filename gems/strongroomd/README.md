@@ -20,8 +20,9 @@ bundle exec strongroomd
 
 ## Platforms
 
-Platform gems exist for `x86_64-linux-gnu`, `aarch64-linux-gnu`,
-`x86_64-linux-musl`, `aarch64-linux-musl`, `arm64-darwin` and `x86_64-darwin`.
+Platform gems exist for `x86_64-linux-gnu`, `aarch64-linux-gnu` and
+`arm64-darwin`; elsewhere, the platformless gem runs an explicitly configured
+binary (`STRONGROOM_BINARY`, `STRONGROOM_ADMIN_BINARY`).
 Each carries `vendor/<platform>/bin/strongroomd`, `strongroom-admin` and a
 `manifest.json` with the version, platform and SHA-256 of each binary. Both
 launchers refuse a binary whose digest, version or platform does not match.
