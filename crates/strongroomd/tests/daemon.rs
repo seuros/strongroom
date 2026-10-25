@@ -135,6 +135,18 @@ impl Daemon {
     }
 }
 
+/// A test that fails mid-way must not leave its daemon running.
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            // Best effort: the test is already over, and a daemon that has
+            // just exited makes `kill` fail harmlessly.
+            self.child.kill().ok();
+            self.child.wait().ok();
+        }
+    }
+}
+
 async fn drop_schema(schema: &str) {
     let mut conn = PgConnection::connect(&database_url()).await.expect("cleanup connection");
     sqlx::raw_sql(AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE")))
@@ -253,4 +265,18 @@ async fn the_service_api_listens_apart_and_needs_its_key_to_boot() {
     drop_schema(&schema).await;
     assert!(clean, "{log}");
     assert!(!log.contains(&SERVICE_KEY[5..]), "the key never reaches the log: {log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn sigterm_still_stops_a_daemon_whose_log_reader_went_away() {
+    let schema = schema("logless");
+    let mut daemon = start(&schema, &["--migrate"]);
+    daemon.wait_ready();
+    // A supervisor that closed its end of the log pipe: every write now fails.
+    drop(daemon.child.stderr.take());
+    daemon.signal("TERM");
+    let (clean, _) = daemon.exit();
+    drop_schema(&schema).await;
+    assert!(clean, "the SIGTERM handler's own log line must not stop the shutdown");
 }

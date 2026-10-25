@@ -276,6 +276,11 @@ fn describe(outcome: MigrationOutcome) -> String {
 }
 
 /// Logs to stderr, filtered by `RUST_LOG` (default `info`).
+///
+/// A log line that cannot be written is dropped. tracing-subscriber would
+/// otherwise report it with `eprintln!`, which panics when stderr is gone (a
+/// supervisor that closed its pipe): the panic lands in whichever task was
+/// logging, such as the SIGTERM handler, and the daemon never shuts down.
 fn init_tracing() -> anyhow::Result<()> {
     let filter = EnvFilter::builder()
         .with_default_directive(LevelFilter::INFO.into())
@@ -283,6 +288,7 @@ fn init_tracing() -> anyhow::Result<()> {
         .context("parsing RUST_LOG")?;
     tracing_subscriber::fmt()
         .with_env_filter(filter)
+        .log_internal_errors(false)
         .with_writer(std::io::stderr)
         .try_init()
         .map_err(|err| anyhow::anyhow!(err))
