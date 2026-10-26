@@ -16,6 +16,8 @@ const REPLACED: &str = "$2a$04$rIBiYCHOK6JVlpcC0UDRDuZ82BnD1p6V8uXxMg7KeIme1UV5M
 const IMPORTED: &str = "imported@example.test";
 const OLD_PASSWORD: &str = "legacy-pässword";
 const NEW_PASSWORD: &str = "replaced-pässword";
+/// A well-formed bcrypt record for no password in particular.
+const OTHER_BCRYPT: &str = "$2a$04$rIBiYCHOK6JVlpcC0UDRDuZ82BnD1p6V8uXxMg7KeIme1UV5MLlxa";
 
 /// Actor and subject types, subject, revoked credential, org and app.
 type AuditRow = (String, String, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>);
@@ -408,5 +410,78 @@ async fn version_nine_upgrade_is_atomic_keeps_sessions_and_revokes_public_execut
             if revoked_credential_id == receipt.credential_id
     );
     denied(&pool, &token).await;
+    cleanup(&pool, &schema).await;
+}
+
+/// The service API's replacement: conditional on the hash the importer last set.
+async fn replace_expecting(
+    pool: &PgPool,
+    expected: &str,
+    hash: &str,
+) -> Result<ReplacementOutcome, ReplacementError> {
+    let fields = serde_json::from_value(serde_json::json!({
+        "source": "fixture", "external_id": "user-42",
+        "expected_password_hash": expected, "password_hash": hash,
+    }))
+    .expect("replacement fields");
+    let request = PasswordReplacement::scoped(ORG, APP, fields).expect("scoped replacement");
+    replace_password(pool, &request, true).await
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_conditional_replacement_never_overwrites_a_password_the_kernel_took_over() {
+    let (pool, schema) = seeded_database("replacecas").await;
+    let receipt = import(&pool, IMPORT, true).await;
+    let before = snapshot(&pool).await;
+    // The importer believes another hash is current: nothing is written.
+    assert_matches!(
+        replace_expecting(&pool, REPLACED, OTHER_BCRYPT).await,
+        Err(ReplacementError::CredentialChanged)
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    assert_matches!(
+        replace_expecting(&pool, REPLACED, LEGACY).await,
+        Ok(ReplacementOutcome::Unchanged { .. }),
+        "the hash already active is unchanged whatever was expected"
+    );
+    assert_eq!(snapshot(&pool).await, before);
+
+    let ReplacementOutcome::Replaced { credential_id, revoked_credential_id, .. } =
+        replace_expecting(&pool, LEGACY, REPLACED).await.expect("replace")
+    else {
+        panic!("the expected hash must be replaced");
+    };
+    assert_eq!(revoked_credential_id, receipt.credential_id);
+    // A retry after a lost answer finds its own hash active.
+    assert_eq!(
+        replace_expecting(&pool, LEGACY, REPLACED).await.expect("retry"),
+        ReplacementOutcome::Unchanged {
+            user_id: receipt.user_id,
+            identity_id: receipt.identity_id,
+            credential_id,
+        }
+    );
+
+    // A login upgrades the bcrypt hash to Argon2id: the kernel owns the
+    // password now, and the importer's older hash never comes back.
+    attempt(&pool, IMPORTED, NEW_PASSWORD).await.expect("login upgrades the hash");
+    let upgraded = snapshot(&pool).await;
+    assert_matches!(
+        replace_expecting(&pool, REPLACED, LEGACY).await,
+        Err(ReplacementError::CredentialChanged)
+    );
+    assert_eq!(snapshot(&pool).await, upgraded);
+    attempt(&pool, IMPORTED, NEW_PASSWORD).await.expect("the kernel's password still logs in");
+    // The unconditional operator replacement still overrides it.
+    assert_matches!(
+        replace(&pool, &REPLACEMENT.replace(REPLACED, LEGACY), true).await,
+        Ok(ReplacementOutcome::Replaced { .. })
+    );
+    attempt(&pool, IMPORTED, OLD_PASSWORD).await.expect("the operator's hash");
+    assert!(
+        !publicly_executable(&pool, "replace_provisioned_password(uuid,uuid,text,text,text,text)")
+            .await
+    );
     cleanup(&pool, &schema).await;
 }

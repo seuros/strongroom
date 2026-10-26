@@ -40,6 +40,8 @@ fn service_verify_recovery_and_change_outcomes_have_their_own_families() {
     metrics.recovery(RecoveryOutcome::InvalidPassword);
     metrics.password_change(PasswordChangeOutcome::Changed);
     metrics.password_change(PasswordChangeOutcome::Refused);
+    metrics.account_control(AccountControlOutcome::Suspended);
+    metrics.import(ImportOutcome::Replaced);
     let text = metrics.render();
     for line in [
         "# TYPE strongroom_registration_total counter",
@@ -55,6 +57,10 @@ fn service_verify_recovery_and_change_outcomes_have_their_own_families() {
         "strongroom_recovery_total{outcome=\"recovered\"} 0",
         "strongroom_password_change_total{outcome=\"changed\"} 1",
         "strongroom_password_change_total{outcome=\"refused\"} 1",
+        "strongroom_account_control_total{outcome=\"suspended\"} 1",
+        "strongroom_account_control_total{outcome=\"busy\"} 0",
+        "strongroom_import_total{outcome=\"replaced\"} 1",
+        "strongroom_import_total{outcome=\"created\"} 0",
         "strongroom_login_total{outcome=\"success\"} 0",
     ] {
         assert!(text.lines().any(|found| found == line), "missing {line:?} in\n{text}");
@@ -66,6 +72,8 @@ fn service_verify_recovery_and_change_outcomes_have_their_own_families() {
         ("strongroom_recovery_issue_total{", RecoveryIssueOutcome::ALL.len()),
         ("strongroom_recovery_total{", RecoveryOutcome::ALL.len()),
         ("strongroom_password_change_total{", PasswordChangeOutcome::ALL.len()),
+        ("strongroom_account_control_total{", AccountControlOutcome::ALL.len()),
+        ("strongroom_import_total{", ImportOutcome::ALL.len()),
     ] {
         assert_eq!(text.matches(family).count(), outcomes, "{family}");
     }

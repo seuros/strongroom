@@ -180,6 +180,126 @@ class ServiceClientTest < Minitest::Test
     end
   end
 
+  def test_unverified_addresses_get_no_recovery_link
+    c, = registering(response(status: 409, data: {"error" => "identity_unverified"}))
+    error = assert_raises(Strongroom::IdentityUnverified) { c.issue_recovery(identity: "squatted@example.test") }
+    assert_kind_of Strongroom::Conflict, error
+  end
+
+  def test_suspension_reinstatement_and_revocation_are_typed_service_calls
+    c, service = registering(response(data: {"state" => "Suspended", "changed" => true, "revoked_sessions" => 2}),
+      response(data: {"state" => "Suspended", "changed" => false, "revoked_sessions" => 0}),
+      response(data: {"state" => "Active", "changed" => true}),
+      response(data: {"revoked_sessions" => 3}))
+    assert_equal Strongroom::AccountChange.new(state: "Suspended", changed: true, revoked_sessions: 2), c.suspend(user_id: USER)
+    refute c.suspend(user_id: USER).changed
+    assert_equal Strongroom::AccountChange.new(state: "Active", changed: true, revoked_sessions: 0), c.reinstate(user_id: USER)
+    assert_equal 3, c.revoke_sessions(user_id: USER)
+    assert_equal %w[suspensions suspensions reinstatements revocations].map { "/accounts/users/service/#{it}" },
+      service.requests.map { it[:path] }
+    service.requests.each do |request|
+      assert_equal [:post, {"user_id" => USER}], [request[:method], JSON.parse(request[:body])]
+      assert_equal SERVICE_KEY, request[:headers]["X-Strongroom-Service-Key"]
+    end
+    { response(status: 404, data: {"error" => "not found"}) => Strongroom::NotFound,
+      response(status: 409, data: {"error" => "account_disabled"}) => Strongroom::AccountDisabled,
+      response(status: 503, headers: {"retry-after" => "1"}) => Strongroom::Busy,
+      response(data: {"state" => "Active", "changed" => true, "revoked_sessions" => 0}) => Strongroom::ProtocolError,
+      response(data: {"state" => "Suspended", "changed" => true, "revoked_sessions" => -1}) => Strongroom::ProtocolError,
+      response(data: {"state" => "Suspended", "changed" => "yes", "revoked_sessions" => 0}) => Strongroom::ProtocolError,
+      response(data: {"state" => "Suspended", "changed" => true}) => Strongroom::ProtocolError }.each do |reply, type|
+      c, = registering(reply)
+      assert_raises(type, reply.body) { c.suspend(user_id: USER) }
+    end
+    c, = registering(response(data: {"state" => "Suspended", "changed" => true}))
+    assert_raises(Strongroom::ProtocolError) { c.reinstate(user_id: USER) }
+    c, = registering(response(data: {"revoked_sessions" => 1.5}))
+    assert_raises(Strongroom::ProtocolError) { c.revoke_sessions(user_id: USER) }
+    %i[suspend reinstate revoke_sessions].each do |action|
+      assert_raises(Strongroom::InvalidRequest, action.to_s) { registering.first.public_send(action, user_id: "not-a-uuid") }
+    end
+  end
+
+  LEGACY_HASH = "$2a$04$jM0YqAwAWqfbqYRKh4gvG.jwpNuYHxS6OeC/BTT7FGjhk1NxjzfW6"
+  CREDENTIAL = "00000000-0000-7000-8000-000000000006"
+
+  def import(c, **overrides)
+    c.import_account(source: "legacy", external_id: "user-42", identity: "imported@example.test",
+      password_hash: LEGACY_HASH, account_state: "Active", grant_state: "Granted", identity_state: "Verified",
+      credential_state: "Active", mfa_required: false, **overrides)
+  end
+
+  def test_imports_send_every_state_explicitly_and_report_replays
+    receipt = {"user_id" => USER, "identity_id" => IDENTITY, "credential_id" => CREDENTIAL}
+    c, service = registering(response(status: 201, data: receipt), response(status: 200, data: receipt))
+    assert_equal Strongroom::Import.new(user_id: USER, identity_id: IDENTITY, credential_id: CREDENTIAL, created: true),
+      import(c)
+    refute import(c).created
+    request = service.requests.first
+    assert_equal [:post, "/accounts/users/service/imports"], [request[:method], request[:path]]
+    assert_equal({"source" => "legacy", "external_id" => "user-42", "identity_kind" => "email",
+                  "identity" => "imported@example.test", "account_state" => "Active", "grant_state" => "Granted",
+                  "identity_state" => "Verified", "credential_state" => "Active", "password_hash" => LEGACY_HASH,
+                  "mfa_required" => false}, JSON.parse(request[:body]))
+    { response(status: 409, data: {"error" => "binding_conflict"}) => Strongroom::BindingConflict,
+      response(status: 409, data: {"error" => "identity_taken"}) => Strongroom::IdentityTaken,
+      response(status: 400, data: {"error" => "unsupported import policy"}) => Strongroom::InvalidRequest,
+      response(status: 404) => Strongroom::NotFound,
+      response(status: 201, data: receipt.except("credential_id")) => Strongroom::ProtocolError }.each do |reply, type|
+      c, = registering(reply)
+      error = assert_raises(type) { import(c) }
+      refute_includes error.message, LEGACY_HASH
+    end
+    [{mfa_required: "false"}, {identity: nil}, {password_hash: 7}, {source: "\xFF".b}].each do |bad|
+      assert_raises(Strongroom::InvalidRequest, bad.inspect) { import(registering.first, **bad) }
+    end
+    assert_raises(ArgumentError, "every state is explicit") do
+      registering.first.import_account(source: "legacy", external_id: "user-42", identity: "x@example.test",
+        password_hash: LEGACY_HASH)
+    end
+  end
+
+  def test_imported_password_replacements_are_conditional_and_typed
+    replaced = {"status" => "replaced", "user_id" => USER, "identity_id" => IDENTITY, "credential_id" => CREDENTIAL,
+                "revoked_credential_id" => IDENTITY}
+    unchanged = replaced.merge("status" => "unchanged", "revoked_credential_id" => nil)
+    c, service = registering(response(data: replaced), response(data: unchanged))
+    replace = ->(client) {
+      client.replace_imported_password(source: "legacy", external_id: "user-42",
+        expected_password_hash: LEGACY_HASH, password_hash: "$2a$04$other")
+    }
+    assert_equal Strongroom::PasswordReplacement.new(status: "replaced", user_id: USER, identity_id: IDENTITY,
+      credential_id: CREDENTIAL, revoked_credential_id: IDENTITY), replace.(c)
+    assert_nil replace.(c).revoked_credential_id
+    request = service.requests.first
+    assert_equal [:post, "/accounts/users/service/imports/password"], [request[:method], request[:path]]
+    assert_equal({"source" => "legacy", "external_id" => "user-42", "expected_password_hash" => LEGACY_HASH,
+                  "password_hash" => "$2a$04$other"}, JSON.parse(request[:body]))
+    { response(status: 409, data: {"error" => "credential_changed"}) => Strongroom::CredentialChanged,
+      response(status: 409, data: {"error" => "no_active_credential"}) => Strongroom::NoActiveCredential,
+      response(status: 404, data: {"error" => "not found"}) => Strongroom::NotFound,
+      response(data: replaced.merge("revoked_credential_id" => nil)) => Strongroom::ProtocolError,
+      response(data: unchanged.merge("revoked_credential_id" => IDENTITY)) => Strongroom::ProtocolError,
+      response(data: replaced.merge("status" => "overwritten")) => Strongroom::ProtocolError }.each do |reply, type|
+      c, = registering(reply)
+      error = assert_raises(type, reply.body) { replace.(c) }
+      refute_includes error.message, LEGACY_HASH
+    end
+    assert_raises(Strongroom::InvalidRequest) do
+      registering.first.replace_imported_password(source: "legacy", external_id: "user-42",
+        expected_password_hash: nil, password_hash: LEGACY_HASH)
+    end
+  end
+
+  def test_the_feed_carries_account_control_events
+    events = %w[AccountSuspend AccountReinstate].map do |type|
+      {"id" => "00000000-0000-7000-8000-0000000000aa", "type" => type, "user_id" => USER, "identity_id" => nil,
+       "at" => "2099-01-01T00:00:00Z", "meta" => {}}
+    end
+    c, = registering(response(data: {"events" => events, "next" => CURSOR, "oldest_at" => nil}))
+    assert_equal %w[AccountSuspend AccountReinstate], c.events.events.map(&:type)
+  end
+
   def test_service_configuration_is_explicit_and_the_key_never_shows
     plain = client(QueueTransport.new)
     refute plain.service?

@@ -27,6 +27,11 @@ pub struct AccountConfig {
     /// listener, and link confirmation on the public one. Needs `service_key_env`.
     #[serde(default)]
     pub register: bool,
+    /// Imports of pre-hashed accounts and replacements of their passwords on
+    /// the service listener, as `strongroom-admin provision` and
+    /// `replace-password` do them. Needs `service_key_env`.
+    #[serde(default)]
+    pub import: bool,
     /// Trusted namespace binding, not taken from a login request.
     pub org_id: Uuid,
     pub app_id: Uuid,
@@ -328,6 +333,8 @@ impl AccountsConfig {
             }
             (!account.register || account.service_key_env.is_some())
                 .ok_or(invalid("accounts.register", "needs `service_key_env`"))?;
+            (!account.import || account.service_key_env.is_some())
+                .ok_or(invalid("accounts.import", "needs `service_key_env`"))?;
         }
         Ok(())
     }

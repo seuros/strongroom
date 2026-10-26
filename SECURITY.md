@@ -35,13 +35,17 @@ In scope:
 - `strongroom-core`, `strongroom-http`, `strongroom` and `strongroomd` (the `strongroomd` and
   `strongroom-admin` binaries): credential verification, session tokens, cookies,
   browser/origin policy, admission budgets, schema migrations, provisioning,
-  password replacement, self-service registration and its cancellation,
-  verification links and their confirmation, password recovery links and their
-  completion (which ends every session of the user in the org, in every app,
-  and the user's other recovery links), self-service password change (which
-  ends every other session family of the user in the org, in every app, and
-  refuses an unverified identity), the unverified-login grace policy, the
-  service listener and its keys, and the event feed;
+  password replacement (including its compare-and-swap form), imports over the
+  service API, self-service registration and its cancellation, verification
+  links and their confirmation, password recovery links and their completion
+  (which ends every session of the user in the org, in every app, and the
+  user's other recovery links, and refuses unverified identities), self-service
+  password change (which ends every other session family of the user in the
+  org, in every app, and refuses an unverified identity), account suspension,
+  reinstatement and session revocation (which leave no live session of the
+  user in the org behind), the unverified-login grace policy, the daemon's
+  retention sweeps and their lock, the service listener and its keys, and the
+  event feed;
 - the `strongroom-rails` gem: its HTTP client (including the service API and
   its key), cookie handling, Rails helpers, resolver and Warden strategy;
 - the `strongroomd` gem: its platform gems and the launcher's manifest and

@@ -1,6 +1,8 @@
-//! The service API, for the application's server only: registration and its
-//! cancellation, verification and recovery links and the event feed of each
-//! namespace with a service key.
+//! The service API, for the application's server only.
+//!
+//! Registration and its cancellation, verification and recovery links,
+//! account control (suspension, reinstatement, session revocation), imports
+//! and the event feed of each namespace with a service key.
 //!
 //! It is served on its own listener (`server.service_listen`), never on the
 //! public one. Every request carries the namespace's key in
@@ -18,12 +20,20 @@ use rama::http::service::web::Router;
 use rama::http::service::web::response::IntoResponse;
 use rama::http::{HeaderMap, Request, Response, StatusCode};
 use rama::net::uri::QueryRef;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use strongroom_core::auth::account_control::{
+    Reinstatement, Suspension, reinstate_account, revoke_user_sessions, suspend_account,
+};
 use strongroom_core::auth::events::{Event, EventCursor, EventLimit, FeedError, list_events};
+use strongroom_core::auth::provision::{ImportFields, ProvisionRequest, provision_password};
 use strongroom_core::auth::recovery::{RecoveryIssue, issue_recovery};
 use strongroom_core::auth::registration::{
     RegistrationReceipt, RegistrationRequest, cancel_registration, register,
+};
+use strongroom_core::auth::replacement::{
+    PasswordReplacement, ReplacementFields, ReplacementOutcome, replace_password,
 };
 use strongroom_core::auth::service_key::ServiceKeyDigest;
 use strongroom_core::auth::session::SessionScope;
@@ -33,7 +43,8 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 use crate::metrics::{
-    CancelOutcome, IssueOutcome, Metrics, Outcome as _, RecoveryIssueOutcome, RegistrationOutcome,
+    AccountControlOutcome, CancelOutcome, ImportOutcome, IssueOutcome, Metrics, Outcome,
+    RecoveryIssueOutcome, RegistrationOutcome,
 };
 use crate::public::admission::{
     Breaker, IssueAdmission, RecoveryIssueAdmission, RegistrationAdmission, identity_key,
@@ -63,6 +74,7 @@ struct ServiceAccount {
     scope: SessionScope,
     key: ServiceKeyDigest,
     register: bool,
+    import: bool,
     verification_ttl: VerificationTtl,
     recovery_ttl: RecoveryTtl,
     registration: RegistrationAdmission,
@@ -70,6 +82,8 @@ struct ServiceAccount {
     recovery: RecoveryIssueAdmission,
     cancel: Breaker,
     feed: Breaker,
+    control: Breaker,
+    imports: Breaker,
 }
 
 /// A namespace configures `service_key_env`, but no key was supplied for it.
@@ -105,6 +119,7 @@ impl ServiceState {
                     scope: account.scope(),
                     key,
                     register: account.register,
+                    import: account.import,
                     verification_ttl: account.verification_ttl_hours,
                     recovery_ttl: account.recovery_ttl_minutes,
                     registration: RegistrationAdmission::new(config.registration_limits),
@@ -112,6 +127,8 @@ impl ServiceState {
                     recovery: RecoveryIssueAdmission::new(config.recovery_issue_limits),
                     cancel: Breaker::cancellations(config.registration_cancel_limits),
                     feed: Breaker::feed(config.event_feed_limits),
+                    control: Breaker::account_control(config.account_control_limits),
+                    imports: Breaker::imports(config.import_limits),
                 })
             })
             .collect::<Result<_, _>>()?;
@@ -119,9 +136,11 @@ impl ServiceState {
     }
 }
 
-/// Service routes over `state`: events and recovery links for every keyed
-/// namespace, and registrations, their cancellation and verifications for
-/// those that register.
+/// Service routes over `state`, by what each namespace serves.
+///
+/// Events, recovery links and account control for every keyed namespace;
+/// registrations, their cancellation and verifications for those that
+/// register; imports for those that import.
 #[must_use]
 pub fn router(state: ServiceState) -> Router {
     let state = Arc::new(state);
@@ -137,8 +156,19 @@ pub fn router(state: ServiceState) -> Router {
                 )
                 .with_post(format!("{}/verifications", routes.prefix), endpoint(Action::Issue));
         }
+        if routes.import {
+            router = router
+                .with_post(format!("{}/imports", routes.prefix), endpoint(Action::Import))
+                .with_post(
+                    format!("{}/imports/password", routes.prefix),
+                    endpoint(Action::ReplacePassword),
+                );
+        }
         router = router
             .with_post(format!("{}/recoveries", routes.prefix), endpoint(Action::Recover))
+            .with_post(format!("{}/suspensions", routes.prefix), endpoint(Action::Suspend))
+            .with_post(format!("{}/reinstatements", routes.prefix), endpoint(Action::Reinstate))
+            .with_post(format!("{}/revocations", routes.prefix), endpoint(Action::Revoke))
             .with_get(format!("{}/events", routes.prefix), endpoint(Action::Events));
     }
     router
@@ -166,6 +196,11 @@ enum Action {
     Issue,
     Recover,
     Events,
+    Suspend,
+    Reinstate,
+    Revoke,
+    Import,
+    ReplacePassword,
 }
 
 /// One routed endpoint. Its namespace and action never come from the path.
@@ -183,25 +218,63 @@ impl Service<Request> for Endpoint {
     async fn serve(&self, req: Request) -> Result<Response, Infallible> {
         let state = &*self.state;
         let account = &state.accounts[self.account];
-        let result = match authorize(req.headers(), &account.key) {
-            Err(refused) => Err(refused),
-            Ok(()) => match self.action {
-                Action::Register => registration(state, account, req).await,
-                Action::Cancel => cancellation(state, account, req).await,
-                Action::Issue => verification(state, account, req).await,
-                Action::Recover => recovery(state, account, req).await,
-                Action::Events => events(state, account, &req).await,
-            },
+        let authorized = authorize(req.headers(), &account.key);
+        let response = match self.action {
+            Action::Register => {
+                let result = after(authorized, registration(state, account, req)).await;
+                record_registration(state, account, &result);
+                result.unwrap_or_else(IntoResponse::into_response)
+            }
+            Action::Cancel => {
+                let result = after(authorized, cancellation(state, account, req)).await;
+                record_cancel(state, account, &result);
+                result.unwrap_or_else(IntoResponse::into_response)
+            }
+            Action::Issue => {
+                let result = after(authorized, verification(state, account, req)).await;
+                record_issue(state, account, &result);
+                result.unwrap_or_else(IntoResponse::into_response)
+            }
+            Action::Recover => {
+                let result = after(authorized, recovery(state, account, req)).await;
+                record_recovery(state, account, &result);
+                result.unwrap_or_else(IntoResponse::into_response)
+            }
+            Action::Events => after(authorized, events(state, account, &req))
+                .await
+                .unwrap_or_else(IntoResponse::into_response),
+            Action::Suspend => {
+                let result = after(authorized, suspension(state, account, req)).await;
+                record_control(state, account, "suspension", result)
+            }
+            Action::Reinstate => {
+                let result = after(authorized, reinstatement(state, account, req)).await;
+                record_control(state, account, "reinstatement", result)
+            }
+            Action::Revoke => {
+                let result = after(authorized, revocation(state, account, req)).await;
+                record_control(state, account, "revocation", result)
+            }
+            Action::Import => {
+                let result = after(authorized, import(state, account, req)).await;
+                record_import(state, account, "import", result)
+            }
+            Action::ReplacePassword => {
+                let result = after(authorized, replacement(state, account, req)).await;
+                record_import(state, account, "password_replacement", result)
+            }
         };
-        match self.action {
-            Action::Register => record_registration(state, account, &result),
-            Action::Cancel => record_cancel(state, account, &result),
-            Action::Issue => record_issue(state, account, &result),
-            Action::Recover => record_recovery(state, account, &result),
-            Action::Events => {}
-        }
-        Ok(result.unwrap_or_else(IntoResponse::into_response))
+        Ok(response)
     }
+}
+
+/// Runs `work` only once the key was accepted.
+async fn after<T>(
+    authorized: Result<(), ApiError>,
+    work: impl Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    authorized?;
+    work.await
 }
 
 /// A browser never speaks to the service API; a server presents its key.
@@ -256,9 +329,10 @@ struct Status {
     status: &'static str,
 }
 
+/// `{"user_id"}`: verification links and account control.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct VerificationBody {
+struct UserBody {
     user_id: Uuid,
 }
 
@@ -282,6 +356,43 @@ struct RecoveryResponse<'a> {
     token: &'a str,
     expires_at: Timestamp,
     user_id: Uuid,
+}
+
+#[derive(Serialize)]
+struct SuspensionResponse {
+    state: &'static str,
+    changed: bool,
+    revoked_sessions: u64,
+}
+
+#[derive(Serialize)]
+struct ReinstatementResponse {
+    state: &'static str,
+    changed: bool,
+}
+
+#[derive(Serialize)]
+struct RevocationResponse {
+    revoked_sessions: u64,
+}
+
+#[derive(Serialize)]
+struct ImportResponse {
+    #[serde(rename = "user_id")]
+    user: Uuid,
+    #[serde(rename = "identity_id")]
+    identity: Uuid,
+    #[serde(rename = "credential_id")]
+    credential: Uuid,
+}
+
+#[derive(Serialize)]
+struct ReplacementResponse {
+    status: &'static str,
+    user_id: Uuid,
+    identity_id: Uuid,
+    credential_id: Uuid,
+    revoked_credential_id: Option<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -352,9 +463,7 @@ async fn verification(
     account: &ServiceAccount,
     req: Request,
 ) -> Result<Response, ApiError> {
-    let bytes = read_body(req).await?;
-    let body: VerificationBody =
-        serde_json::from_slice(&bytes).map_err(|_| ApiError::INVALID_JSON)?;
+    let body: UserBody = parsed(req).await?;
     account.issue.admit(body.user_id)?;
     match issue_verification(&state.pool, account.scope, body.user_id, account.verification_ttl)
         .await?
@@ -415,7 +524,136 @@ async fn recovery(
             Ok(json(StatusCode::CREATED, body, None))
         }
         RecoveryIssue::NotFound => Err(ApiError::NOT_FOUND),
+        // Recovering it would hand the mailbox's owner whatever its registrant
+        // prepared: the application cancels the registration instead.
+        RecoveryIssue::Unverified => Err(ApiError::IDENTITY_UNVERIFIED),
     }
+}
+
+/// Suspends a user's account in the namespace's org, ending its sessions and links.
+async fn suspension(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: Request,
+) -> Result<(Response, AccountControlOutcome), ApiError> {
+    account.control.admit()?;
+    let body: UserBody = parsed(req).await?;
+    let (outcome, body) = match suspend_account(&state.pool, account.scope, body.user_id).await? {
+        Suspension::Suspended { revoked_sessions } => (
+            AccountControlOutcome::Suspended,
+            SuspensionResponse { state: "Suspended", changed: true, revoked_sessions },
+        ),
+        Suspension::AlreadySuspended => (
+            AccountControlOutcome::Unchanged,
+            SuspensionResponse { state: "Suspended", changed: false, revoked_sessions: 0 },
+        ),
+    };
+    Ok((json(StatusCode::OK, body, None), outcome))
+}
+
+async fn reinstatement(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: Request,
+) -> Result<(Response, AccountControlOutcome), ApiError> {
+    account.control.admit()?;
+    let body: UserBody = parsed(req).await?;
+    let (outcome, changed) =
+        match reinstate_account(&state.pool, account.scope, body.user_id).await? {
+            Reinstatement::Reinstated => (AccountControlOutcome::Reinstated, true),
+            Reinstatement::AlreadyActive => (AccountControlOutcome::Unchanged, false),
+        };
+    let body = ReinstatementResponse { state: "Active", changed };
+    Ok((json(StatusCode::OK, body, None), outcome))
+}
+
+/// Ends every live session of a user in the namespace's org.
+async fn revocation(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: Request,
+) -> Result<(Response, AccountControlOutcome), ApiError> {
+    account.control.admit()?;
+    let body: UserBody = parsed(req).await?;
+    let revoked_sessions = revoke_user_sessions(&state.pool, account.scope, body.user_id).await?;
+    let body = RevocationResponse { revoked_sessions };
+    Ok((json(StatusCode::OK, body, None), AccountControlOutcome::Revoked))
+}
+
+/// Imports one pre-hashed principal, as `strongroom-admin provision` does.
+async fn import(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: Request,
+) -> Result<(Response, ImportOutcome), ApiError> {
+    account.imports.admit()?;
+    let fields: ImportFields = parsed_as(req, ApiError::INVALID_IMPORT).await?;
+    let scope = account.scope;
+    let request = ProvisionRequest::scoped(scope.org_id, scope.app_id, fields)?;
+    let receipt = provision_password(&state.pool, &request, true).await?;
+    let (status, outcome) = if receipt.created {
+        (StatusCode::CREATED, ImportOutcome::Created)
+    } else {
+        (StatusCode::OK, ImportOutcome::Replayed)
+    };
+    let body = ImportResponse {
+        user: receipt.user_id,
+        identity: receipt.identity_id,
+        credential: receipt.credential_id,
+    };
+    Ok((json(status, body, None), outcome))
+}
+
+/// Replaces an imported principal's password while it still holds the hash
+/// the application expects.
+async fn replacement(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: Request,
+) -> Result<(Response, ImportOutcome), ApiError> {
+    account.imports.admit()?;
+    let fields: ReplacementFields = parsed_as(req, ApiError::INVALID_IMPORT).await?;
+    let scope = account.scope;
+    let request = PasswordReplacement::scoped(scope.org_id, scope.app_id, fields)?;
+    let (outcome, body) = match replace_password(&state.pool, &request, true).await? {
+        ReplacementOutcome::Replaced {
+            user_id,
+            identity_id,
+            credential_id,
+            revoked_credential_id,
+        } => (
+            ImportOutcome::Replaced,
+            ReplacementResponse {
+                status: "replaced",
+                user_id,
+                identity_id,
+                credential_id,
+                revoked_credential_id: Some(revoked_credential_id),
+            },
+        ),
+        ReplacementOutcome::Unchanged { user_id, identity_id, credential_id } => (
+            ImportOutcome::Unchanged,
+            ReplacementResponse {
+                status: "unchanged",
+                user_id,
+                identity_id,
+                credential_id,
+                revoked_credential_id: None,
+            },
+        ),
+    };
+    Ok((json(StatusCode::OK, body, None), outcome))
+}
+
+/// A bounded JSON body; anything else is `invalid json`.
+async fn parsed<T: DeserializeOwned>(req: Request) -> Result<T, ApiError> {
+    parsed_as(req, ApiError::INVALID_JSON).await
+}
+
+/// A bounded JSON body; anything else is `refusal`.
+async fn parsed_as<T: DeserializeOwned>(req: Request, refusal: ApiError) -> Result<T, ApiError> {
+    let bytes = read_body(req).await?;
+    serde_json::from_slice(&bytes).map_err(|_| refusal)
 }
 
 async fn events(
@@ -508,7 +746,7 @@ fn record_registration(
         },
     };
     state.metrics.registration(outcome);
-    logged(account, "registration", outcome.label(), result);
+    logged(account, "registration", outcome.label(), result.as_ref().err());
 }
 
 fn record_cancel(
@@ -526,7 +764,7 @@ fn record_cancel(
         },
     };
     state.metrics.cancel(outcome);
-    logged(account, "cancel", outcome.label(), result);
+    logged(account, "cancel", outcome.label(), result.as_ref().err());
 }
 
 fn record_issue(
@@ -544,7 +782,7 @@ fn record_issue(
         },
     };
     state.metrics.issue(outcome);
-    logged(account, "verification", outcome.label(), result);
+    logged(account, "verification", outcome.label(), result.as_ref().err());
 }
 
 fn record_recovery(
@@ -562,22 +800,67 @@ fn record_recovery(
         },
     };
     state.metrics.recovery_issue(outcome);
-    logged(account, "recovery", outcome.label(), result);
+    logged(account, "recovery", outcome.label(), result.as_ref().err());
+}
+
+/// Counts and logs an account control decision, then answers it.
+fn record_control(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    action: &str,
+    result: Result<(Response, AccountControlOutcome), ApiError>,
+) -> Response {
+    let (outcome, response) = match result {
+        Ok((response, outcome)) => (outcome, Ok(response)),
+        Err(error) => {
+            let outcome = match refusal(&error) {
+                Refusal::Unauthorized => AccountControlOutcome::Unauthorized,
+                Refusal::Throttled => AccountControlOutcome::Throttled,
+                Refusal::Busy => AccountControlOutcome::Busy,
+                Refusal::Refused => AccountControlOutcome::Refused,
+                Refusal::Error => AccountControlOutcome::Error,
+            };
+            (outcome, Err(error))
+        }
+    };
+    state.metrics.account_control(outcome);
+    logged(account, action, outcome.label(), response.as_ref().err());
+    response.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// Counts and logs an import decision, then answers it.
+fn record_import(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    action: &str,
+    result: Result<(Response, ImportOutcome), ApiError>,
+) -> Response {
+    let (outcome, response) = match result {
+        Ok((response, outcome)) => (outcome, Ok(response)),
+        Err(error) => {
+            let outcome = match refusal(&error) {
+                Refusal::Unauthorized => ImportOutcome::Unauthorized,
+                Refusal::Throttled => ImportOutcome::Throttled,
+                Refusal::Busy => ImportOutcome::Busy,
+                Refusal::Refused => ImportOutcome::Refused,
+                Refusal::Error => ImportOutcome::Error,
+            };
+            (outcome, Err(error))
+        }
+    };
+    state.metrics.import(outcome);
+    logged(account, action, outcome.label(), response.as_ref().err());
+    response.unwrap_or_else(IntoResponse::into_response)
 }
 
 /// One `info` line per decision: the fixed reason, never the request.
-fn logged(
-    account: &ServiceAccount,
-    action: &str,
-    outcome: &str,
-    result: &Result<Response, ApiError>,
-) {
+fn logged(account: &ServiceAccount, action: &str, outcome: &str, refused: Option<&ApiError>) {
     tracing::info!(
         target: "strongroom::service",
         action,
         outcome,
         account = %account.name,
-        reason = %reason(result),
+        reason = %reason(refused),
         "service decision",
     );
 }
@@ -605,12 +888,12 @@ fn refusal(error: &ApiError) -> Refusal {
 }
 
 /// The fixed code or message a refusal carries; `-` otherwise.
-const fn reason(result: &Result<Response, ApiError>) -> &'static str {
-    match result {
-        Err(ApiError::Rejected(_, message)) => message,
-        Err(ApiError::Conflict(code)) => code,
-        Err(ApiError::InvalidPassword(reason)) => reason.code(),
-        Err(ApiError::Throttled(limiter, _)) => limiter.message(),
+const fn reason(refused: Option<&ApiError>) -> &'static str {
+    match refused {
+        Some(ApiError::Rejected(_, message)) => message,
+        Some(ApiError::Conflict(code)) => code,
+        Some(ApiError::InvalidPassword(reason)) => reason.code(),
+        Some(ApiError::Throttled(limiter, _)) => limiter.message(),
         _ => "-",
     }
 }

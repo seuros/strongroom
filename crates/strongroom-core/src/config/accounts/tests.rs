@@ -81,6 +81,13 @@ fn registration_needs_a_service_key() {
     // Without registration a namespace may still read its event feed.
     let feed_only = ACCOUNTS.replace("register = true", "register = false");
     assert!(config(&feed_only).is_ok());
+    // Imports are opt-in, and need the key too.
+    assert!(!config(ACCOUNTS).expect("defaults").accounts.get("users").expect("users").import);
+    let importing = ACCOUNTS.replace("register = true", "register = true\nimport = true");
+    assert!(config(&importing).expect("importing").accounts.get("users").expect("users").import);
+    let keyless = ACCOUNTS.replace("[accounts.admin]\n", "[accounts.admin]\nimport = true\n");
+    let error = config(&keyless).expect_err("import without a key");
+    assert_matches!(error, ConfigError::Invalid { field: "accounts.import", .. });
 }
 
 #[test]

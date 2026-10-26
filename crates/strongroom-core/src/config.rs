@@ -23,9 +23,9 @@ pub use accounts::{
 };
 pub use browser::{BrowserConfig, BrowserOrigin};
 pub use limits::{
-    EventFeedLimits, LoginLimits, PasswordChangeLimits, RecoveryIssueLimits, RecoveryLimits,
-    RegistrationCancelLimits, RegistrationLimits, RotationLimits, VerificationIssueLimits,
-    VerifyLimits,
+    AccountControlLimits, EventFeedLimits, ImportLimits, LoginLimits, PasswordChangeLimits,
+    RecoveryIssueLimits, RecoveryLimits, RegistrationCancelLimits, RegistrationLimits,
+    RotationLimits, VerificationIssueLimits, VerifyLimits,
 };
 pub use network::TrustedProxy;
 pub use passwords::{PasswordPolicy, PasswordRefusal};
@@ -59,6 +59,10 @@ pub struct Config {
     pub registration_cancel_limits: RegistrationCancelLimits,
     #[serde(default)]
     pub event_feed_limits: EventFeedLimits,
+    #[serde(default)]
+    pub account_control_limits: AccountControlLimits,
+    #[serde(default)]
+    pub import_limits: ImportLimits,
     #[serde(default)]
     pub passwords: PasswordPolicy,
     #[serde(default)]
@@ -218,7 +222,7 @@ impl DatabaseConfig {
 }
 
 /// How long terminal sessions, verification and recovery links and audit
-/// events are kept for `strongroom-admin prune`.
+/// events are kept, and whether the daemon sweeps them itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetentionConfig {
@@ -229,12 +233,41 @@ pub struct RetentionConfig {
     pub tokens_days: NonZeroU16,
     /// Days an audit event is kept before deletion.
     pub events_days: NonZeroU16,
+    /// Minutes between the daemon's own sweeps, 1 to 1440. Unset, the daemon
+    /// never prunes: `strongroom-admin prune` is then the only sweep.
+    pub prune_interval_minutes: Option<NonZeroU16>,
+    /// Rows of each class one round of a daemon sweep handles, 1 to 10000.
+    pub prune_batch: NonZeroU16,
 }
 
 impl Default for RetentionConfig {
     fn default() -> Self {
         let n = |value| NonZeroU16::new(value).expect("nonzero default");
-        Self { sessions_days: n(30), tokens_days: n(30), events_days: n(90) }
+        Self {
+            sessions_days: n(30),
+            tokens_days: n(30),
+            events_days: n(90),
+            prune_interval_minutes: None,
+            prune_batch: n(1000),
+        }
+    }
+}
+
+impl RetentionConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        self.prune_interval_minutes.is_none_or(|minutes| minutes.get() <= 1440).ok_or(invalid(
+            "retention.prune_interval_minutes",
+            "must be between 1 and 1440 minutes (one day)",
+        ))?;
+        (self.prune_batch.get() <= 10_000)
+            .ok_or(invalid("retention.prune_batch", "must be between 1 and 10000 rows"))
+    }
+
+    /// Time between the daemon's sweeps, when it sweeps at all.
+    #[must_use]
+    pub fn prune_interval(&self) -> Option<std::time::Duration> {
+        self.prune_interval_minutes
+            .map(|minutes| std::time::Duration::from_mins(u64::from(minutes.get())))
     }
 }
 
@@ -446,6 +479,7 @@ impl Config {
         self.recovery_limits.validate()?;
         self.password_change_limits.validate()?;
         self.passwords.validate()?;
+        self.retention.validate()?;
         self.database.validate()?;
         self.sessions.validate()?;
         self.cookies.validate()?;

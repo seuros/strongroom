@@ -25,7 +25,7 @@ use tokio::sync::Semaphore;
 
 use metrics::Metrics;
 
-pub use rama::graceful::{Shutdown, ShutdownGuard};
+pub use rama::graceful::{Shutdown, ShutdownGuard, WeakShutdownGuard};
 
 pub mod admin;
 pub mod metrics;

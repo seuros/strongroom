@@ -18,7 +18,8 @@ It is:
 
 - `strongroomd`, a daemon serving password login, session rotation, logout,
   session lookup and self-service password change over HTTP, plus
-  self-service registration, email verification links, password recovery links
+  self-service registration, email verification links, password recovery links,
+  account suspension and session revocation, imports of pre-hashed accounts
   and an account event feed for the application's server;
 - `strongroom-admin`, a local operator CLI for schema migrations, retention, importing
   pre-hashed accounts and replacing their password hashes;
@@ -214,9 +215,12 @@ strongroom-admin replace-password new-password.toml --apply
 - The account is found through the binding `provision` recorded, never by
   identity or email; a binding that was never provisioned is refused.
 - The document follows the import's rules: a regular file with no group or
-  other permissions, at most 16 KiB, every key required and unknown keys
+  other permissions, at most 16 KiB, every key above required and unknown keys
   refused. The hash must pass the same checks as an import: bcrypt `$2a$`,
   `$2b$` or `$2y$` at cost 4 to 12, or Argon2id at or above the current policy.
+- With the optional `expected_password_hash`, the replacement only happens
+  while the active credential still holds that hash; otherwise it is refused
+  and nothing is written (see [imports over the service API](#imports-over-the-service-api)).
 - In one transaction it revokes the account's active password credential, adds
   a new one holding the hash and records a `PasswordReplace` audit event that
   names both credentials, never the hash. Without `--apply` it runs the same way
@@ -243,7 +247,12 @@ on stdout. `unchanged` compares stored hashes, so a retry right after an
 applied replacement is safe. A successful bcrypt login rewrites the stored hash
 as Argon2id, though: sending the same bcrypt hash again after the user has
 logged in replaces the credential again and ends their sessions. Send one
-replacement per password change.
+replacement per password change, or name the hash you replace in
+`expected_password_hash`.
+
+An importing namespace takes the same imports and replacements over the
+[service API](#imports-over-the-service-api), so the application's server needs
+neither the database nor this command.
 
 ## Configuration
 
@@ -316,6 +325,8 @@ the original login's timestamp, and no successor outlives
 | `sessions_days` | `30` | Days a revoked or expired session row is kept |
 | `tokens_days` | `30` | Days a verification or recovery link is kept after its expiry, whatever its state |
 | `events_days` | `90` | Days an audit event is kept |
+| `prune_interval_minutes` | none | Minutes between the daemon's own sweeps, 1 to 1440; unset, the daemon never prunes |
+| `prune_batch` | `1000` | Rows of each class one round of a daemon sweep handles, 1 to 10000 |
 
 `strongroom-admin prune [--limit ROWS]` (default 10000 rows per class) applies them:
 it records sessions past their expiry as `Expired`, then deletes terminal
@@ -324,6 +335,15 @@ window. A consumed verification link is kept until then so a second click still
 lands on the success page; a consumed recovery link answers `invalid_token`. Each statement is bounded by the
 limit and skips locked rows, so a sweep never blocks serving traffic. Run it on
 a schedule and repeat while it still reports work.
+
+With `prune_interval_minutes`, `strongroomd` sweeps by itself instead: a minute
+after it starts (or one interval, if shorter), then every interval, rounds of
+`prune_batch` rows per class until a round comes in short, at most 100 rounds
+per interval. Only one daemon of a database sweeps at a time: a sweep first
+takes a session-level advisory lock on a connection of its own, closed when the
+sweep ends, and a daemon that finds it taken skips that interval. A failed sweep
+is logged and retried at the next interval; shutdown waits for the round under
+way, never for the next one.
 
 ### `[cookies]`
 
@@ -402,6 +422,8 @@ public routes' per process.
 | | `user_period_seconds` / `user_burst` / `user_keys_per_shard` | `60` / `5` / `512` | Per user: each attempt verifies a guess of the current password |
 | `registration_cancel_limits` | `global_attempts` / `global_period_seconds` / `global_burst` | `2` / `1` / `20` | Cancellations, charged before the body |
 | `event_feed_limits` | `global_attempts` / `global_period_seconds` / `global_burst` | `20` / `1` / `40` | Feed reads, charged before the query is read |
+| `account_control_limits` | `global_attempts` / `global_period_seconds` / `global_burst` | `5` / `1` / `50` | Suspensions, reinstatements and session revocations together, charged before the body |
+| `import_limits` | `global_attempts` / `global_period_seconds` / `global_burst` | `20` / `1` / `100` | Imports and imported password replacements together, charged before the body; neither hashes anything |
 | `passwords` | `min_length` | `12` | Unicode scalar values, at least 8 |
 | | `max_bytes` | `1024` | UTF-8 bytes, at most 4096; a NUL character is refused too |
 
@@ -428,7 +450,8 @@ routes.
 | `table` | required | Your application's table for these accounts; metadata only, never queried |
 | `org_id`, `app_id` | required | Existing org and app the namespace is bound to |
 | `register` | `false` | Serve registration, verification links and link confirmation; needs `service_key_env` |
-| `service_key_env` | none | Environment variable holding the namespace's service key; enables its service routes (the event feed and recovery links) and recovery completion |
+| `import` | `false` | Serve imports of pre-hashed accounts and replacements of their passwords; needs `service_key_env` |
+| `service_key_env` | none | Environment variable holding the namespace's service key; enables its service routes (the event feed, recovery links and account control) and recovery completion |
 | `verification_ttl_hours` | `72` | Lifetime of a verification link, 1 to 720 |
 | `recovery_ttl_minutes` | `30` | Lifetime of a recovery link, 5 to 1440 |
 | `unverified_grace_hours` | `0` | How long after its creation an unverified identity may log in, 0 to 8760 |
@@ -512,12 +535,18 @@ completions under `strongroom::recovery`, with no identity, password or token.
 | `POST` | `/accounts/<name>/service/registrations/cancel` | Deletes a registration whose address was never verified (registering namespaces) |
 | `POST` | `/accounts/<name>/service/verifications` | Issues a verification link (registering namespaces) |
 | `POST` | `/accounts/<name>/service/recoveries` | Issues a password recovery link |
+| `POST` | `/accounts/<name>/service/suspensions` | Suspends a user's account, ending its sessions and links |
+| `POST` | `/accounts/<name>/service/reinstatements` | Lifts a suspension |
+| `POST` | `/accounts/<name>/service/revocations` | Ends every live session of a user |
+| `POST` | `/accounts/<name>/service/imports` | Imports an account with a pre-hashed password (importing namespaces) |
+| `POST` | `/accounts/<name>/service/imports/password` | Replaces an imported account's password, if it still holds the expected hash (importing namespaces) |
 | `GET` | `/accounts/<name>/service/events` | Reads the namespace's event feed |
 
 All need the namespace's `X-Strongroom-Service-Key`; see [Registration](#registration).
 Errors use the public listener's `{"error": ...}` shape, with `409` and `422`
-codes of their own. Each registration, cancellation, verification and recovery
-decision is logged once at `info` under the `strongroom::service` target, and
+codes of their own. Each registration, cancellation, verification, recovery,
+account control and import decision is logged once at `info` under the
+`strongroom::service` target, and
 each link confirmation under `strongroom::verify`, without identities,
 passwords, keys or tokens.
 
@@ -527,7 +556,7 @@ passwords, keys or tokens.
 | --- | --- | --- |
 | `GET` | `/admin/live` | `200` while the process serves |
 | `GET` | `/admin/ready`, `/admin/health` | `200` when the database answers at the expected schema version, else `503` |
-| `GET` | `/admin/metrics` | Prometheus text: `strongroom_login_total{outcome}`, `strongroom_registration_total{outcome}`, `strongroom_verification_issue_total{outcome}`, `strongroom_registration_cancel_total{outcome}`, `strongroom_verify_total{outcome}`, `strongroom_recovery_issue_total{outcome}`, `strongroom_recovery_total{outcome}`, `strongroom_password_change_total{outcome}`, `strongroom_session_busy_total`, `strongroom_rotations_rate_limited_total`, `strongroom_rotations_throttled_total`, `strongroom_connections_refused_total`, `strongroom_request_timeouts_total` |
+| `GET` | `/admin/metrics` | Prometheus text: `strongroom_login_total{outcome}`, `strongroom_registration_total{outcome}`, `strongroom_verification_issue_total{outcome}`, `strongroom_registration_cancel_total{outcome}`, `strongroom_verify_total{outcome}`, `strongroom_recovery_issue_total{outcome}`, `strongroom_recovery_total{outcome}`, `strongroom_password_change_total{outcome}`, `strongroom_account_control_total{outcome}`, `strongroom_import_total{outcome}`, `strongroom_session_busy_total`, `strongroom_rotations_rate_limited_total`, `strongroom_rotations_throttled_total`, `strongroom_connections_refused_total`, `strongroom_request_timeouts_total` |
 
 ## Registration
 
@@ -574,13 +603,14 @@ export STRONGROOM_USERS_SERVICE_KEY="srk1_$(head -c 32 /dev/urandom | base64 | t
   malformed or wrong key answers `401 {"error": "invalid service key"}`,
   compared in constant time. A request carrying `Origin` or any `Sec-Fetch-*`
   header came from a browser and is refused with `403` before the key is read.
-- Service routes are `/accounts/<name>/service/...`. Without `register`, a keyed
-  namespace serves only its event feed and recovery links. Each namespace has
-  its own registration, cancellation, verification-issue, recovery-issue and
-  feed budgets.
-- The SQL functions behind registration, cancellation, links, recovery and
-  password change are not executable by `PUBLIC`, like the import functions: a
-  serving role that does not own the schema needs `GRANT EXECUTE` on them.
+- Service routes are `/accounts/<name>/service/...`. Without `register` or
+  `import`, a keyed namespace serves its event feed, recovery links and account
+  control. Each namespace has its own registration, cancellation,
+  verification-issue, recovery-issue, account control, import and feed budgets.
+- The SQL functions behind registration, cancellation, links, recovery,
+  password change and account control are not executable by `PUBLIC`, like the
+  import functions: a serving role that does not own the schema needs
+  `GRANT EXECUTE` on them.
 
 ### `POST /accounts/<name>/service/registrations`
 
@@ -769,11 +799,11 @@ address is matched as stored (surrounding whitespace stripped, lowercased).
 | --- | --- |
 | `201 {"token", "expires_at", "user_id"}` | A recovery link (`srr1_` + 43 base64url characters) valid for `recovery_ttl_minutes`, with a `RecoveryIssue` event. The identity's earlier unused recovery links are revoked, whichever app issued them |
 | `404 {"error": "not found"}` | No identity holds the address in this namespace, or its account is not `Active`, its app grant not `Granted`, the app not `Active`, the identity `Disabled`, or its password credential revoked. Nothing is written |
+| `409 {"error": "identity_unverified"}` | Otherwise usable, but its address was never verified. Nothing is written |
 | `400 {"error": "invalid recovery request"}` | Another identity kind, or a value no identity can hold |
 | `429 {"error": "recovery issue rate limited"}` with `Retry-After` | `[recovery_issue_limits]`, charged for unknown addresses too |
 
-An unverified identity gets a link: completing the recovery proves the mailbox
-and verifies it. Only the token's digest is stored.
+Only the token's digest is stored.
 
 Links belong to the identity and its user, not to an app: every app of the
 same org shares them. Issuing a link for an identity revokes its earlier ones,
@@ -781,12 +811,17 @@ and completing one revokes the user's others and ends the user's sessions in
 every app of the org. Configured namespaces never share an org, but other apps
 of a namespace's org do.
 
-**A squatted registration.** Recovering an address that somebody else
-registered and never verified hands its owner the principal the squatter
-prepared, with whatever the application bound to its `external_id`, and
-verifies it, so `cancel_registration` answers `already_verified` from then on.
-Before offering recovery for an address whose registration is still
-unverified, cancel that registration and let the owner register afresh.
+**Only verified addresses recover.** Anybody can register an address they do
+not own. Recovering it would hand the mailbox's owner the principal that
+registrant prepared, with whatever the application bound to its `external_id`,
+so an unverified identity gets `409 identity_unverified` instead of a link.
+Cancel that registration (`registrations/cancel`) and let the owner register
+afresh; do not mail a verification link in its place, which would let the
+owner verify the registrant's principal and then recover it.
+
+> **Behaviour change in 0.4.** Before, an unverified identity got a link, and
+> completing it verified the identity. Links issued that way before schema
+> version 12 now answer `invalid_token` (`invalid`).
 
 `404` tells the caller whether an address has an account. It is meant for the
 application's server: **answer your own users the same way either way** ("if
@@ -812,16 +847,15 @@ then the new password must pass `[passwords]`. In one transaction Strongroom
 then consumes the link, revokes the identity's password credential and adds an
 Argon2id one, revokes every live session of the user in the org (in every app,
 whatever credential issued it; every family, one `Revoke` event each, in the
-feed of the session's app), revokes the user's other recovery links, and, for
-an unverified identity, verifies it and revokes its verification links. A
+feed of the session's app) and revokes the user's other recovery links. A
 session being rotated or logged out at that very moment is left to that
 request rather than waited on: a rotation's successor inherits its session's
 credential, so one issued with the revoked password never authenticates.
 
 | Answer | When |
 | --- | --- |
-| `200 {"status": "recovered"}` | Done, with a `RecoveryComplete` event (and `IdentityVerify` when it verified the identity) whose actor is the link |
-| `400 {"error": "invalid_token", "reason": "invalid"}` | Unknown, already used (a second click), revoked, malformed or foreign, or its principal is no longer usable |
+| `200 {"status": "recovered"}` | Done, with a `RecoveryComplete` event whose actor is the link |
+| `400 {"error": "invalid_token", "reason": "invalid"}` | Unknown, already used (a second click), revoked, malformed or foreign, or its principal is no longer usable or its identity not verified |
 | `400 {"error": "invalid_token", "reason": "expired"}` | Past its expiry |
 | `422 {"error": "invalid_password", "reason": "too_short" \| "too_long" \| "invalid"}` | `[passwords]` refused it; the link is still unused |
 | `403` | Browser policy |
@@ -881,21 +915,109 @@ the family. `503` with `Retry-After` answers a change whose own session was
 being rotated or logged out by another request at that very moment; nothing
 changed, retry.
 
+## Account control
+
+Every keyed namespace lets the application's server suspend, reinstate and
+sign out its users. The body is `{"user_id"}`; unknown fields are refused. A
+user belongs to the namespace through its account in the org and its grant in
+the app, in any state: anything else is `404 {"error": "not found"}`.
+
+A suspension and a revocation end every live session of the user in the org,
+in every app, atomically: a session another request is rotating or logging out
+at that very moment refuses the whole operation with `503` and `Retry-After`
+(nothing changed; retry) rather than survive it. All three routes share
+`[account_control_limits]`.
+
+### `POST /accounts/<name>/service/suspensions`
+
+In one transaction the user's account in the org becomes `Suspended`, every
+live session of the user in the org is revoked (one `Revoke` event each,
+`{"reason": "suspension"}`), the user's outstanding verification and recovery
+links in the org are revoked, and an `AccountSuspend` event is recorded. Until
+it is reinstated, no login, session lookup, rotation, recovery or password
+change works for the user anywhere in the org.
+
+| Answer | When |
+| --- | --- |
+| `200 {"state": "Suspended", "changed": true, "revoked_sessions": n}` | Suspended |
+| `200 {"state": "Suspended", "changed": false, "revoked_sessions": 0}` | It was suspended already; nothing was written |
+| `409 {"error": "account_disabled"}` | The account is `Disabled`, which is final |
+
+### `POST /accounts/<name>/service/reinstatements`
+
+The account becomes `Active` again, with an `AccountReinstate` event. The
+sessions and links the suspension revoked stay revoked: the user logs in
+afresh. `200 {"state": "Active", "changed": true}`, or `"changed": false` when
+it was active already; `409 {"error": "account_disabled"}` as above.
+
+### `POST /accounts/<name>/service/revocations`
+
+Ends every live session of the user in the org, whatever its account's state,
+with one `Revoke` event each (`{"reason": "service"}`): "sign out everywhere".
+Verification and recovery links are left alone; they reach only the mailbox's
+owner. Answers `200 {"revoked_sessions": n}`.
+
+## Imports over the service API
+
+A namespace with `import = true` (and `service_key_env`) takes the
+[imports](#imported-accounts) `strongroom-admin` makes, over the service
+listener: the application's server then needs neither the database URL nor the
+command. The namespace supplies `org_id` and `app_id`; a body naming them is
+refused. Both routes share `[import_limits]`; neither hashes anything.
+
+### `POST /accounts/<name>/service/imports`
+
+Body `{"source", "external_id", "identity_kind", "identity", "account_state",
+"grant_state", "identity_state", "credential_state", "mfa_required",
+"password_hash"}`, every field required, under the same rules as
+`strongroom-admin provision`: explicit states, no MFA, no unverified identity,
+bcrypt at cost 4 to 12 or Argon2id at or above the current policy, the identity
+stored canonically.
+
+| Answer | When |
+| --- | --- |
+| `201 {"user_id", "identity_id", "credential_id"}` | Imported, with a `Provision` event |
+| `200` with the same body | A replay of the same import: nothing is written |
+| `409 {"error": "binding_conflict"}` | The `source` and `external_id` are bound to a different import |
+| `409 {"error": "identity_taken"}` | Another principal holds the identity |
+| `400 {"error": "unsupported import policy"}` | `mfa_required`, or an unverified identity |
+| `400 {"error": "invalid import request"}` | Anything else malformed: a field, a state, the hash, an unknown key |
+
+### `POST /accounts/<name>/service/imports/password`
+
+Body `{"source", "external_id", "expected_password_hash", "password_hash"}`.
+Replaces the password of the account an import bound to `source` and
+`external_id`, as `strongroom-admin replace-password` does, but only while its
+active credential still holds `expected_password_hash`: the hash the
+application imported or last replaced. Once the kernel owns the password (a
+login rewrote the bcrypt hash as Argon2id, a recovery or password change
+replaced it), the application's hash is older than the kernel's and must not
+overwrite it. The comparison is between digests of the hashes, so its timing
+says nothing about the stored one.
+
+| Answer | When |
+| --- | --- |
+| `200 {"status": "replaced", "user_id", "identity_id", "credential_id", "revoked_credential_id"}` | Replaced, with a `PasswordReplace` event; sessions issued with the old credential stop authenticating |
+| `200 {"status": "unchanged", ..., "revoked_credential_id": null}` | The active credential already holds `password_hash` (a retry after a lost answer); nothing was written |
+| `409 {"error": "credential_changed"}` | The active credential holds neither hash; nothing was written |
+| `409 {"error": "no_active_credential"}` | The account has no active password credential |
+| `404 {"error": "not found"}` | No import is bound to `source` and `external_id` in the namespace |
+| `400 {"error": "invalid import request"}` | A malformed field or hash, or an unknown key |
+
 ## Not implemented
 
 - Mail. Strongroom sends none: the application mails the verification and
   recovery links it issues. An application that still owns an imported
   account's password can keep handing new hashes over with
-  `strongroom-admin replace-password`.
+  `strongroom-admin replace-password` or the service API.
 - MFA. Imports with `mfa_required = true` are refused.
 - OAuth2, OpenID Connect, JWTs, SSO.
-- A remote admin API. Orgs and apps are created with SQL, accounts are imported
-  one at a time with `strongroom-admin provision` (and their password hashes
-  replaced with `strongroom-admin replace-password`) or registered through the
-  service API, and there is no endpoint to disable an account or revoke all of
-  a user's sessions. Revoking a credential or disabling an identity in SQL does
-  end its sessions.
-- A scheduler. `strongroom-admin prune` is a command; the daemon never prunes.
+- A remote admin API. Orgs and apps are created with SQL; the service API
+  imports, registers, suspends and signs out a namespace's accounts, but
+  disabling an account or identity for good is done in SQL (which ends its
+  sessions too).
+- A scheduler beyond retention: the daemon prunes on its own only when
+  `prune_interval_minutes` is set; `strongroom-admin prune` is the command.
 - Distributed limits. Admission budgets and slots are per process and in
   memory, reset on restart and are not shared: N instances admit N times the
   configured rates.

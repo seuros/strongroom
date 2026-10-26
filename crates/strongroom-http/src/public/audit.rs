@@ -90,6 +90,8 @@ fn classify(result: &Result<Response, ApiError>) -> (LoginOutcome, Option<String
             | Limiter::PasswordChangeUser
             | Limiter::CancelGlobal
             | Limiter::FeedGlobal
+            | Limiter::AccountControlGlobal
+            | Limiter::ImportGlobal
             | Limiter::RotationClient
             | Limiter::RotationGlobal
             | Limiter::RotationSession,

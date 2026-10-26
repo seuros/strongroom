@@ -1,6 +1,7 @@
 //! Admission budgets, one table per route family: password login, session
 //! rotation, service registration and its cancellation, verification and
-//! recovery links (issued and followed), password changes and the event feed.
+//! recovery links (issued and followed), password changes, the event feed,
+//! account control and imports.
 //!
 //! Nonzero, bounded integers keep every GCRA parameter finite and prevent
 //! accidental disabling or unbounded semaphore/map sizing through configuration.
@@ -306,6 +307,38 @@ pub struct EventFeedLimits {
 impl Default for EventFeedLimits {
     fn default() -> Self {
         Self { global_attempts: n(20), global_period_seconds: n(1), global_burst: n(40) }
+    }
+}
+
+/// `[account_control_limits]`: a namespace's suspensions, reinstatements and
+/// session revocations, together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccountControlLimits {
+    pub global_attempts: NonZeroU16,
+    pub global_period_seconds: NonZeroU16,
+    pub global_burst: NonZeroU16,
+}
+
+impl Default for AccountControlLimits {
+    fn default() -> Self {
+        Self { global_attempts: n(5), global_period_seconds: n(1), global_burst: n(50) }
+    }
+}
+
+/// `[import_limits]`: a namespace's imports and imported password
+/// replacements, together. Neither hashes anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImportLimits {
+    pub global_attempts: NonZeroU16,
+    pub global_period_seconds: NonZeroU16,
+    pub global_burst: NonZeroU16,
+}
+
+impl Default for ImportLimits {
+    fn default() -> Self {
+        Self { global_attempts: n(20), global_period_seconds: n(1), global_burst: n(100) }
     }
 }
 

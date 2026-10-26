@@ -59,8 +59,8 @@ pub struct Migrate {}
 /// Delete retired sessions and old audit events, bounded by `--limit`.
 ///
 /// Sessions past their expiry are recorded as expired first. Run it on a
-/// schedule (cron, systemd timer) and repeat while it still reports work;
-/// the serving daemon never prunes by itself.
+/// schedule (cron, systemd timer) and repeat while it still reports work,
+/// unless `[retention] prune_interval_minutes` has the serving daemon sweep.
 #[derive(Args, Debug)]
 #[usage(effect = "write", args_override_self = false)]
 pub struct Prune {

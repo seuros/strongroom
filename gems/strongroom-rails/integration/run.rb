@@ -229,16 +229,17 @@ class RealBackendValidation
 
   def verify_database
     snapshot = JSON.parse(sql(File.read(File.join(FIXTURES, "verification.sql"))))
-    # Imports: users, admin and the recovered one. Registrations kept: rails-7
-    # and the three the change and recovery tests verify (by link or by the
-    # recovery itself). Argon2id rows: three imports upgraded or recovered,
-    # rails-7, and an old plus a new credential for each changed or recovered
-    # registration. Rotations: two explicit, one by the password change.
-    expected = {"principals" => 7, "receipts" => 3, "registrations" => 4, "verified_registrations" => 4,
-                "upgraded_credentials" => 11, "upgrade_events" => 3, "rotations" => 3, "live_sessions" => 0}
+    # Imports: users, admin and the recovered one by the CLI, and one through
+    # the service API. Registrations kept: rails-7 and the three the change,
+    # recovery and suspension tests verify by link. Argon2id rows: four imports
+    # upgraded or recovered, rails-7, the suspended registration, and an old
+    # plus a new credential for each changed or recovered registration.
+    # Rotations: two explicit, one by the password change.
+    expected = {"principals" => 8, "receipts" => 4, "registrations" => 4, "verified_registrations" => 4,
+                "upgraded_credentials" => 11, "upgrade_events" => 4, "rotations" => 3, "live_sessions" => 0}
     raise IntegrationFailure, "post-test database invariants failed: #{snapshot}" unless snapshot == expected
-    puts "Database verified: three imports and four verified registrations, three bcrypt upgrades, " \
-      "a password change and three recoveries, three rotations, zero live sessions."
+    puts "Database verified: four imports and four verified registrations, four bcrypt upgrades, " \
+      "a password change and two recoveries, three rotations, zero live sessions."
   end
 
   def verify_metrics
@@ -247,35 +248,43 @@ class RealBackendValidation
     logins = reply.body.scan(/^strongroom_login_total\{outcome="([a-z_]+)"\} (\d+)$/)
       .to_h { |outcome, count| [outcome, Integer(count, 10)] }
     others = reply.body.scan(/^(strongroom_[a-z_]+_total) (\d+)$/).to_h { |name, count| [name, Integer(count, 10)] }
-    # Two wrong passwords, the identity budget's burst, two unverified logins
-    # and four old passwords after a change or recovery.
+    # Two wrong passwords, the identity budget's burst, an unverified login, a
+    # suspended one and four old passwords after a change or recovery.
     refusals = 7 + @limits.fetch("identity_burst")
-    expected = {"success" => 15, "refused" => refusals, "invalid" => 0, "forbidden" => 1,
+    expected = {"success" => 19, "refused" => refusals, "invalid" => 0, "forbidden" => 1,
                 "throttled_client" => 0, "throttled_global" => 0, "throttled_identity" => 1,
                 "busy" => 0, "unavailable" => 0, "error" => 0}
     unless logins == expected && !others.empty? && others.values.all?(&:zero?)
       raise IntegrationFailure, "daemon metrics #{logins} #{others} differ from the expected #{expected}"
     end
-    families = "registration|registration_cancel|verification_issue|verify|recovery_issue|recovery|password_change"
+    families = "registration|registration_cancel|verification_issue|verify|recovery_issue|recovery|password_change|" \
+      "account_control|import"
     service = reply.body.scan(/^(strongroom_(?:#{families})_total)\{outcome="([a-z_]+)"\} (\d+)$/)
       .to_h { |name, outcome, count| ["#{name}:#{outcome}", Integer(count, 10)] }.select { |_, count| count.positive? }
-    expected_service = {"strongroom_registration_total:created" => 6, "strongroom_registration_total:replayed" => 1,
-                        "strongroom_registration_total:refused" => 3, "strongroom_registration_cancel_total:cancelled" => 2,
+    expected_service = {"strongroom_registration_total:created" => 7, "strongroom_registration_total:replayed" => 1,
+                        "strongroom_registration_total:refused" => 3, "strongroom_registration_cancel_total:cancelled" => 3,
                         "strongroom_registration_cancel_total:refused" => 2,
-                        "strongroom_verification_issue_total:issued" => 3,
-                        "strongroom_verification_issue_total:refused" => 2, "strongroom_verify_total:verified" => 3,
+                        "strongroom_verification_issue_total:issued" => 4,
+                        "strongroom_verification_issue_total:refused" => 2, "strongroom_verify_total:verified" => 4,
                         "strongroom_verify_total:already_verified" => 1, "strongroom_verify_total:invalid" => 1,
                         "strongroom_verify_total:forbidden" => 1,
-                        "strongroom_recovery_issue_total:issued" => 3, "strongroom_recovery_issue_total:refused" => 1,
-                        "strongroom_recovery_total:recovered" => 3, "strongroom_recovery_total:invalid" => 1,
+                        "strongroom_recovery_issue_total:issued" => 2, "strongroom_recovery_issue_total:refused" => 3,
+                        "strongroom_recovery_total:recovered" => 2, "strongroom_recovery_total:invalid" => 1,
                         "strongroom_recovery_total:invalid_password" => 1,
                         "strongroom_password_change_total:changed" => 1,
                         "strongroom_password_change_total:refused" => 1,
-                        "strongroom_password_change_total:invalid_password" => 1}
+                        "strongroom_password_change_total:invalid_password" => 1,
+                        "strongroom_account_control_total:suspended" => 1,
+                        "strongroom_account_control_total:unchanged" => 1,
+                        "strongroom_account_control_total:reinstated" => 1,
+                        "strongroom_account_control_total:revoked" => 1,
+                        "strongroom_account_control_total:refused" => 1,
+                        "strongroom_import_total:created" => 1, "strongroom_import_total:replayed" => 1,
+                        "strongroom_import_total:replaced" => 1, "strongroom_import_total:refused" => 1}
     unless service == expected_service
       raise IntegrationFailure, "service metrics #{service} differ from the expected #{expected_service}"
     end
-    puts "Metrics verified: 15 logins, #{refusals} refusals, 1 forbidden, 1 identity throttle, " \
+    puts "Metrics verified: 19 logins, #{refusals} refusals, 1 forbidden, 1 identity throttle, " \
       "no client/global throttles, busy answers, timeouts or errors; registration, link, recovery and " \
       "password change outcomes exact."
   end

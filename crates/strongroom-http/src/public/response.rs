@@ -9,9 +9,12 @@ use rama::http::header::{self, InvalidHeaderValue};
 use rama::http::service::web::response::{IntoResponse, Json};
 use rama::http::{HeaderValue, Response, StatusCode};
 use serde::ser::{Serialize, SerializeMap, Serializer};
+use strongroom_core::auth::account_control::AccountControlError;
 use strongroom_core::auth::password_change::PasswordChangeError;
+use strongroom_core::auth::provision::ProvisionError;
 use strongroom_core::auth::recovery::RecoveryError;
 use strongroom_core::auth::registration::RegistrationError;
+use strongroom_core::auth::replacement::ReplacementError;
 use strongroom_core::config::PasswordRefusal;
 use strongroom_core::{AuthError, Error};
 
@@ -26,7 +29,8 @@ pub enum ApiError {
     Throttled(Limiter, Duration),
     /// A request that conflicts with stored state, by code: `binding_conflict`,
     /// `identity_taken`, `already_verified`, `identity_disabled`,
-    /// `cursor_ahead`, `identity_unverified` or `credential_changed`.
+    /// `cursor_ahead`, `identity_unverified`, `credential_changed`,
+    /// `account_disabled` or `no_active_credential`.
     Conflict(&'static str),
     /// A new password the policy refuses, with the reason to report.
     InvalidPassword(PasswordRefusal),
@@ -68,6 +72,48 @@ impl ApiError {
     pub const INVALID_RECOVERY: Self =
         Self::Rejected(StatusCode::BAD_REQUEST, "invalid recovery request");
     pub const IDENTITY_UNVERIFIED: Self = Self::Conflict("identity_unverified");
+    pub const INVALID_IMPORT: Self =
+        Self::Rejected(StatusCode::BAD_REQUEST, "invalid import request");
+    pub const UNSUPPORTED_IMPORT: Self =
+        Self::Rejected(StatusCode::BAD_REQUEST, "unsupported import policy");
+}
+
+impl From<AccountControlError> for ApiError {
+    fn from(err: AccountControlError) -> Self {
+        match err {
+            AccountControlError::NotFound => Self::NOT_FOUND,
+            AccountControlError::AccountDisabled => Self::Conflict("account_disabled"),
+            AccountControlError::Core(core) => core.into(),
+        }
+    }
+}
+
+impl From<ProvisionError> for ApiError {
+    fn from(err: ProvisionError) -> Self {
+        match err {
+            ProvisionError::InvalidDocument => Self::INVALID_IMPORT,
+            ProvisionError::UnsupportedPolicy => Self::UNSUPPORTED_IMPORT,
+            ProvisionError::BindingConflict => Self::Conflict("binding_conflict"),
+            ProvisionError::IdentityConflict => Self::Conflict("identity_taken"),
+            // The namespace's org/app binding is wrong: a deployment error.
+            ProvisionError::InvalidScope => Self::Core(Error::Db(sqlx::Error::Protocol(
+                "the namespace's app does not belong to its org".into(),
+            ))),
+            ProvisionError::Database(db) => Error::Db(db).into(),
+        }
+    }
+}
+
+impl From<ReplacementError> for ApiError {
+    fn from(err: ReplacementError) -> Self {
+        match err {
+            ReplacementError::InvalidDocument => Self::INVALID_IMPORT,
+            ReplacementError::UnknownBinding => Self::NOT_FOUND,
+            ReplacementError::NoActiveCredential => Self::Conflict("no_active_credential"),
+            ReplacementError::CredentialChanged => Self::Conflict("credential_changed"),
+            ReplacementError::Database(db) => Error::Db(db).into(),
+        }
+    }
 }
 
 impl From<RecoveryError> for ApiError {

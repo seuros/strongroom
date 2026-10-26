@@ -21,9 +21,7 @@ use strongroom_core::auth::replacement::{
 use strongroom_core::auth::session::{
     SessionScope, load_session_in_scope, rotate_session_in_scope,
 };
-use strongroom_core::auth::verification::{
-    Issue, Verify, consume_verification, issue_verification,
-};
+use strongroom_core::auth::verification::{Verify, consume_verification};
 use strongroom_core::config::{PasswordPolicy, PasswordRefusal, RecoveryTtl, UnverifiedGrace};
 
 use super::passwords::{attempt, wait_for_login};
@@ -57,7 +55,7 @@ async fn link(pool: &PgPool, identity: &str) -> IssuedRecovery {
         .expect("issue")
     {
         RecoveryIssue::Issued(issued) => issued,
-        RecoveryIssue::NotFound => panic!("expected a recovery link for {identity}"),
+        other => panic!("expected a recovery link for {identity}, got {other:?}"),
     }
 }
 
@@ -185,6 +183,19 @@ async fn raw_link(pool: &PgPool, user: Uuid, identity: Uuid, digest: [u8; 32]) {
     raw_token(pool, "recovery", user, identity, digest).await;
 }
 
+/// The SQL completion alone, without the lock-free look the kernel takes
+/// first: it waits on locks another transaction holds.
+async fn complete_raw(pool: &PgPool, digest: [u8; 32], hash: &str) -> String {
+    sqlx::query_scalar("SELECT outcome FROM complete_recovery($1, $2, $3, $4)")
+        .bind(ORG)
+        .bind(APP)
+        .bind(digest.to_vec())
+        .bind(hash.to_owned())
+        .fetch_one(pool)
+        .await
+        .expect("complete")
+}
+
 fn completing(
     digest: [u8; 32],
     hash: &str,
@@ -299,37 +310,30 @@ async fn a_recovery_link_replaces_the_password_once_and_ends_every_session_in_th
 
 #[tokio::test]
 #[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
-async fn recovery_verifies_an_unverified_identity_and_reaches_imported_principals() {
-    let (pool, schema) = seeded_database("recoververify").await;
+async fn recovery_refuses_unverified_identities_and_reaches_imported_principals() {
+    let (pool, schema) = seeded_database("recoverunverified").await;
     let receipt = registered(&pool, NEW_USER).await;
     let pending = issued(&pool, receipt.user_id).await;
+    let events = event_types(&pool).await;
+    // Whoever registered an unverified address may not own it: recovering it
+    // would hand the mailbox's owner whatever the registrant prepared.
     assert_matches!(
-        login_as(&pool, NEW_USER.password).await,
-        Err(Error::Auth(AuthError::IdentityUnverified))
+        issue_recovery(&pool, scope(0), "email", ADDRESS, RecoveryTtl::default()).await,
+        Ok(RecoveryIssue::Unverified)
     );
-    // Unverified is no obstacle: following the link proves the mailbox.
-    let recovery = link(&pool, ADDRESS).await;
-    assert_eq!(recover(&pool, &recovery, NEW_PASSWORD).await.expect("recover"), Recover::Recovered);
-    let state: String = sqlx::query_scalar("SELECT state FROM identities WHERE id = $1")
-        .bind(receipt.identity_id)
+    assert_eq!(event_types(&pool).await, events, "a refusal writes nothing");
+    let links: i64 = sqlx::query_scalar("SELECT count(*) FROM tokens WHERE kind = 'recovery'")
         .fetch_one(&pool)
         .await
-        .expect("identity");
-    assert_eq!(state, "Verified");
+        .expect("links");
+    assert_eq!(links, 0);
+    // Once its link proves the mailbox, the identity recovers like any other.
     assert_eq!(
-        consume_verification(&pool, scope(0), &pending).await.expect("old link"),
-        Verify::Invalid,
-        "the verification link it superseded is revoked"
+        consume_verification(&pool, scope(0), &pending).await.expect("verify"),
+        Verify::Verified
     );
-    let verify: (String, String, Option<Uuid>) = sqlx::query_as(
-        "SELECT actor_type, subject_type, subject_id FROM events
-         WHERE event_type = 'IdentityVerify' AND identity_id = $1",
-    )
-    .bind(receipt.identity_id)
-    .fetch_one(&pool)
-    .await
-    .expect("one IdentityVerify");
-    assert_eq!(verify, ("link".to_owned(), "token".to_owned(), Some(recovery.token_id)));
+    let recovery = link(&pool, ADDRESS).await;
+    assert_eq!(recover(&pool, &recovery, NEW_PASSWORD).await.expect("recover"), Recover::Recovered);
     assert!(login_as(&pool, NEW_PASSWORD).await.expect("verified login").identity_verified);
 
     // An imported principal: its bcrypt password goes, Argon2id comes, and
@@ -358,6 +362,40 @@ async fn recovery_verifies_an_unverified_identity_and_reaches_imported_principal
     );
     attempt(&pool, "imported@example.test", "replaced-pässword").await.expect("replaced");
     assert_eq!(token_state(&pool, pending.token_id).await, "Revoked", "a replacement ends links");
+    cleanup(&pool, &schema).await;
+}
+
+async fn event_types(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar("SELECT event_type FROM events ORDER BY at, id")
+        .fetch_all(pool)
+        .await
+        .expect("events")
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_link_issued_for_an_unverified_identity_before_version_twelve_is_refused() {
+    let (pool, schema) = database("recoverlegacy").await;
+    genuine_version(&pool, &schema, 11).await;
+    seed(&pool).await;
+    let receipt = registered(&pool, NEW_USER).await;
+    // Version 11 still issued links for unverified identities.
+    let recovery = link(&pool, ADDRESS).await;
+    assert_eq!(
+        migrations::run(&pool, &schema).await.expect("upgrade"),
+        MigrationOutcome::Upgraded { from: 11, to: migrations::LATEST_VERSION }
+    );
+    assert_eq!(recover(&pool, &recovery, NEW_PASSWORD).await.expect("recover"), Recover::Invalid);
+    let (state, credentials): (String, i64) = sqlx::query_as(
+        "SELECT i.state, (SELECT count(*) FROM credentials c WHERE c.user_id = i.user_id)
+         FROM identities i WHERE i.id = $1",
+    )
+    .bind(receipt.identity_id)
+    .fetch_one(&pool)
+    .await
+    .expect("identity");
+    assert_eq!((state.as_str(), credentials), ("Unverified", 1), "nothing changed");
+    assert_eq!(token_state(&pool, recovery.token_id).await, "Issued");
     cleanup(&pool, &schema).await;
 }
 
@@ -924,17 +962,18 @@ async fn recovery_serializes_with_verification_cancellation_and_issuing_in_eithe
     let (pool, schema) = seeded_database("recoverorder").await;
     let hash = hash_password(NEW_PASSWORD).await.expect("hash");
 
-    // Confirming a verification link first: the recovery waits on the user,
-    // then completes against a verified identity.
+    // Confirming a verification link first: a recovery link issued before
+    // version 12 for the unverified identity waits on the user, then completes
+    // against the identity the confirmation verified.
     let receipt = registered(&pool, NEW_USER).await;
-    let first = link(&pool, ADDRESS).await;
+    raw_link(&pool, receipt.user_id, receipt.identity_id, [5; 32]).await;
     raw_token(&pool, "verification", receipt.user_id, receipt.identity_id, [1; 32]).await;
     let confirming = sqlx::query("SELECT * FROM consume_verification_token($1, $2, $3)")
         .bind(ORG)
         .bind(APP)
         .bind(vec![1u8; 32]);
-    let recovered = while_held(&pool, confirming, recover(&pool, &first, NEW_PASSWORD)).await;
-    assert_eq!(recovered.expect("recover"), Recover::Recovered);
+    let recovered = while_held(&pool, confirming, complete_raw(&pool, [5; 32], &hash)).await;
+    assert_eq!(recovered, "recovered");
     let verifications: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM events WHERE event_type = 'IdentityVerify' AND identity_id = $1",
     )
@@ -942,9 +981,10 @@ async fn recovery_serializes_with_verification_cancellation_and_issuing_in_eithe
     .fetch_one(&pool)
     .await
     .expect("verify events");
-    assert_eq!(verifications, 1, "verified once, by the link that came first");
+    assert_eq!(verifications, 1, "verified once, by the confirmation");
 
-    // Recovery first: a verification link confirmed behind it was revoked by it.
+    // Recovery first: it refuses the unverified identity and changes nothing,
+    // so a verification link confirmed behind it still verifies.
     let other =
         RegistrationRequest { external_id: "app-user-8", identity: "x@example.test", ..NEW_USER };
     let second = registered(&pool, other).await;
@@ -956,24 +996,25 @@ async fn recovery_serializes_with_verification_cancellation_and_issuing_in_eithe
         consume_verification(&pool, scope(0), &link_token),
     )
     .await;
-    assert_eq!(confirmed.expect("confirm"), Verify::Invalid);
-    assert_matches!(
-        issue_verification(&pool, scope(0), second.user_id, super::registration::ttl()).await,
-        Ok(Issue::AlreadyVerified),
-        "the recovery verified it"
+    assert_eq!(confirmed.expect("confirm"), Verify::Verified);
+    assert_eq!(
+        credentials(&pool, second.user_id).await,
+        [("Active".to_owned(), true)],
+        "the refused recovery replaced nothing"
     );
 
     // Cancellation first: the recovery waits, then finds its principal gone.
     let third =
         RegistrationRequest { external_id: "app-user-9", identity: "y@example.test", ..NEW_USER };
-    registered(&pool, third).await;
-    let doomed = link(&pool, "y@example.test").await;
+    let third = registered(&pool, third).await;
+    raw_link(&pool, third.user_id, third.identity_id, [3; 32]).await;
     let cancelling =
         sqlx::query("SELECT * FROM cancel_registration($1, $2, 'app-user-9')").bind(ORG).bind(APP);
-    let recovered = while_held(&pool, cancelling, recover(&pool, &doomed, NEW_PASSWORD)).await;
-    assert_eq!(recovered.expect("recover"), Recover::Invalid);
+    let recovered = while_held(&pool, cancelling, complete_raw(&pool, [3; 32], &hash)).await;
+    assert_eq!(recovered, "invalid");
 
-    // Recovery first: the cancellation waits, then finds the address verified.
+    // Recovery first: it refuses the unverified identity, so the cancellation
+    // waiting behind it withdraws the registration.
     let fourth =
         RegistrationRequest { external_id: "app-user-10", identity: "z@example.test", ..NEW_USER };
     let fourth = registered(&pool, fourth).await;
@@ -984,17 +1025,19 @@ async fn recovery_serializes_with_verification_cancellation_and_issuing_in_eithe
         cancel_registration(&pool, scope(0), "app-user-10"),
     )
     .await;
-    assert_matches!(
-        cancelled,
-        Err(strongroom_core::auth::registration::RegistrationError::AlreadyVerified)
-    );
+    assert_eq!(cancelled.expect("cancel").user_id, fourth.user_id);
 
     // Issuing first: the link the recovery presents was revoked behind it.
-    let stale = link(&pool, "z@example.test").await;
+    let fifth =
+        RegistrationRequest { external_id: "app-user-11", identity: "w@example.test", ..NEW_USER };
+    let fifth = registered(&pool, fifth).await;
+    let verifying = issued(&pool, fifth.user_id).await;
+    consume_verification(&pool, scope(0), &verifying).await.expect("verify");
+    let stale = link(&pool, "w@example.test").await;
     let issuing = sqlx::query("SELECT * FROM issue_recovery_token($1, $2, 'email', $3, $4, 1800)")
         .bind(ORG)
         .bind(APP)
-        .bind("z@example.test")
+        .bind("w@example.test")
         .bind(vec![6u8; 32]);
     let recovered = while_held(&pool, issuing, recover(&pool, &stale, NEW_PASSWORD)).await;
     assert_eq!(recovered.expect("recover"), Recover::Invalid);
@@ -1003,7 +1046,7 @@ async fn recovery_serializes_with_verification_cancellation_and_issuing_in_eithe
     let issued = while_held(
         &pool,
         completing([6; 32], &hash),
-        issue_recovery(&pool, scope(0), "email", "z@example.test", RecoveryTtl::default()),
+        issue_recovery(&pool, scope(0), "email", "w@example.test", RecoveryTtl::default()),
     )
     .await;
     assert_matches!(issued, Ok(RecoveryIssue::Issued(_)));

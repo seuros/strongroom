@@ -597,3 +597,28 @@ fn retention_covers_verification_links() {
     assert_eq!(tuned.retention.sessions_days.get(), 30);
     assert!(format!("{VALID}\n[retention]\ntokens_days = 0\n").parse::<Config>().is_err());
 }
+
+#[test]
+fn the_daemon_sweeps_only_when_asked_and_within_bounds() {
+    let defaults = VALID.parse::<Config>().expect("defaults").retention;
+    assert_eq!(defaults.prune_interval(), None, "the daemon never prunes unless configured");
+    assert_eq!(defaults.prune_batch.get(), 1000);
+    let swept: Config =
+        format!("{VALID}\n[retention]\nprune_interval_minutes = 15\nprune_batch = 500\n")
+            .parse()
+            .expect("sweeping");
+    assert_eq!(swept.retention.prune_interval(), Some(std::time::Duration::from_mins(15)));
+    assert_eq!(swept.retention.prune_batch.get(), 500);
+    for (setting, field) in [
+        ("prune_interval_minutes = 0", None),
+        ("prune_interval_minutes = 1441", Some("retention.prune_interval_minutes")),
+        ("prune_batch = 0", None),
+        ("prune_batch = 10001", Some("retention.prune_batch")),
+    ] {
+        let error =
+            format!("{VALID}\n[retention]\n{setting}\n").parse::<Config>().expect_err(setting);
+        if let Some(field) = field {
+            assert_matches!(error, ConfigError::Invalid { field: found, .. } if found == field, "{setting}");
+        }
+    }
+}

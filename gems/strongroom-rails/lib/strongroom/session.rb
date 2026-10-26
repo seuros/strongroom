@@ -10,6 +10,20 @@ module Strongroom
   # changed nothing; `identity_state` is the identity's current state.
   Registration = Data.define(:user_id, :identity_id, :identity_state, :created)
 
+  # What a suspension or reinstatement did: the account's `state` now
+  # ("Suspended" or "Active"), whether this call `changed` it, and how many
+  # sessions a suspension ended (0 for a reinstatement or a repeat).
+  AccountChange = Data.define(:state, :changed, :revoked_sessions)
+
+  # An import's receipt. `created` is false for an exact replay, which changed
+  # nothing.
+  Import = Data.define(:user_id, :identity_id, :credential_id, :created)
+
+  # A replaced imported password. `status` is "replaced" (the credential
+  # `revoked_credential_id` was revoked for `credential_id`) or "unchanged"
+  # (the active credential held that hash already; `revoked_credential_id` nil).
+  PasswordReplacement = Data.define(:status, :user_id, :identity_id, :credential_id, :revoked_credential_id)
+
   # One account event from the namespace's feed. `meta` is a frozen Hash of
   # non-secret IDs (session, credential, token).
   Event = Data.define(:id, :type, :user_id, :identity_id, :at, :meta)

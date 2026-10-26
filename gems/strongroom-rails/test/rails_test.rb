@@ -221,4 +221,19 @@ class RailsAdapterTest < Minitest::Test
       admin.issue_recovery(identity: "admin@example.test")
     }.message)
   end
+
+  def test_account_control_needs_only_the_service_key
+    user = fixture("session")["user_id"]
+    service = service_transport(response(data: {"state" => "Suspended", "changed" => true, "revoked_sessions" => 1}),
+      response(data: {"state" => "Active", "changed" => true}), response(data: {"revoked_sessions" => 0}))
+    keyed = client(QueueTransport.new, namespace: "staff", org_id: SecureRandom.uuid, app_id: SecureRandom.uuid,
+      service: service)
+    staff = Strongroom::Rails::Account.new(client: keyed, table: "staff", model: SyntheticStaff,
+      resolve: ->(_) {}, eligible: ->(_) { true })
+    assert_equal 1, staff.suspend(user_id: user).revoked_sessions
+    assert staff.reinstate(user_id: user).changed
+    assert_equal 0, staff.revoke_sessions(user_id: user)
+    assert_equal %w[suspensions reinstatements revocations].map { "/accounts/staff/service/#{it}" },
+      service.requests.map { it[:path] }
+  end
 end

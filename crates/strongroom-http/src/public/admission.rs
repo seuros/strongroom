@@ -15,8 +15,9 @@
 //! password change takes the global budget before its body and, once its
 //! session is known, the user's budget and a work slot. A rotation takes the
 //! client's budget, the router-wide one and the presented token's, all before
-//! the database. Cancellations and event feed reads take a router-wide budget
-//! of their own.
+//! the database. Cancellations, event feed reads, account control
+//! (suspensions, reinstatements and session revocations) and imports (with
+//! imported password replacements) take a router-wide budget of their own.
 //!
 //! No step queues. Budgets are per process, reset on restart and not shared
 //! between instances.
@@ -28,9 +29,9 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use strongroom_core::config::{
-    EventFeedLimits, LoginLimits, PasswordChangeLimits, RecoveryIssueLimits, RecoveryLimits,
-    RegistrationCancelLimits, RegistrationLimits, RotationLimits, VerificationIssueLimits,
-    VerifyLimits,
+    AccountControlLimits, EventFeedLimits, ImportLimits, LoginLimits, PasswordChangeLimits,
+    RecoveryIssueLimits, RecoveryLimits, RegistrationCancelLimits, RegistrationLimits,
+    RotationLimits, VerificationIssueLimits, VerifyLimits,
 };
 use throttle_machines::{Decision, GcraParams, KeyedGcra};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -60,6 +61,8 @@ pub enum Limiter {
     PasswordChangeUser,
     CancelGlobal,
     FeedGlobal,
+    AccountControlGlobal,
+    ImportGlobal,
     RotationClient,
     RotationGlobal,
     RotationSession,
@@ -80,6 +83,8 @@ impl Limiter {
             Self::PasswordChangeGlobal | Self::PasswordChangeUser => "password change rate limited",
             Self::CancelGlobal => "cancellation rate limited",
             Self::FeedGlobal => "event feed rate limited",
+            Self::AccountControlGlobal => "account control rate limited",
+            Self::ImportGlobal => "import rate limited",
             Self::RotationClient | Self::RotationGlobal | Self::RotationSession => {
                 "rotation rate limited"
             }
@@ -442,6 +447,28 @@ impl Breaker {
     pub fn feed(limits: EventFeedLimits) -> Self {
         Self {
             limiter: Limiter::FeedGlobal,
+            budget: breaker(
+                limits.global_attempts,
+                limits.global_period_seconds,
+                limits.global_burst,
+            ),
+        }
+    }
+
+    pub fn account_control(limits: AccountControlLimits) -> Self {
+        Self {
+            limiter: Limiter::AccountControlGlobal,
+            budget: breaker(
+                limits.global_attempts,
+                limits.global_period_seconds,
+                limits.global_burst,
+            ),
+        }
+    }
+
+    pub fn imports(limits: ImportLimits) -> Self {
+        Self {
+            limiter: Limiter::ImportGlobal,
             budget: breaker(
                 limits.global_attempts,
                 limits.global_period_seconds,

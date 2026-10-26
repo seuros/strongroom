@@ -26,6 +26,7 @@ pub mod cli;
 mod document;
 mod provision;
 mod replace_password;
+mod sweeper;
 
 /// Pool shutdown after the drain; connections still out by then are abandoned.
 const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -125,6 +126,16 @@ pub async fn run_public(boot: Boot) -> anyhow::Result<()> {
     servers.spawn(strongroom_http::admin::serve(admin, health, shutdown.guard()));
     if let Some((listener, state)) = service {
         servers.spawn(strongroom_http::service::serve(listener, state, limits, shutdown.guard()));
+    }
+    if let Some(every) = config.retention.prune_interval() {
+        tracing::info!(?every, "sweeping retired sessions, links and events");
+        servers.spawn(sweeper::run(
+            pool.clone(),
+            config.database.schema.clone(),
+            config.retention,
+            every,
+            shutdown.guard_weak(),
+        ));
     }
     let grace = Duration::from_secs(config.server.shutdown_grace_seconds.get().into());
     let served = drain(shutdown, servers, grace).await;

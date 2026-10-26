@@ -21,8 +21,16 @@ module Strongroom
   class IdentityUnverified < Conflict; end
 
   # A password change from a session issued with a password the identity no
-  # longer logs in with: sign in again, then change it. Nothing changed.
+  # longer logs in with: sign in again, then change it. For an imported
+  # password replacement: the kernel's credential no longer holds the expected
+  # hash, so the kernel owns that password now. Nothing changed.
   class CredentialChanged < Conflict; end
+
+  # A suspension or reinstatement of an account that is disabled, which is final.
+  class AccountDisabled < Conflict; end
+
+  # An imported password replacement for an account without an active password.
+  class NoActiveCredential < Conflict; end
 
   # The feed cursor names a point the kernel's database has not reached (it was
   # restored, failed over or copied): drop the cursor and read from the start.

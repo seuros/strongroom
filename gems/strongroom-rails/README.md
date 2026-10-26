@@ -107,8 +107,10 @@ At most 16 are supported; names, tables and same-issuer audiences must be distin
 Pass actual model classes, never class names from parameters/configuration.
 `register` defaults false; `register: true` needs a client configured with
 `service_endpoint:` and `service_key:` and enables `register_account` and
-`issue_verification` on the account; `issue_recovery` and `events` need only
-the service key. The gem still installs no route.
+`issue_verification` on the account; `issue_recovery`, `events`, `suspend`,
+`reinstate` and `revoke_sessions` need only the service key, and
+`import_account` and `replace_imported_password` a namespace with
+`import = true`. The gem still installs no route.
 
 Controllers opt in explicitly and keep their own frontend response contract:
 
@@ -369,7 +371,8 @@ verifies the address.
   `Strongroom::Event`s (`Provision`, `Register`, `RegistrationCancel`,
   `VerificationIssue`, `IdentityVerify`, `PasswordHashUpgrade`,
   `PasswordReplace`, `Revoke`, `RecoveryIssue`, `RecoveryComplete`,
-  `PasswordChange`); keep `page.next` and pass it as `after:`.
+  `PasswordChange`, `AccountSuspend`, `AccountReinstate`); keep `page.next`
+  and pass it as `after:`.
   `next` is `nil` for an empty page: ask again later with the cursor you have.
   `page.oldest_at` is the oldest event the kernel still holds; if your last
   event is older, retention pruned events you never read. `Strongroom::CursorAhead`
@@ -382,6 +385,39 @@ verifies the address.
 Service-key refusals raise `Strongroom::ProtocolError` (a deployment error, not
 a user's), rate limits `Strongroom::RateLimited`/`Busy` with `retry_after`. The
 Railtie maps `Conflict`s to 409, `InvalidPassword` to 422 and `NotFound` to 404.
+
+## Account control and imports
+
+On the client of any keyed namespace:
+
+- `suspend(user_id:)` suspends the user's account in the namespace's org: every
+  session it holds there ends, its verification and recovery links stop
+  working, and nothing authenticates until `reinstate(user_id:)`, which leaves
+  those sessions and links ended. Both return a `Strongroom::AccountChange`
+  (`state`, `changed`: false for a repeat, `revoked_sessions`).
+- `revoke_sessions(user_id:)` ends every live session of the user in the org
+  ("sign out everywhere") and returns how many ended.
+- All three raise `Strongroom::NotFound` for a user outside the namespace,
+  `Strongroom::AccountDisabled` (suspension and reinstatement) for a disabled
+  account, and `Strongroom::Busy` while one of the user's sessions is being
+  rotated or logged out: retry, nothing changed.
+
+With `import = true` on the namespace:
+
+- `import_account(source:, external_id:, identity:, password_hash:,
+  account_state:, grant_state:, identity_state:, credential_state:,
+  mfa_required:)` imports an account with a pre-hashed password, as
+  `strongroom-admin provision` does, and returns a `Strongroom::Import`
+  (`user_id`, `identity_id`, `credential_id`, `created`: false for a replay).
+  Every state is explicit. It raises `Strongroom::BindingConflict`,
+  `Strongroom::IdentityTaken` or `Strongroom::InvalidRequest`.
+- `replace_imported_password(source:, external_id:, expected_password_hash:,
+  password_hash:)` replaces that account's password only while it still holds
+  `expected_password_hash`, and returns a `Strongroom::PasswordReplacement`
+  (`status` `"replaced"` or `"unchanged"`). Once the kernel owns the password
+  (a login upgraded the hash, a recovery or password change replaced it), it
+  raises `Strongroom::CredentialChanged` and changes nothing: stop sending
+  hashes for that account.
 
 ## Password change and recovery
 
@@ -445,6 +481,8 @@ class RecoveryMailer < ApplicationMailer
     mail(to: params.fetch(:email), subject: "Choose a new password")
   rescue Strongroom::NotFound
     # No usable account holds the address: without `mail`, nothing is sent.
+  rescue Strongroom::IdentityUnverified
+    # Registered, never verified: cancel that registration instead (see below).
   end
 end
 ```
@@ -453,8 +491,9 @@ end
 `Strongroom::RecoveryToken` redacted everywhere and never a session credential;
 `expires_at`, by default 30 minutes away; `user_id`). Earlier links of that
 address stop working. It raises `Strongroom::NotFound` when no usable account
-holds the address in the namespace: answer your users the same way either way,
-or the form tells anyone which addresses have accounts. If the token must
+holds the address in the namespace, and `Strongroom::IdentityUnverified` when
+the address was registered but never verified: answer your users the same way
+in every case, or the form tells anyone which addresses have accounts. If the token must
 travel through a job after all, only in an argument your own
 `ActiveJob::Serializers::ObjectSerializer` encrypts.
 
@@ -471,16 +510,16 @@ const reply = await fetch(`${STRONGROOM_ORIGIN}/accounts/users/recovery`, {
     // usable; 400 {"error": "invalid_token", "reason": "invalid" | "expired"}; 503: retry
 ```
 
-A completed recovery sets the new password, ends every session of the user in
-the org (in every app) and their other recovery links, and verifies an address
-that was never verified: following the link proved the mailbox. Send the
-person to your sign-in page afterwards. A second use of the link answers
+A completed recovery sets the new password and ends every session of the user
+in the org (in every app) and their other recovery links. Send the person to
+your sign-in page afterwards. A second use of the link answers
 `invalid_token`. Links belong to the address across every app of the org.
 
-Do not offer recovery for an address whose registration is still unverified:
-the owner would inherit the account whoever registered it prepared (your
-records for that `external_id`), and `cancel_registration` refuses it once
-verified. Cancel such a registration and let the owner register afresh.
+Only verified addresses recover: anybody can register an address, and its
+owner would inherit the account whoever registered it prepared (your records
+for that `external_id`). On `Strongroom::IdentityUnverified`, cancel that
+registration and let the owner register afresh; do not send a verification
+link instead, which would let the owner verify that account and recover it.
 
 ## Running the daemon
 

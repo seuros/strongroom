@@ -64,6 +64,12 @@ async fn service_routes_exist_only_for_keyed_namespaces() {
         (Method::POST, "/accounts/users/service/verifications", StatusCode::BAD_REQUEST),
         (Method::POST, "/accounts/users/service/registrations/cancel", StatusCode::BAD_REQUEST),
         (Method::POST, "/accounts/users/service/recoveries", StatusCode::BAD_REQUEST),
+        (Method::POST, "/accounts/users/service/suspensions", StatusCode::BAD_REQUEST),
+        (Method::POST, "/accounts/users/service/reinstatements", StatusCode::BAD_REQUEST),
+        (Method::POST, "/accounts/users/service/revocations", StatusCode::BAD_REQUEST),
+        (Method::POST, "/accounts/users/service/imports", StatusCode::NOT_FOUND),
+        (Method::POST, "/accounts/users/service/imports/password", StatusCode::NOT_FOUND),
+        (Method::POST, "/accounts/admin/service/suspensions", StatusCode::NOT_FOUND),
         (Method::GET, "/accounts/admin/service/events", StatusCode::NOT_FOUND),
         (Method::POST, "/accounts/admin/service/recoveries", StatusCode::NOT_FOUND),
         (Method::POST, "/accounts/users/recovery", StatusCode::NOT_FOUND),
@@ -87,9 +93,26 @@ async fn service_routes_exist_only_for_keyed_namespaces() {
         (Method::POST, "/accounts/users/service/registrations", StatusCode::NOT_FOUND),
         (Method::POST, "/accounts/users/service/registrations/cancel", StatusCode::NOT_FOUND),
         (Method::POST, "/accounts/users/service/verifications", StatusCode::NOT_FOUND),
+        (Method::POST, "/accounts/users/service/revocations", StatusCode::BAD_REQUEST),
     ] {
         assert_eq!(send(&feed_only, call(method, path, &[], "{")).await.status, status, "{path}");
     }
+    // `import = true` adds imports, under their own refusal message.
+    let importing = served(state_with(|config| {
+        let toml = format!("{BASE}\n{ACCOUNTS}").replace("register = true", "import = true");
+        *config = toml.parse().expect("importing namespace");
+    }));
+    for path in ["/accounts/users/service/imports", "/accounts/users/service/imports/password"] {
+        let reply = send(&importing, call(Method::POST, path, &[], "{")).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(error(&reply), serde_json::json!({"error": "invalid import request"}), "{path}");
+    }
+    let registrations = "/accounts/users/service/registrations";
+    assert_eq!(
+        send(&importing, call(Method::POST, registrations, &[], "{")).await.status,
+        StatusCode::NOT_FOUND,
+        "importing is not registering"
+    );
     let unkeyed =
         ServiceState::new(closed_pool(), &config(), &ServiceKeys::default(), Arc::default());
     assert_eq!(
@@ -331,6 +354,41 @@ async fn recovery_cancel_and_feed_budgets_refuse_before_any_work() {
     }
 }
 
+#[tokio::test]
+async fn account_control_and_imports_each_share_one_budget_spent_before_the_body() {
+    let n = |value: u16| value.try_into().expect("nonzero");
+    let app = served(state_with(|config| {
+        let toml = format!("{BASE}\n{ACCOUNTS}").replace("register = true", "import = true");
+        *config = toml.parse().expect("importing namespace");
+        config.account_control_limits.global_burst = n(1);
+        config.account_control_limits.global_period_seconds = n(u16::MAX);
+        config.import_limits.global_burst = n(1);
+        config.import_limits.global_period_seconds = n(u16::MAX);
+    }));
+    let user = serde_json::json!({ "user_id": Uuid::max() }).to_string();
+    for (family, message) in [
+        (
+            ["suspensions", "reinstatements", "revocations"].as_slice(),
+            "account control rate limited",
+        ),
+        (["imports", "imports/password"].as_slice(), "import rate limited"),
+    ] {
+        let first = format!("/accounts/users/service/{}", family[0]);
+        let reply = send(&app, call(Method::POST, &first, &[], user.clone())).await;
+        assert_ne!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{first}: {}", reply.text());
+        for route in family {
+            let path = format!("/accounts/users/service/{route}");
+            let polls = Arc::new(AtomicUsize::new(0));
+            let pending = Body::new(PendingBody(Arc::clone(&polls)));
+            let refused = send(&app, call(Method::POST, &path, &[], pending)).await;
+            assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS, "{path}");
+            assert_eq!(error(&refused), serde_json::json!({ "error": message }), "{path}");
+            assert!(refused.headers.contains_key(header::RETRY_AFTER), "{path}");
+            assert_eq!(polls.load(Ordering::Relaxed), 0, "{path}: refused before the body");
+        }
+    }
+}
+
 #[test]
 fn feed_queries_are_strict() {
     let cursor = "AQAAAAAAAAAB_____________________w";
@@ -421,6 +479,64 @@ async fn service_decisions_are_counted_and_logged_without_secrets() {
     for secret in [KEY, &KEY[5..], OTHER_KEY, "correct horse", "new.user", "New.User"] {
         assert!(!text.contains(secret), "{secret} leaked into {text}");
     }
+}
+
+#[tokio::test]
+async fn account_control_and_import_decisions_are_counted_and_logged() {
+    let (log, _capture) = Captured::install();
+    let metrics = Arc::new(Metrics::default());
+    let config: Config = format!("{BASE}\n{ACCOUNTS}")
+        .replace("register = true", "register = true\nimport = true")
+        .parse()
+        .expect("importing namespace");
+    let state =
+        ServiceState::new(closed_pool(), &config, &keys(), Arc::clone(&metrics)).expect("state");
+    let app = served(state);
+    let user = serde_json::json!({ "user_id": Uuid::max() }).to_string();
+    let hash = "$2a$04$jM0YqAwAWqfbqYRKh4gvG.jwpNuYHxS6OeC/BTT7FGjhk1NxjzfW6";
+    let replacement = serde_json::json!({
+        "source": "legacy", "external_id": "user-42",
+        "expected_password_hash": hash, "password_hash": hash,
+    })
+    .to_string();
+    let statuses = [
+        send(&app, call(Method::POST, "/accounts/users/service/suspensions", &[], user.clone()))
+            .await
+            .status,
+        send(&app, call(Method::POST, "/accounts/users/service/revocations", &[], "{}"))
+            .await
+            .status,
+        send(
+            &app,
+            call(Method::POST, "/accounts/users/service/imports/password", &[], replacement),
+        )
+        .await
+        .status,
+        send(&app, call(Method::POST, "/accounts/users/service/imports", &[], "[]")).await.status,
+    ];
+    assert_eq!(
+        statuses,
+        [
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::BAD_REQUEST,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::BAD_REQUEST
+        ]
+    );
+    let counters = metrics.render();
+    for line in [
+        "strongroom_account_control_total{outcome=\"busy\"} 1",
+        "strongroom_account_control_total{outcome=\"refused\"} 1",
+        "strongroom_import_total{outcome=\"busy\"} 1",
+        "strongroom_import_total{outcome=\"refused\"} 1",
+    ] {
+        assert!(counters.contains(line), "{line} in {counters}");
+    }
+    let text = log.text();
+    for action in ["suspension", "revocation", "password_replacement", "import"] {
+        assert!(text.contains(&format!("action=\"{action}\"")), "{action} in {text}");
+    }
+    assert!(!text.contains(hash) && !text.contains(&hash[7..]), "a hash reached the log: {text}");
 }
 
 #[tokio::test]

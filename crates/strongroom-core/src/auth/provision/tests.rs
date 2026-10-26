@@ -104,3 +104,52 @@ async fn imported_argon_hashes_must_have_supported_version_and_bounded_work() {
         assert!(validate_import_hash(&changed).is_err());
     }
 }
+
+#[test]
+fn service_imports_take_their_scope_from_the_namespace_and_the_same_rules() {
+    let org = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0001);
+    let app = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0002);
+    let body = serde_json::json!({
+        "source": "fixture", "external_id": "user-42", "identity_kind": "email",
+        "identity": " Imported@Example.TEST", "account_state": "Active",
+        "grant_state": "Granted", "identity_state": "Verified", "credential_state": "Active",
+        "mfa_required": false,
+        "password_hash": "$2a$04$jM0YqAwAWqfbqYRKh4gvG.jwpNuYHxS6OeC/BTT7FGjhk1NxjzfW6",
+    });
+    let fields = |body: serde_json::Value| serde_json::from_value::<ImportFields>(body);
+    let scoped = ProvisionRequest::scoped(org, app, fields(body.clone()).expect("fields"))
+        .expect("scoped import");
+    // The same principal, receipt digest included, as the operator's document.
+    let document = ProvisionRequest::from_toml(FIXTURE).expect("fixture");
+    assert_eq!(scoped.digest(), document.digest());
+    assert_eq!(format!("{:?}", fields(body.clone()).expect("fields")), "ImportFields(<redacted>)");
+    // The namespace names the org and app: a body that does is refused.
+    for (key, value) in [("org_id", org.to_string()), ("app_id", app.to_string())] {
+        let mut named = body.clone();
+        named[key] = value.into();
+        assert!(fields(named).is_err(), "{key}");
+    }
+    for (key, value, refusal) in [
+        ("identity_state", "Unverified", "policy"),
+        ("account_state", "Pending", "document"),
+        (
+            "password_hash",
+            "$2a$13$jM0YqAwAWqfbqYRKh4gvG.jwpNuYHxS6OeC/BTT7FGjhk1NxjzfW6",
+            "document",
+        ),
+    ] {
+        let mut edited = body.clone();
+        edited[key] = value.into();
+        let refused = ProvisionRequest::scoped(org, app, fields(edited).expect("fields"));
+        match refusal {
+            "policy" => assert_matches!(refused, Err(ProvisionError::UnsupportedPolicy), "{key}"),
+            _ => assert_matches!(refused, Err(ProvisionError::InvalidDocument), "{key}"),
+        }
+    }
+    let mut mfa = body;
+    mfa["mfa_required"] = true.into();
+    assert_matches!(
+        ProvisionRequest::scoped(org, app, fields(mfa).expect("fields")),
+        Err(ProvisionError::UnsupportedPolicy)
+    );
+}

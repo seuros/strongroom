@@ -3,10 +3,13 @@
 //! password of the identity it was issued for.
 //!
 //! Only the token's digest is stored. Issuing revokes the identity's earlier
-//! recovery links. Completing one replaces the identity's password credential,
-//! revokes every session of the user in the org, in any of its apps, and
-//! verifies an unverified identity, since following the link proved the
-//! mailbox.
+//! recovery links. Completing one replaces the identity's password credential
+//! and revokes every session of the user in the org, in any of its apps.
+//!
+//! Only a verified identity recovers. An unverified one may have been
+//! registered by anyone: recovering it would hand the mailbox's owner whatever
+//! that registrant prepared, so the application cancels the registration and
+//! lets the owner register afresh instead.
 
 use jiff::Timestamp;
 use sqlx::{FromRow, PgPool};
@@ -48,6 +51,8 @@ pub enum RecoveryIssue {
     /// No such identity in the namespace, or its account, grant, identity or
     /// password credential is not usable: nothing was written.
     NotFound,
+    /// The identity is usable but unverified: nothing was written.
+    Unverified,
 }
 
 /// What presenting a recovery link did.
@@ -58,7 +63,7 @@ pub enum Recover {
     /// The link is past its expiry: nothing changed.
     Expired,
     /// Unknown, used, revoked or foreign, or its principal is no longer
-    /// usable: nothing changed.
+    /// usable or its identity not verified: nothing changed.
     Invalid,
 }
 
@@ -91,7 +96,7 @@ FROM issue_recovery_token($1, $2, $3, $4, $5, $6)";
 /// A lock-free look at the link before any hash work: `complete_recovery`
 /// checks all of it again under locks.
 const PEEK_SQL: &str = "\
-SELECT CASE WHEN t.state <> 'Issued' OR i.state = 'Disabled' THEN 'invalid'
+SELECT CASE WHEN t.state <> 'Issued' OR i.state <> 'Verified' THEN 'invalid'
             WHEN t.expires_at <= clock_timestamp() THEN 'expired'
             ELSE 'live' END
 FROM tokens t JOIN identities i ON i.id = t.identity_id AND i.user_id = t.user_id
@@ -103,10 +108,10 @@ const COMPLETE_SQL: &str = "SELECT outcome FROM complete_recovery($1, $2, $3, $4
 /// for `ttl`.
 ///
 /// The identity must belong to an `Active` account with a `Granted` grant in
-/// the scope's app and an active password credential, and must not be
-/// disabled; an unverified identity qualifies. Earlier unconsumed recovery
-/// links of that identity are revoked in the same transaction, which also
-/// records a `RecoveryIssue` event.
+/// the scope's app and an active password credential, and must be verified:
+/// an otherwise usable unverified one is [`RecoveryIssue::Unverified`].
+/// Earlier unconsumed recovery links of that identity are revoked in the same
+/// transaction, which also records a `RecoveryIssue` event.
 ///
 /// # Errors
 ///
@@ -149,6 +154,7 @@ pub async fn issue_recovery(
             }))
         }
         ("not_found", ..) => Ok(RecoveryIssue::NotFound),
+        ("unverified", ..) => Ok(RecoveryIssue::Unverified),
         (other, ..) => Err(unexpected("issue_recovery_token", other).into()),
     }
 }
@@ -162,9 +168,10 @@ pub async fn issue_recovery(
 /// transaction then re-checks everything under locks and, in one commit,
 /// consumes the link, revokes the old password credential and adds the new
 /// one, revokes every live session of the user in the org (in any of its apps,
-/// whatever credential issued it) and the user's other recovery links,
-/// verifies an unverified identity and records `RecoveryComplete` (and
-/// `IdentityVerify`) events. A session another transaction is rotating or
+/// whatever credential issued it) and the user's other recovery links, and
+/// records a `RecoveryComplete` event. A link whose identity is not verified
+/// (issued before version 12, or whose identity changed since) is
+/// [`Recover::Invalid`]. A session another transaction is rotating or
 /// ending at that moment is left to it: a rotation's successor inherits the
 /// session's credential, so one issued with the revoked credential never
 /// authenticates.

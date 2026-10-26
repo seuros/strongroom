@@ -11,7 +11,7 @@ module Strongroom
     CURSOR = /\A[A-Za-z0-9_-]{34}\z/
     IDENTITY_STATES = %w[Unverified Verified Disabled].freeze
     EVENT_TYPES = %w[Provision Register RegistrationCancel VerificationIssue IdentityVerify PasswordHashUpgrade
-      PasswordReplace Revoke RecoveryIssue RecoveryComplete PasswordChange].freeze
+      PasswordReplace Revoke RecoveryIssue RecoveryComplete PasswordChange AccountSuspend AccountReinstate].freeze
     LOGIN = {"session_id" => :uuid, "user_id" => :uuid, "expires_at" => :timestamp,
              "identity_verified" => :boolean}.freeze
     METADATA = LOGIN.merge("org_id" => :uuid, "app_id" => :uuid).freeze
@@ -181,8 +181,11 @@ module Strongroom
     # this namespace; earlier recovery links of that address stop working. The
     # browser completes it: POST {"token", "password"} to
     # `/accounts/<namespace>/recovery` on the kernel's public listener. Raises
-    # `NotFound` when no usable account holds the address: answer your users
-    # the same way either way.
+    # `NotFound` when no usable account holds the address, and
+    # `IdentityUnverified` when the address was registered but never verified:
+    # whoever registered it may not own it, so cancel that registration and let
+    # the owner register afresh rather than recover it. Answer your users the
+    # same way in every case.
     def issue_recovery(identity:)
       raise InvalidRequest, "identity must be a string" unless identity.is_a?(String)
       body = JSON.generate(identity_kind: "email", identity: identity)
@@ -193,6 +196,76 @@ module Strongroom
         user_id: values["user_id"].freeze)
     rescue JSON::GeneratorError
       raise InvalidRequest, "invalid recovery payload", cause: nil
+    end
+
+    # Suspends the account of `user_id` in this namespace's org: every session
+    # it holds there ends, its verification and recovery links stop working,
+    # and it authenticates nowhere in the org until `reinstate`. Raises
+    # `NotFound`, `AccountDisabled`, or `Busy` while one of its sessions is
+    # being rotated or logged out (retry).
+    def suspend(user_id:)
+      account_change("suspensions", user_id, "Suspended")
+    end
+
+    # Lifts a suspension. The sessions and links it ended stay ended.
+    def reinstate(user_id:)
+      account_change("reinstatements", user_id, "Active")
+    end
+
+    # Ends every live session of `user_id` in this namespace's org, whatever
+    # its account's state, and returns how many ended. `Busy` as for `suspend`.
+    def revoke_sessions(user_id:)
+      raise InvalidRequest, "user_id must be a canonical UUID" unless canonical_uuid?(user_id)
+      response = service_request(:post, "revocations", body: JSON.generate(user_id: user_id), statuses: [200])
+      object(response, {"revoked_sessions" => :count})["revoked_sessions"]
+    end
+
+    # Imports one account with a pre-hashed password (bcrypt or Argon2id), keyed
+    # by your `source` and `external_id`, as `strongroom-admin provision` does;
+    # the namespace needs `import = true`. Every state is explicit: the kernel
+    # refuses MFA and unverified identities. Replaying the same import returns
+    # its receipt (`created: false`); a changed one raises `BindingConflict`,
+    # an address another account holds `IdentityTaken`.
+    def import_account(source:, external_id:, identity:, password_hash:, account_state:, grant_state:,
+      identity_state:, credential_state:, mfa_required:, identity_kind: "email")
+      fields = {source: source, external_id: external_id, identity_kind: identity_kind, identity: identity,
+                account_state: account_state, grant_state: grant_state, identity_state: identity_state,
+                credential_state: credential_state, password_hash: password_hash}
+      unless fields.values.all?(String) && [true, false].include?(mfa_required)
+        raise InvalidRequest, "import fields must be strings and mfa_required a boolean"
+      end
+      body = JSON.generate(fields.merge(mfa_required: mfa_required))
+      raise InvalidRequest, "import request too large" if body.bytesize > 16_384
+      response = service_request(:post, "imports", body: body, statuses: [200, 201])
+      values = object(response, {"user_id" => :uuid, "identity_id" => :uuid, "credential_id" => :uuid})
+      Import.new(user_id: values["user_id"], identity_id: values["identity_id"],
+        credential_id: values["credential_id"], created: response.status == 201)
+    rescue JSON::GeneratorError
+      raise InvalidRequest, "invalid import payload", cause: nil
+    end
+
+    # Replaces the password of the account an import bound to `source` and
+    # `external_id` with `password_hash`, but only while its active credential
+    # still holds `expected_password_hash`, the hash you imported or last
+    # replaced. Once the kernel owns the password (a login upgraded its hash, a
+    # recovery or password change replaced it) this raises `CredentialChanged`
+    # and changes nothing. Its sessions end with the old credential.
+    def replace_imported_password(source:, external_id:, expected_password_hash:, password_hash:)
+      fields = {source: source, external_id: external_id, expected_password_hash: expected_password_hash,
+                password_hash: password_hash}
+      raise InvalidRequest, "replacement fields must be strings" unless fields.values.all?(String)
+      body = JSON.generate(fields)
+      raise InvalidRequest, "replacement request too large" if body.bytesize > 16_384
+      response = service_request(:post, "imports/password", body: body, statuses: [200])
+      values = object(response, {"status" => :string, "user_id" => :uuid, "identity_id" => :uuid,
+                                 "credential_id" => :uuid, "revoked_credential_id" => :uuid_or_nil})
+      unless (values["status"] == "replaced") == !values["revoked_credential_id"].nil? &&
+          %w[replaced unchanged].include?(values["status"])
+        raise ProtocolError, "invalid service response"
+      end
+      PasswordReplacement.new(**values.transform_keys(&:to_sym))
+    rescue JSON::GeneratorError
+      raise InvalidRequest, "invalid replacement payload", cause: nil
     end
 
     # One page of the namespace's event feed, in commit-safe order.
@@ -213,6 +286,16 @@ module Strongroom
     end
 
     private
+
+    def account_change(suffix, user_id, state)
+      raise InvalidRequest, "user_id must be a canonical UUID" unless canonical_uuid?(user_id)
+      response = service_request(:post, suffix, body: JSON.generate(user_id: user_id), statuses: [200])
+      schema = {"state" => :string, "changed" => :boolean}
+      schema["revoked_sessions"] = :count if state == "Suspended"
+      values = object(response, schema)
+      raise ProtocolError, "invalid service response" unless values["state"] == state
+      AccountChange.new(state: state, changed: values["changed"], revoked_sessions: values.fetch("revoked_sessions", 0))
+    end
 
     def configure_service(endpoint, key, transport)
       if endpoint.nil? && key.nil? && transport.nil?
@@ -340,7 +423,9 @@ module Strongroom
       when "identity_disabled" then raise IdentityDisabled, "identity is disabled"
       when "cursor_ahead" then raise CursorAhead, "feed cursor is ahead of the kernel's database"
       when "identity_unverified" then raise IdentityUnverified, "identity is not verified"
-      when "credential_changed" then raise CredentialChanged, "session predates the identity's password"
+      when "credential_changed" then raise CredentialChanged, "the identity's password credential changed"
+      when "account_disabled" then raise AccountDisabled, "account is disabled"
+      when "no_active_credential" then raise NoActiveCredential, "account has no active password"
       else raise ProtocolError, "invalid service response"
       end
     end
@@ -398,6 +483,7 @@ module Strongroom
       when :uuid then canonical_uuid?(value)
       when :boolean then value == true || value == false
       when :uuid_or_nil then value.nil? || canonical_uuid?(value)
+      when :count then value.is_a?(Integer) && value >= 0
       else value.is_a?(String)
       end
     end

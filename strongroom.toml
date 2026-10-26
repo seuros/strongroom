@@ -35,12 +35,15 @@ max_lifetime_seconds = 2592000      # 30 days, the whole family's life
 min_rotation_interval_seconds = 60  # 0 disables the per-session throttle
 
 # `strongroom-admin prune` deletes retired sessions, verification and recovery
-# links past their expiry and audit events older than these windows. Nothing
-# deletes them on its own: schedule the command.
+# links past their expiry and audit events older than these windows. Schedule
+# the command, or set `prune_interval_minutes` for the daemon to sweep by
+# itself (one daemon of the database at a time, by advisory lock).
 [retention]
 sessions_days = 30
 tokens_days = 30
 events_days = 90
+# prune_interval_minutes = 60  # 1 to 1440; unset (default): the daemon never prunes
+# prune_batch = 1000           # rows of each class per round, 1 to 10000
 
 # Every rotation, before the database: the client's budget (a Rails app that
 # rotates for its users is one client), the router-wide breaker, then the
@@ -151,6 +154,18 @@ global_attempts = 20
 global_period_seconds = 1
 global_burst = 40
 
+# Suspensions, reinstatements and session revocations, together.
+[account_control_limits]
+global_attempts = 5
+global_period_seconds = 1
+global_burst = 50
+
+# Imports and imported password replacements, together.
+[import_limits]
+global_attempts = 20
+global_period_seconds = 1
+global_burst = 100
+
 # Defaults shown. Applied to the passwords registration, recovery and change
 # hash, never to logins.
 [passwords]
@@ -176,18 +191,21 @@ allowed_origins = []
 # With named accounts enabled, use /accounts/{name}/auth/login and /accounts/{name}/me;
 # the old unscoped routes are disabled. See the README, `[accounts.<name>]`.
 #
-# `service_key_env` serves the namespace's event feed and recovery links on
+# `service_key_env` serves the namespace's event feed, recovery links and
+# account control (suspension, reinstatement, session revocation) on
 # `server.service_listen`, authenticated by the key in that environment
 # variable (`srk1_` + 43 base64url characters), and recovery completion
 # (POST /accounts/{name}/recovery) on `listen`. `register = true` adds
 # registration and verification links, and link confirmation
-# (POST /accounts/{name}/verify) on `listen`. Every named namespace serves
+# (POST /accounts/{name}/verify) on `listen`; `import = true` adds imports of
+# pre-hashed accounts and their password replacements. Every named namespace serves
 # password change (POST /accounts/{name}/auth/password). Strongroom sends no
 # mail: the application mails a link to its own page.
 #
 # [accounts.users]
 # table = "users"
 # register = true
+# import = false               # default
 # org_id = "00000000-0000-7000-8000-000000000001"
 # app_id = "00000000-0000-7000-8000-000000000002"
 # service_key_env = "STRONGROOM_USERS_SERVICE_KEY"

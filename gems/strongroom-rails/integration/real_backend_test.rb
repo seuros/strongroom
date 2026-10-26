@@ -232,16 +232,53 @@ class RealBackendRegistrationTest < Minitest::Test
     types = feed_of(users, created.user_id, until_type: "RecoveryComplete")
     assert_equal %w[RecoveryIssue RecoveryComplete Revoke Revoke], types.drop_while { it != "RecoveryIssue" }.first(4)
 
-    # An address never verified: completing a recovery proves the mailbox.
-    pending = users.register(external_id: "rails-recover-unverified", identity: "unverified@example.test",
-      password: PASSWORD)
-    assert_raises(Strongroom::Unauthorized) { users.login(identity: "unverified@example.test", password: PASSWORD) }
-    link = users.issue_recovery(identity: "unverified@example.test")
-    assert_equal 200, complete_recovery(link.token.reveal, recovered).status
-    issued = users.login(identity: "unverified@example.test", password: recovered)
-    assert_equal pending.user_id, issued.session.user_id
-    assert issued.session.identity_verified
-    assert_nil users.logout(token: issued.token)
+    # An address never verified may be anyone's: no link, cancel it instead.
+    users.register(external_id: "rails-recover-unverified", identity: "unverified@example.test", password: PASSWORD)
+    assert_raises(Strongroom::IdentityUnverified) { users.issue_recovery(identity: "unverified@example.test") }
+    assert_nil users.cancel_registration(external_id: "rails-recover-unverified")
+  end
+
+  def test_a_suspension_ends_every_session_until_reinstated
+    users = service_client
+    identity = "suspended@example.test"
+    created = verified_registration(users, "rails-suspend", identity)
+    sessions = Array.new(2) { users.login(identity: identity, password: PASSWORD) }
+    suspended = users.suspend(user_id: created.user_id)
+    assert_equal Strongroom::AccountChange.new(state: "Suspended", changed: true, revoked_sessions: 2), suspended
+    sessions.each { |ended| assert_raises(Strongroom::Unauthorized) { users.session(token: ended.token) } }
+    assert_raises(Strongroom::Unauthorized) { users.login(identity: identity, password: PASSWORD) }
+    assert_raises(Strongroom::NotFound) { users.issue_recovery(identity: identity) }
+    refute users.suspend(user_id: created.user_id).changed
+    assert users.reinstate(user_id: created.user_id).changed
+    again = Array.new(2) { users.login(identity: identity, password: PASSWORD) }
+    assert_equal 2, users.revoke_sessions(user_id: created.user_id)
+    again.each { |ended| assert_raises(Strongroom::Unauthorized) { users.session(token: ended.token) } }
+    assert_raises(Strongroom::NotFound) { users.suspend(user_id: "00000000-0000-7000-8000-0000000000ff") }
+    types = feed_of(users, created.user_id, until_type: "AccountReinstate")
+    assert_equal %w[AccountSuspend AccountReinstate], types & %w[AccountSuspend AccountReinstate]
+  end
+
+  def test_an_import_logs_in_and_takes_only_conditional_replacements
+    users = service_client
+    # Ruby bcrypt vectors, cost 04, for "legacy-pässword" and "replaced-pässword".
+    legacy = "$2a$04$jM0YqAwAWqfbqYRKh4gvG.jwpNuYHxS6OeC/BTT7FGjhk1NxjzfW6"
+    renewed = "$2a$04$rIBiYCHOK6JVlpcC0UDRDuZ82BnD1p6V8uXxMg7KeIme1UV5MLlxi"
+    imported = users.import_account(source: "rails", external_id: "rails-import", identity: "imported-rails@example.test",
+      password_hash: legacy, account_state: "Active", grant_state: "Granted", identity_state: "Verified",
+      credential_state: "Active", mfa_required: false)
+    assert imported.created
+    refute users.import_account(source: "rails", external_id: "rails-import", identity: "imported-rails@example.test",
+      password_hash: legacy, account_state: "Active", grant_state: "Granted", identity_state: "Verified",
+      credential_state: "Active", mfa_required: false).created
+    replaced = users.replace_imported_password(source: "rails", external_id: "rails-import",
+      expected_password_hash: legacy, password_hash: renewed)
+    assert_equal ["replaced", imported.credential_id], [replaced.status, replaced.revoked_credential_id]
+    # The login upgrades the hash: the kernel owns the password from then on.
+    assert_nil users.logout(token: users.login(identity: "imported-rails@example.test", password: "replaced-pässword").token)
+    assert_raises(Strongroom::CredentialChanged) do
+      users.replace_imported_password(source: "rails", external_id: "rails-import", expected_password_hash: renewed,
+        password_hash: legacy)
+    end
   end
 
   def test_an_imported_account_recovers_like_a_registered_one

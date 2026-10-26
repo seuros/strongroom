@@ -475,7 +475,7 @@ async fn feed_types(
 
 #[tokio::test]
 #[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
-async fn postgres_recovery_completes_once_ends_every_session_and_verifies_a_registration() {
+async fn postgres_recovery_completes_once_ends_every_session_and_refuses_unverified_addresses() {
     let mut config = config();
     let pool = prepared(&mut config).await;
     let Apps { public, service } = apps(&pool, &config);
@@ -551,30 +551,23 @@ async fn postgres_recovery_completes_once_ends_every_session_and_verifies_a_regi
     let admin = request(Method::POST, "/accounts/admin/auth/login", &[], admin.to_string());
     assert_eq!(status_of(&public, admin).await, StatusCode::OK);
 
-    // A registration whose address was never verified: the recovery proves it.
-    let receipt = register_once(&service).await;
+    // A registration whose address was never verified may be anyone's: no
+    // link, so its registrant's preparations never reach the mailbox's owner.
+    register_once(&service).await;
+    let ask = json!({ "identity_kind": "email", "identity": "new@example.test" }).to_string();
+    let refused =
+        send(&service, call(Method::POST, "/accounts/users/service/recoveries", &[], ask)).await;
     assert_eq!(
-        status_of(&public, login("new@example.test", "correct horse battery")).await,
-        StatusCode::UNAUTHORIZED
-    );
-    let link = recovery_link(&service, "new@example.test").await;
-    assert_eq!(link["user_id"], receipt["user_id"]);
-    let token = link["token"].as_str().expect("token").to_owned();
-    assert_eq!(
-        status_of(&public, recovering(&token, "a brand new passphrase")).await,
-        StatusCode::OK
-    );
-    let verified = send(&public, login("new@example.test", "a brand new passphrase")).await;
-    assert_eq!(
-        (verified.status, body(&verified)["identity_verified"].clone()),
-        (StatusCode::OK, json!(true))
+        (refused.status, body(&refused)),
+        (StatusCode::CONFLICT, json!({"error": "identity_unverified"}))
     );
 
     let (types, text) = feed_types(&service).await;
-    for kind in ["RecoveryIssue", "RecoveryComplete", "IdentityVerify", "Revoke"] {
+    for kind in ["RecoveryIssue", "RecoveryComplete", "Revoke"] {
         assert!(types.iter().any(|found| found == kind), "{kind} in {types:?}");
     }
-    assert_eq!(types.iter().filter(|kind| *kind == "RecoveryComplete").count(), 2);
+    assert_eq!(types.iter().filter(|kind| *kind == "RecoveryIssue").count(), 1);
+    assert_eq!(types.iter().filter(|kind| *kind == "RecoveryComplete").count(), 1);
     assert!(!text.contains(&token) && !text.contains(&token[5..]) && !text.contains("argon2"));
     drop_schema(pool, &config).await;
 }
@@ -665,5 +658,240 @@ async fn postgres_password_change_rotates_the_caller_onto_the_new_password_and_e
     assert_eq!(status_of(&public, me_with(&current)).await, StatusCode::UNAUTHORIZED);
     let (types, _) = feed_types(&service).await;
     assert_eq!(types.iter().filter(|kind| *kind == "PasswordChange").count(), 2, "{types:?}");
+    drop_schema(pool, &config).await;
+}
+
+/// A `{"user_id"}` call to one of the account control routes.
+async fn control(
+    service: &impl rama::Service<Request, Output = Response, Error = Infallible>,
+    route: &str,
+    user: &serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let path = format!("/accounts/users/service/{route}");
+    let reply =
+        send(service, call(Method::POST, &path, &[], json!({ "user_id": user }).to_string())).await;
+    (reply.status, body(&reply))
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_suspension_ends_public_sessions_until_reinstated() {
+    let mut config = config();
+    let pool = prepared(&mut config).await;
+    let Apps { public, service } = apps(&pool, &config);
+    let first = bearer(&send(&public, login("same@example.test", "seeded-password")).await);
+    let second = bearer(&send(&public, login("same@example.test", "seeded-password")).await);
+    let user = me(&public, &first).await["user_id"].clone();
+
+    assert_eq!(
+        control(&service, "suspensions", &user).await,
+        (StatusCode::OK, json!({"state": "Suspended", "changed": true, "revoked_sessions": 2}))
+    );
+    for session in [&first, &second] {
+        assert_eq!(status_of(&public, me_with(session)).await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        status_of(&public, login("same@example.test", "seeded-password")).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let ask = json!({ "identity_kind": "email", "identity": "same@example.test" }).to_string();
+    let link =
+        send(&service, call(Method::POST, "/accounts/users/service/recoveries", &[], ask)).await;
+    assert_eq!(link.status, StatusCode::NOT_FOUND, "no link for a suspended account");
+    // The admin namespace's principal with the same address is another org's.
+    let admin = json!({
+        "identity_kind": "email", "identity": "same@example.test", "password": "seeded-password",
+    });
+    let admin = request(Method::POST, "/accounts/admin/auth/login", &[], admin.to_string());
+    assert_eq!(status_of(&public, admin).await, StatusCode::OK);
+    assert_eq!(
+        control(&service, "suspensions", &user).await,
+        (StatusCode::OK, json!({"state": "Suspended", "changed": false, "revoked_sessions": 0}))
+    );
+
+    assert_eq!(
+        control(&service, "reinstatements", &user).await,
+        (StatusCode::OK, json!({"state": "Active", "changed": true}))
+    );
+    assert_eq!(
+        control(&service, "reinstatements", &user).await,
+        (StatusCode::OK, json!({"state": "Active", "changed": false}))
+    );
+    assert_eq!(status_of(&public, me_with(&first)).await, StatusCode::UNAUTHORIZED);
+    let fresh = bearer(&send(&public, login("same@example.test", "seeded-password")).await);
+    me(&public, &fresh).await;
+    let other = bearer(&send(&public, login("same@example.test", "seeded-password")).await);
+    assert_eq!(
+        control(&service, "revocations", &user).await,
+        (StatusCode::OK, json!({"revoked_sessions": 2}))
+    );
+    for session in [&fresh, &other] {
+        assert_eq!(status_of(&public, me_with(session)).await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        status_of(&public, login("same@example.test", "seeded-password")).await,
+        StatusCode::OK,
+        "a revocation leaves the account active"
+    );
+
+    let stranger = json!(Uuid::max());
+    for route in ["suspensions", "reinstatements", "revocations"] {
+        assert_eq!(
+            control(&service, route, &stranger).await,
+            (StatusCode::NOT_FOUND, json!({"error": "not found"})),
+            "{route}"
+        );
+    }
+    sqlx::query("UPDATE accounts SET state = 'Disabled' WHERE org_id = $1")
+        .bind(config.accounts.get("users").expect("users").org_id)
+        .execute(&pool)
+        .await
+        .expect("disable");
+    for route in ["suspensions", "reinstatements"] {
+        assert_eq!(
+            control(&service, route, &user).await,
+            (StatusCode::CONFLICT, json!({"error": "account_disabled"})),
+            "{route}"
+        );
+    }
+    let (types, text) = feed_types(&service).await;
+    for kind in ["AccountSuspend", "AccountReinstate"] {
+        assert_eq!(types.iter().filter(|found| *found == kind).count(), 1, "{kind} in {types:?}");
+    }
+    assert!(text.contains(r#""reason":"suspension""#) && text.contains(r#""reason":"service""#));
+    drop_schema(pool, &config).await;
+}
+
+/// Ruby bcrypt vectors, cost 04, for "legacy-pässword" and "replaced-pässword".
+const LEGACY: &str = "$2a$04$jM0YqAwAWqfbqYRKh4gvG.jwpNuYHxS6OeC/BTT7FGjhk1NxjzfW6";
+const REPLACED: &str = "$2a$04$rIBiYCHOK6JVlpcC0UDRDuZ82BnD1p6V8uXxMg7KeIme1UV5MLlxi";
+const IMPORTS: &str = "/accounts/users/service/imports";
+
+/// The users namespace, importing.
+fn importing() -> Config {
+    format!("{BASE}\n{}", ACCOUNTS.replace("register = true", "register = true\nimport = true"))
+        .parse()
+        .expect("importing namespace")
+}
+
+/// An active, verified import of `identity` with the legacy password.
+fn import_of(external_id: &str, identity: &str) -> serde_json::Value {
+    json!({
+        "source": "legacy", "external_id": external_id, "identity_kind": "email",
+        "identity": identity, "account_state": "Active", "grant_state": "Granted",
+        "identity_state": "Verified", "credential_state": "Active", "mfa_required": false,
+        "password_hash": LEGACY,
+    })
+}
+
+fn replacing(external_id: &str, expected: &str, hash: &str) -> Request {
+    let body = json!({
+        "source": "legacy", "external_id": external_id,
+        "expected_password_hash": expected, "password_hash": hash,
+    });
+    call(Method::POST, "/accounts/users/service/imports/password", &[], body.to_string())
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_imports_are_create_only_and_log_in_with_their_hash() {
+    let mut config = importing();
+    let pool = prepared(&mut config).await;
+    let Apps { public, service } = apps(&pool, &config);
+    let import = import_of("user-42", "Imported@Example.test");
+    let created = send(&service, call(Method::POST, IMPORTS, &[], import.to_string())).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let receipt = body(&created);
+    let replayed = send(&service, call(Method::POST, IMPORTS, &[], import.to_string())).await;
+    assert_eq!((replayed.status, body(&replayed)), (StatusCode::OK, receipt.clone()));
+    let mut fields: Vec<&str> =
+        receipt.as_object().expect("object").keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["credential_id", "identity_id", "user_id"]);
+    let logged_in = send(&public, login("imported@example.test", "legacy-pässword")).await;
+    assert_eq!(logged_in.status, StatusCode::OK, "{}", logged_in.text());
+    let edit = |key: &str, value: serde_json::Value| {
+        let mut edited = import.clone();
+        edited[key] = value;
+        edited.to_string()
+    };
+    for (request_body, status, expected) in [
+        (
+            edit("identity", json!("changed@example.test")),
+            StatusCode::CONFLICT,
+            json!({"error": "binding_conflict"}),
+        ),
+        (
+            edit("external_id", json!("user-43")),
+            StatusCode::CONFLICT,
+            json!({"error": "identity_taken"}),
+        ),
+        (
+            edit("identity_state", json!("Unverified")),
+            StatusCode::BAD_REQUEST,
+            json!({"error": "unsupported import policy"}),
+        ),
+        (
+            edit("org_id", json!(Uuid::max())),
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid import request"}),
+        ),
+    ] {
+        let reply = send(&service, call(Method::POST, IMPORTS, &[], request_body.clone())).await;
+        assert_eq!((reply.status, body(&reply)), (status, expected), "{request_body}");
+    }
+    let (types, text) = feed_types(&service).await;
+    assert_eq!(types.iter().filter(|kind| *kind == "Provision").count(), 1, "{types:?}");
+    assert!(!text.contains("$2a$") && !text.contains("argon2"), "{text}");
+    drop_schema(pool, &config).await;
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_imported_passwords_are_replaced_only_while_the_importer_owns_them() {
+    let mut config = importing();
+    let pool = prepared(&mut config).await;
+    let Apps { public, service } = apps(&pool, &config);
+    for (external_id, identity) in
+        [("user-42", "upgraded@example.test"), ("user-44", "untouched@example.test")]
+    {
+        let import = import_of(external_id, identity).to_string();
+        let created = send(&service, call(Method::POST, IMPORTS, &[], import)).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    }
+    // A login upgrades the first one's hash: the kernel owns that password
+    // now, and the importer's older hash may not overwrite it.
+    let session = bearer(&send(&public, login("upgraded@example.test", "legacy-pässword")).await);
+    let changed = send(&service, replacing("user-42", LEGACY, REPLACED)).await;
+    assert_eq!(
+        (changed.status, body(&changed)),
+        (StatusCode::CONFLICT, json!({"error": "credential_changed"}))
+    );
+    me(&public, &session).await;
+
+    // Nobody logged in to the second one: it is still the importer's.
+    let replaced = send(&service, replacing("user-44", LEGACY, REPLACED)).await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.text());
+    let replaced = body(&replaced);
+    assert_eq!(replaced["status"], "replaced");
+    assert!(replaced["revoked_credential_id"].is_string());
+    let retried = body(&send(&service, replacing("user-44", LEGACY, REPLACED)).await);
+    assert_eq!(
+        (retried["status"].clone(), retried["revoked_credential_id"].clone()),
+        (json!("unchanged"), json!(null))
+    );
+    assert_eq!(retried["credential_id"], replaced["credential_id"]);
+    assert_eq!(
+        status_of(&public, login("untouched@example.test", "replaced-pässword")).await,
+        StatusCode::OK
+    );
+    let missing = send(&service, replacing("user-99", LEGACY, REPLACED)).await;
+    assert_eq!(
+        (missing.status, body(&missing)),
+        (StatusCode::NOT_FOUND, json!({"error": "not found"}))
+    );
+    let (types, text) = feed_types(&service).await;
+    assert_eq!(types.iter().filter(|kind| *kind == "PasswordReplace").count(), 1, "{types:?}");
+    assert!(!text.contains("$2a$") && !text.contains("argon2"), "{text}");
     drop_schema(pool, &config).await;
 }

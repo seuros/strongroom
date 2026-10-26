@@ -280,3 +280,20 @@ async fn sigterm_still_stops_a_daemon_whose_log_reader_went_away() {
     drop_schema(&schema).await;
     assert!(clean, "the SIGTERM handler's own log line must not stop the shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_sweeping_daemon_says_so_and_still_drains_at_once() {
+    let schema = schema("sweep");
+    let retention = "\n[retention]\nprune_interval_minutes = 60\n";
+    let mut daemon = start_with(&schema, &["--migrate"], retention, &[]);
+    daemon.wait_ready();
+    daemon.signal("TERM");
+    let started = Instant::now();
+    let (clean, log) = daemon.exit();
+    drop_schema(&schema).await;
+    assert!(clean, "{log}");
+    assert!(log.contains("sweeping retired sessions, links and events"), "{log}");
+    assert!(log.contains("drained; shutting down"), "{log}");
+    assert!(started.elapsed() < Duration::from_secs(5), "waiting for a sweep interval: {log}");
+}

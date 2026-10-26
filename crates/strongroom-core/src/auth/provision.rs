@@ -41,6 +41,25 @@ pub struct ProvisionRequest {
     password_hash: Zeroizing<String>,
 }
 
+/// A [`ProvisionRequest`] without `org_id` and `app_id`: the service API's
+/// import, whose namespace supplies them. Parse it with any serde format, then
+/// scope it with [`ProvisionRequest::scoped`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportFields {
+    source: String,
+    external_id: String,
+    identity_kind: String,
+    identity: String,
+    account_state: String,
+    grant_state: String,
+    identity_state: String,
+    credential_state: String,
+    mfa_required: bool,
+    #[serde(deserialize_with = "secret_hash")]
+    password_hash: Zeroizing<String>,
+}
+
 /// Safe, secret-free receipt. Dry-run IDs are provisional and must not be bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]
 pub struct ProvisionReceipt {
@@ -70,6 +89,12 @@ pub enum ProvisionError {
 impl fmt::Debug for ProvisionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Debug for ImportFields {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ImportFields(<redacted>)")
     }
 }
 
@@ -121,6 +146,37 @@ impl ProvisionRequest {
         // differently cased document keeps the same receipt digest.
         request.identity = canonical(&request.identity_kind, &request.identity)
             .map_err(|_| ProvisionError::InvalidDocument)?;
+        request.validate()?;
+        Ok(request)
+    }
+
+    /// The import `import` names, for the namespace bound to `org_id` and
+    /// `app_id`, under the same rules as [`ProvisionRequest::from_toml`].
+    ///
+    /// # Errors
+    ///
+    /// Refuses invalid fields, unsafe hashes and unsupported policy.
+    pub fn scoped(
+        org_id: Uuid,
+        app_id: Uuid,
+        import: ImportFields,
+    ) -> Result<Self, ProvisionError> {
+        let identity = canonical(&import.identity_kind, &import.identity)
+            .map_err(|_| ProvisionError::InvalidDocument)?;
+        let request = Self {
+            org_id,
+            app_id,
+            source: import.source,
+            external_id: import.external_id,
+            identity_kind: import.identity_kind,
+            identity,
+            account_state: import.account_state,
+            grant_state: import.grant_state,
+            identity_state: import.identity_state,
+            credential_state: import.credential_state,
+            mfa_required: import.mfa_required,
+            password_hash: import.password_hash,
+        };
         request.validate()?;
         Ok(request)
     }

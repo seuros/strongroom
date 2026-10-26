@@ -65,6 +65,21 @@ module Strongroom
         client.events(after: after, limit: limit)
       end
 
+      # Suspends the user's account in the namespace's org, ending its sessions
+      # and links; needs only the service key.
+      def suspend(user_id:)
+        client.suspend(user_id: user_id)
+      end
+
+      def reinstate(user_id:)
+        client.reinstate(user_id: user_id)
+      end
+
+      # Ends every live session of the user in the namespace's org.
+      def revoke_sessions(user_id:)
+        client.revoke_sessions(user_id: user_id)
+      end
+
       def resolve(session)
         subject = client.subject(session)
         record = @resolver.call(subject)

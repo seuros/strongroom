@@ -100,3 +100,44 @@ async fn pruning_expires_live_rows_then_deletes_terminal_ones_within_its_limit()
     assert_eq!(counts(&pool).await, (1, 1));
     cleanup(&pool, &schema).await;
 }
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn one_sweeper_holds_the_prune_lock_and_dropping_it_frees_the_lock() {
+    use strongroom_core::db::prune::PruneLock;
+
+    let (pool, schema) = seeded_database("prunelock").await;
+    retired(&pool, 3, 400).await;
+    let retention = RetentionConfig::default();
+    let mut first = PruneLock::try_acquire(&pool, &schema).await.expect("lock").expect("free");
+    assert!(
+        PruneLock::try_acquire(&pool, &schema).await.expect("second try").is_none(),
+        "one sweeper at a time"
+    );
+    let mut total = first.prune(retention, 2).await.expect("first round");
+    assert_eq!(total, PruneReport { expired: 0, sessions: 2, tokens: 0, events: 2 });
+    assert!(!total.drained(2), "a full batch may leave more behind");
+    let round = first.prune(retention, 2).await.expect("second round");
+    assert!(round.drained(2) && !round.is_empty());
+    total += round;
+    assert_eq!(total, PruneReport { expired: 0, sessions: 3, tokens: 0, events: 3 });
+    assert!(first.prune(retention, 2).await.expect("idle round").is_empty());
+    // Another schema's sweeper is not this one's.
+    let (other_pool, other_schema) = seeded_database("prunelockother").await;
+    let other = PruneLock::try_acquire(&other_pool, &other_schema).await.expect("lock");
+    assert!(other.is_some(), "the lock is per schema");
+    drop(other);
+    cleanup(&other_pool, &other_schema).await;
+    // Dropping the lock closes its connection, which releases the lock.
+    drop(first);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if PruneLock::try_acquire(&pool, &schema).await.expect("retry").is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the dropped lock was never released");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(counts(&pool).await, (0, 0));
+    cleanup(&pool, &schema).await;
+}

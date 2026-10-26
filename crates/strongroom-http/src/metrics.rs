@@ -182,6 +182,45 @@ outcomes! {
     }
 }
 
+outcomes! {
+    /// How one suspension, reinstatement or session revocation ended.
+    AccountControlOutcome: "strongroom_account_control_total",
+        "Suspensions, reinstatements and session revocations, by outcome." {
+        Suspended => "suspended",
+        Reinstated => "reinstated",
+        Revoked => "revoked",
+        /// Suspended or active already: nothing changed.
+        Unchanged => "unchanged",
+        /// Unknown user, a disabled account or an invalid request.
+        Refused => "refused",
+        Unauthorized => "unauthorized",
+        Throttled => "throttled",
+        /// A session mid-rotation or logout, or a database wait deadline: retry.
+        Busy => "busy",
+        Error => "error",
+    }
+}
+
+outcomes! {
+    /// How one import or imported password replacement ended.
+    ImportOutcome: "strongroom_import_total", "Imports and imported password replacements, by outcome." {
+        Created => "created",
+        /// An exact replay answered with its receipt.
+        Replayed => "replayed",
+        Replaced => "replaced",
+        /// The hash was the active one already: nothing changed.
+        Unchanged => "unchanged",
+        /// An invalid request, an unsupported policy, a binding or identity
+        /// conflict, an unknown binding or a changed credential.
+        Refused => "refused",
+        Unauthorized => "unauthorized",
+        Throttled => "throttled",
+        /// A database wait deadline: retry.
+        Busy => "busy",
+        Error => "error",
+    }
+}
+
 /// Counters for one [`Outcome`] family, indexed by declaration order.
 #[derive(Debug)]
 struct Counters<const N: usize>([AtomicU64; N]);
@@ -221,6 +260,8 @@ pub struct Metrics {
     recovery_issues: Counters<{ RecoveryIssueOutcome::ALL.len() }>,
     recoveries: Counters<{ RecoveryOutcome::ALL.len() }>,
     password_changes: Counters<{ PasswordChangeOutcome::ALL.len() }>,
+    account_controls: Counters<{ AccountControlOutcome::ALL.len() }>,
+    imports: Counters<{ ImportOutcome::ALL.len() }>,
     sessions_busy: AtomicU64,
     rotations_throttled: AtomicU64,
     rotations_rate_limited: AtomicU64,
@@ -261,6 +302,14 @@ impl Metrics {
         self.password_changes.add(outcome);
     }
 
+    pub fn account_control(&self, outcome: AccountControlOutcome) {
+        self.account_controls.add(outcome);
+    }
+
+    pub fn import(&self, outcome: ImportOutcome) {
+        self.imports.add(outcome);
+    }
+
     pub fn session_busy(&self) {
         self.sessions_busy.fetch_add(1, Ordering::Relaxed);
     }
@@ -293,6 +342,8 @@ impl Metrics {
         self.recovery_issues.render::<RecoveryIssueOutcome>(&mut out);
         self.recoveries.render::<RecoveryOutcome>(&mut out);
         self.password_changes.render::<PasswordChangeOutcome>(&mut out);
+        self.account_controls.render::<AccountControlOutcome>(&mut out);
+        self.imports.render::<ImportOutcome>(&mut out);
         for (name, help, counter) in [
             (
                 "strongroom_session_busy_total",

@@ -109,8 +109,10 @@ async fn replacement_hashes_follow_exactly_the_import_rules() {
 fn only_a_revoked_credential_makes_a_replacement() {
     let [user_id, identity_id, credential_id, revoked] =
         [1, 2, 3, 4].map(|n| Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0000 | n));
+    let row =
+        |answer: &str, revoked| (answer.to_owned(), user_id, identity_id, credential_id, revoked);
     assert_eq!(
-        outcome((user_id, identity_id, credential_id, Some(revoked))),
+        outcome(row("replaced", Some(revoked))).expect("replaced"),
         ReplacementOutcome::Replaced {
             user_id,
             identity_id,
@@ -119,14 +121,68 @@ fn only_a_revoked_credential_makes_a_replacement() {
         }
     );
     assert_eq!(
-        outcome((user_id, identity_id, credential_id, None)),
+        outcome(row("unchanged", None)).expect("unchanged"),
         ReplacementOutcome::Unchanged { user_id, identity_id, credential_id }
     );
+    assert_matches!(
+        outcome(row("credential_changed", None)),
+        Err(ReplacementError::CredentialChanged)
+    );
+    // An answer that contradicts itself is a protocol error, never a guess.
+    for (answer, revoked) in [("replaced", None), ("unchanged", Some(revoked)), ("rewritten", None)]
+    {
+        assert_matches!(
+            outcome(row(answer, revoked)),
+            Err(ReplacementError::Database(_)),
+            "{answer}"
+        );
+    }
     for (error, needle) in [
         (ReplacementError::UnknownBinding, "no provisioning binding"),
         (ReplacementError::NoActiveCredential, "no active password credential"),
+        (ReplacementError::CredentialChanged, "no longer holds the expected hash"),
     ] {
         assert_eq!(format!("{error:?}"), error.to_string());
         assert!(error.to_string().contains(needle), "{error}");
     }
+}
+
+#[test]
+fn service_replacements_are_scoped_and_always_conditional() {
+    let org = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0001);
+    let app = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0002);
+    let body = serde_json::json!({
+        "source": "fixture", "external_id": "user-42",
+        "expected_password_hash": "$2a$04$jM0YqAwAWqfbqYRKh4gvG.jwpNuYHxS6OeC/BTT7FGjhk1NxjzfW6",
+        "password_hash": HASH,
+    });
+    let fields = |body: serde_json::Value| serde_json::from_value::<ReplacementFields>(body);
+    let request = PasswordReplacement::scoped(org, app, fields(body.clone()).expect("fields"))
+        .expect("scoped replacement");
+    assert_eq!((request.org_id, request.app_id, request.password_hash.as_str()), (org, app, HASH));
+    assert!(request.expected_password_hash.is_some());
+    assert_eq!(
+        format!("{:?}", fields(body.clone()).expect("fields")),
+        "ReplacementFields(<redacted>)"
+    );
+    let mut unconditional = body.clone();
+    unconditional.as_object_mut().expect("object").remove("expected_password_hash");
+    assert!(fields(unconditional).is_err(), "the service never replaces unconditionally");
+    let mut scoped_body = body.clone();
+    scoped_body["org_id"] = org.to_string().into();
+    assert!(fields(scoped_body).is_err(), "the namespace names the org");
+    let mut malformed = body;
+    malformed["expected_password_hash"] = "$2a$04$short".into();
+    assert_matches!(
+        PasswordReplacement::scoped(org, app, fields(malformed).expect("fields")),
+        Err(ReplacementError::InvalidDocument)
+    );
+
+    // An operator document may be conditional too.
+    let conditional = format!("{FIXTURE}expected_password_hash = \"{HASH}\"\n");
+    let request = PasswordReplacement::from_toml(&conditional).expect("conditional document");
+    assert_eq!(request.expected_password_hash.as_deref().map(String::as_str), Some(HASH));
+    assert!(
+        PasswordReplacement::from_toml(FIXTURE).expect("fixture").expected_password_hash.is_none()
+    );
 }
