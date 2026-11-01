@@ -22,6 +22,8 @@ fn renders_every_counter_in_prometheus_text() {
         "strongroom_rotations_rate_limited_total 1",
         "strongroom_connections_refused_total 1",
         "strongroom_request_timeouts_total 1",
+        "# TYPE strongroom_login_refused_distinct_identities gauge",
+        "strongroom_login_refused_distinct_identities 0",
     ] {
         assert!(text.lines().any(|found| found == line), "missing {line:?} in\n{text}");
     }

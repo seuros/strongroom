@@ -1,8 +1,14 @@
 //! Process-local counters, rendered in the Prometheus text format on the admin
-//! listener. Counters only: never identities, addresses, tokens or credentials.
+//! listener. Counters and one cardinality estimate: never identities, addresses,
+//! tokens or credentials.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use distinct::DistinctWindow;
+
+pub(crate) mod distinct;
 
 /// One labelled counter family: a closed set of outcomes.
 pub trait Outcome: Copy + 'static {
@@ -267,11 +273,18 @@ pub struct Metrics {
     rotations_rate_limited: AtomicU64,
     connections_refused: AtomicU64,
     request_timeouts: AtomicU64,
+    pub(crate) refused_identities: DistinctWindow,
 }
 
 impl Metrics {
     pub fn login(&self, outcome: LoginOutcome) {
         self.logins.add(outcome);
+    }
+
+    /// Counts the keyed identity tag of a refused login towards the distinct
+    /// estimate.
+    pub fn refused_identity(&self, tag: u64) {
+        self.refused_identities.add(tag, Instant::now());
     }
 
     pub fn registration(&self, outcome: RegistrationOutcome) {
@@ -375,6 +388,12 @@ impl Metrics {
             writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {count}")
                 .expect("formatting into a String cannot fail");
         }
+        let name = "strongroom_login_refused_distinct_identities";
+        let help = "Estimated distinct identities refused a login in the last complete minute: \
+                    many suggests credential stuffing, few a targeted guess.";
+        let estimate = self.refused_identities.estimate(Instant::now());
+        writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {estimate:.0}")
+            .expect("formatting into a String cannot fail");
         out
     }
 }

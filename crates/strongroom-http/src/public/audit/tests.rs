@@ -38,3 +38,20 @@ fn absent_fields_render_as_a_dash() {
     assert_eq!(shown(None::<u8>).to_string(), "-");
     assert_eq!(shown(Some(7)).to_string(), "7");
 }
+
+#[test]
+fn only_refused_logins_feed_the_distinct_identity_estimate() {
+    let metrics = Metrics::default();
+    let client = Client { peer: None, ip: None };
+    for (identity, result) in [
+        (1, Err(ApiError::Auth(AuthError::IdentityNotFound))),
+        (2, Ok(StatusCode::OK.into_response())),
+        (3, Err(ApiError::Busy)),
+    ] {
+        let mut audit = LoginAudit::new("", client);
+        audit.identity = Some(probabilistic_machines::mix64(identity));
+        audit.finish(&result, &metrics);
+    }
+    let next_window = std::time::Instant::now() + crate::metrics::distinct::WINDOW;
+    assert_eq!(metrics.refused_identities.estimate(next_window).round(), 1.0);
+}

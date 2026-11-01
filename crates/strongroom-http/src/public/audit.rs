@@ -44,6 +44,9 @@ impl<'a> LoginAudit<'a> {
     pub fn finish(self, result: &Result<Response, ApiError>, metrics: &Metrics) {
         let (outcome, reason) = classify(result);
         metrics.login(outcome);
+        if let (LoginOutcome::Refused, Some(tag)) = (outcome, self.identity) {
+            metrics.refused_identity(tag);
+        }
         tracing::info!(
             target: "strongroom::login",
             outcome = %outcome.label(),

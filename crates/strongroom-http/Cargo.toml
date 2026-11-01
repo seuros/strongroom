@@ -14,6 +14,7 @@ categories = ["authentication", "web-programming::http-server"]
 [dependencies]
 strongroom-core.workspace = true
 jiff.workspace = true
+probabilistic-machines.workspace = true
 rama = { workspace = true, features = ["net", "tcp"] }
 rama-http-backend.workspace = true
 serde.workspace = true
