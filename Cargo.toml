@@ -19,8 +19,8 @@ argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "ge
 base64ct = { version = "1.8.3", features = ["alloc"] }
 bcrypt = "0.19.3"
 getrandom = "0.4.3"
-jiff = { version = "0.2.38", features = ["serde"] }
-jiff-sqlx = { version = "0.2.0", features = ["postgres"] }
+jiff = { version = "0.2.39", features = ["serde"] }
+jiff-sqlx = { version = "0.2.1", features = ["postgres"] }
 probabilistic-machines = "0.3.0"
 rama = { version = "0.4.0", features = ["http"] }
 rama-http-backend = "0.4.0"
@@ -41,12 +41,12 @@ state-machines = "0.34.0"
 subtle = "2.6.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-throttle-machines = "0.4.0"
+throttle-machines = "0.5.0"
 tokio = "1.54.1"
 toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-usage-rs = "7.1.1"
+usage-rs = "7.1.5"
 uuid = "1.29.0"
 url = "2.5.8"
 zeroize = "1.9.1"
