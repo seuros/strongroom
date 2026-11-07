@@ -3,6 +3,11 @@ all-features = true
 
 [advisories]
 yanked = "deny"
+ignore = [
+    # pin-utils reaches the graph only through loom, which tokio-graceful
+    # (via rama-core) declares under `cfg(loom)`; it is never compiled here.
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils only behind cfg(loom) in tokio-graceful; not built" },
+]
 
 [licenses]
 allow = [
