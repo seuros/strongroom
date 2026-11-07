@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0](https://github.com/seuros/strongroom/compare/v0.4.0...v0.5.0) (2026-11-07)
+
+
+### Features
+
+* estimate distinct identities refused a login per minute ([938d83e](https://github.com/seuros/strongroom/commit/938d83e9bb45716b33dca763983184dc50abb209))
+* mint short-lived EdDSA audience tokens from a live session and publish their key set ([b0a2a4e](https://github.com/seuros/strongroom/commit/b0a2a4e9e11b01d945f79398520cabe6e45d691a))
+
 ## [0.4.0](https://github.com/seuros/strongroom/compare/v0.3.0...v0.4.0) (2026-10-26)
 
 
