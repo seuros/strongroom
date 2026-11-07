@@ -3,7 +3,7 @@
 //! tokens or credentials.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use distinct::DistinctWindow;
@@ -274,6 +274,8 @@ pub struct Metrics {
     tokens_issued: AtomicU64,
     connections_refused: AtomicU64,
     request_timeouts: AtomicU64,
+    db_refusals: AtomicU64,
+    db_open: AtomicBool,
     pub(crate) refused_identities: DistinctWindow,
 }
 
@@ -348,6 +350,14 @@ impl Metrics {
         self.request_timeouts.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn db_refused(&self) {
+        self.db_refusals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn db_open(&self, open: bool) {
+        self.db_open.store(open, Ordering::Relaxed);
+    }
+
     /// Prometheus text exposition format 0.0.4.
     #[must_use]
     pub fn render(&self) -> String {
@@ -393,11 +403,23 @@ impl Metrics {
                 "Requests answered by the request deadline.",
                 &self.request_timeouts,
             ),
+            (
+                "strongroom_db_breaker_refusals_total",
+                "Requests refused while the database circuit was open.",
+                &self.db_refusals,
+            ),
         ] {
             let count = counter.load(Ordering::Relaxed);
             writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {count}")
                 .expect("formatting into a String cannot fail");
         }
+        let name = "strongroom_db_breaker_open";
+        let open = u8::from(self.db_open.load(Ordering::Relaxed));
+        writeln!(
+            out,
+            "# HELP {name} 1 while the database circuit refuses requests.\n# TYPE {name} gauge\n{name} {open}"
+        )
+        .expect("formatting into a String cannot fail");
         let name = "strongroom_login_refused_distinct_identities";
         let help = "Estimated distinct identities refused a login in the last complete minute: \
                     many suggests credential stuffing, few a targeted guess.";

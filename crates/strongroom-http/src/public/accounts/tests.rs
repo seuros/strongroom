@@ -1,6 +1,7 @@
 use super::super::*;
 use crate::service;
 use crate::test_support::{Headers, Reply, closed_pool, request, send};
+use sqlx::PgPool;
 use throttle_machines::{GcraParams, KeyedGcra};
 
 const BASE: &str = include_str!("../../../tests/fixtures/config.toml");

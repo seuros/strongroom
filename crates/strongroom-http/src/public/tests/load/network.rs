@@ -5,6 +5,7 @@ use super::*;
 use crate::{Limits, Shutdown};
 use rama::rt::Executor;
 use rama_http_backend::client::http_connect;
+use sqlx::PgPool;
 use std::net::SocketAddr;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -16,6 +17,12 @@ pub(super) struct Server {
 }
 
 impl Server {
+    pub async fn fresh(pool: &PgPool, config: &Config) -> (Arc<PublicState>, Self) {
+        let state = Arc::new(PublicState::new(pool.clone(), config).expect("state"));
+        let server = Self::start(Arc::clone(&state), config).await;
+        (state, server)
+    }
+
     pub async fn start(state: Arc<PublicState>, config: &Config) -> Self {
         let listener = crate::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.expect("bind");
         let addr = listener.local_addr().expect("bound address");

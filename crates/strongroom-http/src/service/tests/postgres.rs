@@ -3,6 +3,7 @@
 
 use super::*;
 use serde_json::json;
+use sqlx::PgPool;
 
 use crate::public::{self, PublicState};
 use crate::test_support::request;

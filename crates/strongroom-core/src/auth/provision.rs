@@ -213,7 +213,7 @@ impl ProvisionRequest {
         hash.update(b"strongroom:provision:request:v1:");
         hash.update(self.org_id.as_bytes());
         hash.update(self.app_id.as_bytes());
-        for value in [
+        let fields: [&str; 9] = [
             &self.source,
             &self.external_id,
             &self.identity_kind,
@@ -223,10 +223,8 @@ impl ProvisionRequest {
             &self.identity_state,
             &self.credential_state,
             self.password_hash.as_str(),
-        ] {
-            hash.update((value.len() as u64).to_be_bytes());
-            hash.update(value.as_bytes());
-        }
+        ];
+        super::hash_fields(&mut hash, fields);
         // The sole accepted value is false; include it in the versioned receipt.
         hash.update([u8::from(self.mfa_required)]);
         hash.finalize().into()
@@ -283,15 +281,7 @@ fn classify(error: sqlx::Error) -> ProvisionError {
         match db.code().as_deref() {
             Some("P1001") => return ProvisionError::InvalidScope,
             Some("P1002") => return ProvisionError::BindingConflict,
-            // Either the exact-value constraint or the canonical email index.
-            Some("23505")
-                if matches!(
-                    db.constraint(),
-                    Some("identities_unique_value" | "identities_email_canonical_idx")
-                ) =>
-            {
-                return ProvisionError::IdentityConflict;
-            }
+            _ if super::identity_taken(db) => return ProvisionError::IdentityConflict,
             _ => {}
         }
     }

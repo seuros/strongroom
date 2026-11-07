@@ -9,6 +9,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::Db;
 use jiff::Timestamp;
 use rama::Service;
 use rama::bytes::Bytes;
@@ -19,7 +20,6 @@ use rama::http::service::web::Router;
 use rama::http::service::web::response::IntoResponse;
 use rama::http::{HeaderValue, Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use strongroom_core::auth::audience_token::TokenKeys;
 use strongroom_core::auth::login::{LoginPolicy, LoginRequest, LoginResult, login_with_password};
 use strongroom_core::auth::session::{
@@ -67,7 +67,7 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Immutable state shared (behind one `Arc`) by every public handler.
 #[derive(Debug)]
 pub struct PublicState {
-    pool: PgPool,
+    db: Db,
     sessions: SessionConfig,
     login: LoginAdmission,
     /// Explicit rotations, per client, router-wide and per presented token.
@@ -99,9 +99,11 @@ impl PublicState {
     ///
     /// Returns [`InvalidHeaderValue`] if the cookie settings cannot form a
     /// `Set-Cookie` header, which [`Config::validate`] rules out.
-    pub fn new(pool: PgPool, config: &Config) -> Result<Self, InvalidHeaderValue> {
+    pub fn new(db: impl Into<Db>, config: &Config) -> Result<Self, InvalidHeaderValue> {
+        let db = db.into();
         Ok(Self {
-            pool,
+            metrics: db.metrics(),
+            db,
             sessions: config.sessions,
             login: LoginAdmission::new(config.login_limits),
             rotation: RotationAdmission::new(config.rotation_limits),
@@ -114,7 +116,6 @@ impl PublicState {
             browser: BrowserPolicy::new(&config.browser)?,
             accounts: accounts::configure(config)?,
             identity_tags: IdentityTags::default(),
-            metrics: Arc::default(),
             tokens: None,
         })
     }
@@ -125,6 +126,11 @@ impl PublicState {
     pub fn with_token_keys(mut self, config: &Config, keys: TokenKeys) -> Self {
         self.tokens = config.tokens.as_ref().map(|tokens| Tokens::new(tokens, keys));
         self
+    }
+
+    #[must_use]
+    pub fn db(&self) -> Db {
+        self.db.clone()
     }
 
     /// Counters shared with the admin listener's `/admin/metrics`.
@@ -402,7 +408,7 @@ async fn login(
     // by the core's cancellation-safe four-worker semaphore.
     let _worker = state.login.work(&body)?;
     let policy = LoginPolicy { ttl: state.sessions.ttl, unverified_grace: account.grace() };
-    let login = login_with_password(&state.pool, body.request(), policy).await?;
+    let login = state.db.run(|db| login_with_password(db, body.request(), policy)).await?;
     let cookie = account.cookie.issue(&login.token, login.expires_at)?;
     // Only a successful login retires it: a wrong password must never end the
     // session of whoever's cookie was presented.
@@ -448,9 +454,9 @@ async fn logout(
 async fn me(state: &PublicState, account: &Account, req: Request) -> Result<Response, ApiError> {
     let token = account.cookie.token(req.headers()).ok_or(ApiError::INVALID_SESSION)?;
     let session = if let Some(scope) = account.scope {
-        load_session_in_scope(&state.pool, &token, scope).await?
+        state.db.run(|db| load_session_in_scope(db, &token, scope)).await?
     } else {
-        load_session(&state.pool, &token).await?
+        state.db.run(|db| load_session(db, &token)).await?
     };
     session.is_valid_at(Timestamp::now()).ok_or(ApiError::INVALID_SESSION)?;
     Ok(json(StatusCode::OK, MeResponse::from(&session), None))
@@ -469,9 +475,9 @@ async fn rotate(
         return Err(refused);
     }
     let rotated = if let Some(scope) = account.scope {
-        rotate_session_in_scope(&state.pool, &token, state.sessions, scope).await?
+        state.db.run(|db| rotate_session_in_scope(db, &token, state.sessions, scope)).await?
     } else {
-        rotate_session(&state.pool, &token, state.sessions).await?
+        state.db.run(|db| rotate_session(db, &token, state.sessions)).await?
     };
     let rotated = match rotated {
         Rotation::Issued(rotated) => rotated,
@@ -490,12 +496,16 @@ async fn revoke(
     state: &PublicState,
     account: &Account,
     token: &strongroom_core::auth::session::SessionToken,
-) -> Result<bool, strongroom_core::Error> {
+) -> Result<bool, ApiError> {
     if let Some(scope) = account.scope {
-        revoke_session_in_scope(&state.pool, token, scope).await
+        state.db.run(|db| revoke_session_in_scope(db, token, scope)).await
     } else {
-        revoke_session(&state.pool, token).await
+        state.db.run(|db| revoke_session(db, token)).await
     }
+}
+
+pub(crate) fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(bytes).map_err(|_| ApiError::INVALID_JSON)
 }
 
 /// Buffers the request body, bounded in size and time.

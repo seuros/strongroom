@@ -72,7 +72,7 @@ fn classify(result: &Result<Response, ApiError>) -> (LoginOutcome, Option<String
         ApiError::Throttled(Limiter::Global, _) => (LoginOutcome::ThrottledGlobal, None),
         ApiError::Throttled(Limiter::Identity, _) => (LoginOutcome::ThrottledIdentity, None),
         ApiError::Busy | ApiError::Saturated => (LoginOutcome::Busy, None),
-        ApiError::Overloaded(_) => (LoginOutcome::Unavailable, None),
+        ApiError::Overloaded(_) | ApiError::DbDown(_) => (LoginOutcome::Unavailable, None),
         ApiError::Rejected(StatusCode::FORBIDDEN, _) => (LoginOutcome::Forbidden, None),
         ApiError::Rejected(_, message) => (LoginOutcome::Invalid, Some((*message).to_owned())),
         // Rotation throttling and the other routes' refusals never reach

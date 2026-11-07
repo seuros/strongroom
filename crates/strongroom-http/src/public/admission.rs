@@ -3,7 +3,7 @@
 //! Login:
 //!
 //! 1. a body-reader slot, then the client's own budget, then the router-wide
-//!    breaker: one client's junk never spends what other clients need;
+//!    budget: one client's junk never spends what other clients need;
 //! 2. the body is read under a short deadline while holding only a reader slot;
 //! 3. a work slot, then the identity budget, held through database/hash work.
 //!
@@ -22,16 +22,17 @@
 //! No step queues. Budgets are per process, reset on restart and not shared
 //! between instances.
 
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::net::IpAddr;
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use fair_machines::{KeyedFair, Lane};
 use sha2::{Digest, Sha256};
 use strongroom_core::config::{
-    AccountControlLimits, EventFeedLimits, ImportLimits, LoginLimits, PasswordChangeLimits,
-    RecoveryIssueLimits, RecoveryLimits, RegistrationCancelLimits, RegistrationLimits,
-    RotationLimits, VerificationIssueLimits, VerifyLimits,
+    KeyedRate, LoginLimits, PasswordChangeLimits, Rate, RecoveryIssueLimits, RecoveryLimits,
+    RegistrationLimits, RotationLimits, VerificationIssueLimits, VerifyLimits,
 };
 use throttle_machines::{Decision, GcraParams, KeyedGcra};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -98,7 +99,46 @@ pub struct LoginAdmission {
     pub(super) clients: KeyedGcra<IpAddr>,
     pub(super) global: KeyedGcra<()>,
     pub(super) workers: Semaphore,
+    orgs: Orgs,
     pub(super) identities: KeyedGcra<[u8; 32]>,
+}
+
+const ORG_LANES: usize = 64;
+
+#[derive(Debug)]
+struct Orgs {
+    lanes: Mutex<KeyedFair<ORG_LANES>>,
+    seed: RandomState,
+}
+
+impl Orgs {
+    fn new(slots: NonZeroU16) -> Self {
+        let lanes = KeyedFair::new(NonZeroU32::from(slots));
+        Self { lanes: Mutex::new(lanes), seed: RandomState::new() }
+    }
+
+    fn lanes(&self) -> MutexGuard<'_, KeyedFair<ORG_LANES>> {
+        self.lanes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn admit(&self, org: Uuid) -> Option<OrgSlot<'_>> {
+        let lane = self.lanes().admit(self.seed.hash_one(org), NonZeroU32::MIN)?;
+        Some(OrgSlot { orgs: self, lane })
+    }
+}
+
+/// One org's share of the login work slots, returned on drop.
+#[derive(Debug)]
+pub struct OrgSlot<'a> {
+    orgs: &'a Orgs,
+    lane: Lane,
+}
+
+impl Drop for OrgSlot<'_> {
+    fn drop(&mut self) {
+        let released = self.orgs.lanes().release(self.lane, NonZeroU32::MIN);
+        debug_assert!(released);
+    }
 }
 
 /// Registration on the service listener: its caller is the application's
@@ -162,30 +202,25 @@ pub struct RotationAdmission {
 
 /// One router-wide budget for a route family without a key of its own.
 #[derive(Debug)]
-pub struct Breaker {
+pub struct RouteBudget {
     limiter: Limiter,
     budget: KeyedGcra<()>,
 }
 
-/// `attempts` per `period` sustained, bursting to `burst`, over at most
-/// `keys_per_shard` tracked keys in each of the sixteen shards.
-fn budget<K: Hash + Eq>(
-    attempts: NonZeroU16,
-    period: NonZeroU16,
-    burst: NonZeroU16,
-    keys_per_shard: NonZeroU16,
-) -> KeyedGcra<K> {
+fn keyed<K: Hash + Eq>(key: KeyedRate) -> KeyedGcra<K> {
+    let Rate { attempts, period, burst } = key.rate;
     let rate = f64::from(attempts.get()) / f64::from(period.get());
     KeyedGcra::new(GcraParams::from_rate(rate, u32::from(burst.get())))
-        .max_keys_per_shard(usize::from(keys_per_shard.get()))
+        .max_keys_per_shard(usize::from(key.keys_per_shard.get()))
 }
 
-/// A router-wide breaker: one key.
-fn breaker(attempts: NonZeroU16, period: NonZeroU16, burst: NonZeroU16) -> KeyedGcra<()> {
-    budget(attempts, period, burst, NonZeroU16::MIN)
+fn global(rate: Rate) -> KeyedGcra<()> {
+    keyed(KeyedRate { rate, keys_per_shard: NonZeroU16::MIN })
 }
 
-const ONE: NonZeroU16 = NonZeroU16::MIN;
+fn slots(count: NonZeroU16) -> Semaphore {
+    Semaphore::new(usize::from(count.get()))
+}
 
 /// A fixed-size, domain-separated key for one identity in one org: budgets
 /// never retain attacker-sized strings. Fields are length-prefixed.
@@ -216,25 +251,12 @@ fn allow(limiter: Limiter, decision: Decision<f64>) -> Result<(), ApiError> {
 impl LoginAdmission {
     pub fn new(limits: LoginLimits) -> Self {
         Self {
-            readers: Semaphore::new(usize::from(limits.max_body_readers.get())),
-            clients: budget(
-                limits.client_attempts,
-                limits.client_period_seconds,
-                limits.client_burst,
-                limits.client_keys_per_shard,
-            ),
-            global: breaker(
-                limits.global_attempts,
-                limits.global_period_seconds,
-                limits.global_burst,
-            ),
-            workers: Semaphore::new(usize::from(limits.max_in_flight.get())),
-            identities: budget(
-                ONE,
-                limits.identity_period_seconds,
-                limits.identity_burst,
-                limits.identity_keys_per_shard,
-            ),
+            readers: slots(limits.max_body_readers),
+            clients: keyed(limits.clients()),
+            global: global(limits.global()),
+            workers: slots(limits.max_in_flight),
+            orgs: Orgs::new(limits.org_slots()),
+            identities: keyed(limits.identities()),
         }
     }
 
@@ -246,11 +268,15 @@ impl LoginAdmission {
         Ok(reader)
     }
 
-    /// Admits a decoded login to database and hash work. Hold the slot until done.
-    pub(super) fn work(&self, body: &LoginBody<'_>) -> Result<SemaphorePermit<'_>, ApiError> {
+    /// Admits a decoded login to database and hash work. Hold the slots until done.
+    pub(super) fn work(
+        &self,
+        body: &LoginBody<'_>,
+    ) -> Result<(SemaphorePermit<'_>, OrgSlot<'_>), ApiError> {
         let worker = self.workers.try_acquire().map_err(|_| ApiError::Busy)?;
+        let org = self.orgs.admit(body.org_id).ok_or(ApiError::Busy)?;
         self.check_identity(body)?;
-        Ok(worker)
+        Ok((worker, org))
     }
 
     pub(super) fn check_identity(&self, body: &LoginBody<'_>) -> Result<(), ApiError> {
@@ -261,18 +287,9 @@ impl LoginAdmission {
 impl RegistrationAdmission {
     pub fn new(limits: RegistrationLimits) -> Self {
         Self {
-            global: breaker(
-                limits.global_attempts,
-                limits.global_period_seconds,
-                limits.global_burst,
-            ),
-            workers: Semaphore::new(usize::from(limits.max_in_flight.get())),
-            identities: budget(
-                ONE,
-                limits.identity_period_seconds,
-                limits.identity_burst,
-                limits.identity_keys_per_shard,
-            ),
+            global: global(limits.global()),
+            workers: slots(limits.max_in_flight),
+            identities: keyed(limits.identities()),
         }
     }
 
@@ -291,19 +308,7 @@ impl RegistrationAdmission {
 
 impl IssueAdmission {
     pub fn new(limits: VerificationIssueLimits) -> Self {
-        Self {
-            global: breaker(
-                limits.global_attempts,
-                limits.global_period_seconds,
-                limits.global_burst,
-            ),
-            users: budget(
-                ONE,
-                limits.user_period_seconds,
-                limits.user_burst,
-                limits.user_keys_per_shard,
-            ),
-        }
+        Self { global: global(limits.global()), users: keyed(limits.users()) }
     }
 
     pub fn admit(&self, user: Uuid) -> Result<(), ApiError> {
@@ -314,19 +319,7 @@ impl IssueAdmission {
 
 impl RecoveryIssueAdmission {
     pub fn new(limits: RecoveryIssueLimits) -> Self {
-        Self {
-            global: breaker(
-                limits.global_attempts,
-                limits.global_period_seconds,
-                limits.global_burst,
-            ),
-            identities: budget(
-                ONE,
-                limits.identity_period_seconds,
-                limits.identity_burst,
-                limits.identity_keys_per_shard,
-            ),
-        }
+        Self { global: global(limits.global()), identities: keyed(limits.identities()) }
     }
 
     /// Before the body is read.
@@ -343,18 +336,9 @@ impl RecoveryIssueAdmission {
 impl RecoveryAdmission {
     pub fn new(limits: RecoveryLimits) -> Self {
         Self {
-            clients: budget(
-                limits.client_attempts,
-                limits.client_period_seconds,
-                limits.client_burst,
-                limits.client_keys_per_shard,
-            ),
-            global: breaker(
-                limits.global_attempts,
-                limits.global_period_seconds,
-                limits.global_burst,
-            ),
-            workers: Semaphore::new(usize::from(limits.max_in_flight.get())),
+            clients: keyed(limits.clients()),
+            global: global(limits.global()),
+            workers: slots(limits.max_in_flight),
         }
     }
 
@@ -373,18 +357,9 @@ impl RecoveryAdmission {
 impl PasswordChangeAdmission {
     pub fn new(limits: PasswordChangeLimits) -> Self {
         Self {
-            global: breaker(
-                limits.global_attempts,
-                limits.global_period_seconds,
-                limits.global_burst,
-            ),
-            users: budget(
-                ONE,
-                limits.user_period_seconds,
-                limits.user_burst,
-                limits.user_keys_per_shard,
-            ),
-            workers: Semaphore::new(usize::from(limits.max_in_flight.get())),
+            global: global(limits.global()),
+            users: keyed(limits.users()),
+            workers: slots(limits.max_in_flight),
         }
     }
 
@@ -404,23 +379,9 @@ impl PasswordChangeAdmission {
 impl RotationAdmission {
     pub fn new(limits: RotationLimits) -> Self {
         Self {
-            clients: budget(
-                limits.client_attempts,
-                limits.client_period_seconds,
-                limits.client_burst,
-                limits.client_keys_per_shard,
-            ),
-            global: breaker(
-                limits.global_attempts,
-                limits.global_period_seconds,
-                limits.global_burst,
-            ),
-            sessions: budget(
-                ONE,
-                limits.session_period_seconds,
-                limits.session_burst,
-                limits.session_keys_per_shard,
-            ),
+            clients: keyed(limits.clients()),
+            global: global(limits.global()),
+            sessions: keyed(limits.sessions()),
         }
     }
 
@@ -432,49 +393,9 @@ impl RotationAdmission {
     }
 }
 
-impl Breaker {
-    pub fn cancellations(limits: RegistrationCancelLimits) -> Self {
-        Self {
-            limiter: Limiter::CancelGlobal,
-            budget: breaker(
-                limits.global_attempts,
-                limits.global_period_seconds,
-                limits.global_burst,
-            ),
-        }
-    }
-
-    pub fn feed(limits: EventFeedLimits) -> Self {
-        Self {
-            limiter: Limiter::FeedGlobal,
-            budget: breaker(
-                limits.global_attempts,
-                limits.global_period_seconds,
-                limits.global_burst,
-            ),
-        }
-    }
-
-    pub fn account_control(limits: AccountControlLimits) -> Self {
-        Self {
-            limiter: Limiter::AccountControlGlobal,
-            budget: breaker(
-                limits.global_attempts,
-                limits.global_period_seconds,
-                limits.global_burst,
-            ),
-        }
-    }
-
-    pub fn imports(limits: ImportLimits) -> Self {
-        Self {
-            limiter: Limiter::ImportGlobal,
-            budget: breaker(
-                limits.global_attempts,
-                limits.global_period_seconds,
-                limits.global_burst,
-            ),
-        }
+impl RouteBudget {
+    pub fn new(limiter: Limiter, rate: Rate) -> Self {
+        Self { limiter, budget: global(rate) }
     }
 
     pub fn admit(&self) -> Result<(), ApiError> {
@@ -484,19 +405,7 @@ impl Breaker {
 
 impl VerifyAdmission {
     pub fn new(limits: VerifyLimits) -> Self {
-        Self {
-            clients: budget(
-                limits.client_attempts,
-                limits.client_period_seconds,
-                limits.client_burst,
-                limits.client_keys_per_shard,
-            ),
-            global: breaker(
-                limits.global_attempts,
-                limits.global_period_seconds,
-                limits.global_burst,
-            ),
-        }
+        Self { clients: keyed(limits.clients()), global: global(limits.global()) }
     }
 
     pub fn admit(&self, client: IpAddr) -> Result<(), ApiError> {

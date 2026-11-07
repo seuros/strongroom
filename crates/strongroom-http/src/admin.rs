@@ -20,6 +20,7 @@ use strongroom_core::db::pool::schema_version;
 use tokio::net::TcpListener;
 
 use crate::metrics::Metrics;
+use crate::public::response::private;
 use crate::{Limits, ServeError, ShutdownGuard};
 
 /// What readiness checks: the serving pool and the schema it must find.
@@ -129,17 +130,14 @@ impl Service<Request> for Exposition {
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
         );
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        private(headers);
         std::future::ready(Ok(response))
     }
 }
 
 fn status(code: StatusCode, body: &serde_json::Value) -> Response {
     let mut response = (code, Json(body)).into_response();
-    let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    private(response.headers_mut());
     response
 }
 

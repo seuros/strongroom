@@ -18,6 +18,7 @@ use strongroom_core::auth::verification::{VerificationToken, Verify, consume_ver
 use super::accounts::Account;
 use super::audit::shown;
 use super::client::Client;
+use super::decode;
 use super::response::{ApiError, json};
 use super::{PublicState, read_body};
 use crate::metrics::{Outcome as _, VerifyOutcome};
@@ -66,13 +67,12 @@ async fn decide(
 ) -> Result<Verify, ApiError> {
     state.verify.admit(client.key())?;
     let bytes = read_body(req).await?;
-    let body: VerifyBody<'_> =
-        serde_json::from_slice(&bytes).map_err(|_| ApiError::INVALID_JSON)?;
+    let body: VerifyBody<'_> = decode(&bytes)?;
     // A malformed token is an invalid one: no database work.
     let (Ok(token), Some(scope)) = (body.token.parse::<VerificationToken>(), account.scope) else {
         return Ok(Verify::Invalid);
     };
-    Ok(consume_verification(&state.pool, scope, &token).await?)
+    state.db.run(|db| consume_verification(db, scope, &token)).await
 }
 
 const fn outcome(decision: &Result<Verify, ApiError>) -> VerifyOutcome {
@@ -83,7 +83,7 @@ const fn outcome(decision: &Result<Verify, ApiError>) -> VerifyOutcome {
         Ok(Verify::Invalid) => VerifyOutcome::Invalid,
         Err(ApiError::Throttled(..)) => VerifyOutcome::Throttled,
         Err(ApiError::Rejected(..)) => VerifyOutcome::Malformed,
-        Err(ApiError::Overloaded(_)) => VerifyOutcome::Unavailable,
+        Err(ApiError::Overloaded(_) | ApiError::DbDown(_)) => VerifyOutcome::Unavailable,
         Err(_) => VerifyOutcome::Error,
     }
 }

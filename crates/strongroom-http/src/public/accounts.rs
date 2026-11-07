@@ -7,6 +7,7 @@ use rama::http::header::InvalidHeaderValue;
 use strongroom_core::auth::session::SessionScope;
 use strongroom_core::config::{Config, UnverifiedGrace};
 
+use super::decode;
 use super::{ApiError, LoginBody, SessionCookie};
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -87,8 +88,7 @@ struct NamespacedBody<'a> {
 impl<'a> LoginBody<'a> {
     pub(super) fn decode(bytes: &'a [u8], scope: Option<SessionScope>) -> Result<Self, ApiError> {
         let body = if let Some(scope) = scope {
-            let body: NamespacedBody<'a> =
-                serde_json::from_slice(bytes).map_err(|_| ApiError::INVALID_JSON)?;
+            let body: NamespacedBody<'a> = decode(bytes)?;
             Self {
                 org_id: scope.org_id,
                 app_id: scope.app_id,
@@ -97,7 +97,7 @@ impl<'a> LoginBody<'a> {
                 password: body.password,
             }
         } else {
-            serde_json::from_slice(bytes).map_err(|_| ApiError::INVALID_JSON)?
+            decode(bytes)?
         };
         // PostgreSQL text cannot hold NUL; refuse here instead of failing in SQL.
         (!body.identity_kind.contains('\0') && !body.identity.contains('\0'))

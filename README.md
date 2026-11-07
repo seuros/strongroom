@@ -299,6 +299,11 @@ an unlisted proxy shares the proxy's login budget. Only the rightmost
 | `idle_in_transaction_timeout_seconds` | `60` | Open transaction with no statement running |
 | `acquire_timeout_seconds` | `3` | Wait for a pooled connection before answering `503` |
 
+Five unreachable-database failures (pool timeout, closed pool, I/O or TLS)
+within 10 seconds open a circuit: every request then answers `503` with
+`Retry-After` at once, without touching the pool, until a probe 5 seconds later
+succeeds.
+
 Each bound must be at least one second: zero is Postgres' "no limit". Schema
 migrations use their own maintenance bounds instead (unbounded statements, a
 30-second wait for another migrator, and at most 3 seconds for each table lock,
@@ -363,14 +368,15 @@ No `Domain` attribute is ever sent.
 ### `[login_limits]`
 
 Every login takes, in order: a body-reader slot, the client's budget (IPv6 by
-/64), the global budget, a body read (16 KiB within 2 seconds), a work slot and
-the identity's budget. Nothing queues: a full slot answers `503`, an exhausted
+/64), the global budget, a body read (16 KiB within 2 seconds), a work slot, its
+org's share of the work slots and the identity's budget. Nothing queues: a full slot answers `503`, an exhausted
 budget `429`, both with `Retry-After`. All values are integers from 1 to 65535.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `max_body_readers` | `64` | Logins still receiving their bodies |
 | `max_in_flight` | `4` | Logins doing database and hash work |
+| `org_max_in_flight` | half of `max_in_flight`, rounded up | Of those, at most this many for one org (orgs hash onto 64 lanes; orgs sharing a lane share its slots) |
 | `client_attempts` / `client_period_seconds` / `client_burst` | `1` / `1` / `10` | Per-client rate and burst |
 | `client_keys_per_shard` | `1024` | 16 shards of tracked clients |
 | `global_attempts` / `global_period_seconds` / `global_burst` | `20` / `1` / `40` | Router-wide breaker |
@@ -589,7 +595,7 @@ passwords, keys or tokens.
 | --- | --- | --- |
 | `GET` | `/admin/live` | `200` while the process serves |
 | `GET` | `/admin/ready`, `/admin/health` | `200` when the database answers at the expected schema version, else `503` |
-| `GET` | `/admin/metrics` | Prometheus text: `strongroom_login_total{outcome}`, `strongroom_registration_total{outcome}`, `strongroom_verification_issue_total{outcome}`, `strongroom_registration_cancel_total{outcome}`, `strongroom_verify_total{outcome}`, `strongroom_recovery_issue_total{outcome}`, `strongroom_recovery_total{outcome}`, `strongroom_password_change_total{outcome}`, `strongroom_account_control_total{outcome}`, `strongroom_import_total{outcome}`, `strongroom_session_busy_total`, `strongroom_rotations_rate_limited_total`, `strongroom_rotations_throttled_total`, `strongroom_connections_refused_total`, `strongroom_request_timeouts_total` |
+| `GET` | `/admin/metrics` | Prometheus text: `strongroom_login_total{outcome}`, `strongroom_registration_total{outcome}`, `strongroom_verification_issue_total{outcome}`, `strongroom_registration_cancel_total{outcome}`, `strongroom_verify_total{outcome}`, `strongroom_recovery_issue_total{outcome}`, `strongroom_recovery_total{outcome}`, `strongroom_password_change_total{outcome}`, `strongroom_account_control_total{outcome}`, `strongroom_import_total{outcome}`, `strongroom_session_busy_total`, `strongroom_rotations_rate_limited_total`, `strongroom_rotations_throttled_total`, `strongroom_connections_refused_total`, `strongroom_request_timeouts_total`, `strongroom_db_breaker_refusals_total`, `strongroom_db_breaker_open` |
 
 ## Registration
 

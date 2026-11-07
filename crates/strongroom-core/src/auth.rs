@@ -14,3 +14,22 @@ mod secret;
 pub mod service_key;
 pub mod session;
 pub mod verification;
+
+use sha2::{Digest, Sha256};
+use sqlx::error::DatabaseError;
+
+fn hash_fields<'a>(hash: &mut Sha256, fields: impl IntoIterator<Item = &'a str>) {
+    for field in fields {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+}
+
+/// The exact-value constraint or the canonical email index.
+fn identity_taken(db: &dyn DatabaseError) -> bool {
+    db.code().as_deref() == Some("23505")
+        && matches!(
+            db.constraint(),
+            Some("identities_unique_value" | "identities_email_canonical_idx")
+        )
+}

@@ -17,6 +17,7 @@ use strongroom_core::auth::recovery::{Recover, RecoveryToken, complete_recovery}
 use super::accounts::Account;
 use super::audit::shown;
 use super::client::Client;
+use super::decode;
 use super::response::{ApiError, json};
 use super::{PublicState, read_body};
 use crate::metrics::{Outcome as _, RecoveryOutcome};
@@ -65,14 +66,13 @@ async fn decide(
 ) -> Result<Recover, ApiError> {
     state.recovery.admit(client.key())?;
     let bytes = read_body(req).await?;
-    let body: RecoveryBody<'_> =
-        serde_json::from_slice(&bytes).map_err(|_| ApiError::INVALID_JSON)?;
+    let body: RecoveryBody<'_> = decode(&bytes)?;
     // A malformed token is an invalid one: no database or hash work.
     let (Ok(token), Some(scope)) = (body.token.parse::<RecoveryToken>(), account.scope) else {
         return Ok(Recover::Invalid);
     };
     let _worker = state.recovery.work()?;
-    Ok(complete_recovery(&state.pool, scope, &token, &body.password, &state.passwords).await?)
+    state.db.run(|db| complete_recovery(db, scope, &token, &body.password, &state.passwords)).await
 }
 
 const fn outcome(decision: &Result<Recover, ApiError>) -> RecoveryOutcome {
@@ -84,7 +84,7 @@ const fn outcome(decision: &Result<Recover, ApiError>) -> RecoveryOutcome {
         Err(ApiError::Throttled(..)) => RecoveryOutcome::Throttled,
         Err(ApiError::Rejected(..)) => RecoveryOutcome::Malformed,
         Err(ApiError::Saturated | ApiError::Busy) => RecoveryOutcome::Busy,
-        Err(ApiError::Overloaded(_)) => RecoveryOutcome::Unavailable,
+        Err(ApiError::Overloaded(_) | ApiError::DbDown(_)) => RecoveryOutcome::Unavailable,
         Err(_) => RecoveryOutcome::Error,
     }
 }

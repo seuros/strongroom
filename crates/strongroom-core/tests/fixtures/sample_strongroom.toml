@@ -68,6 +68,7 @@ session_keys_per_shard = 1024
 # must fit in 16 x identity_keys_per_shard.
 [login_limits]
 max_in_flight = 4
+# org_max_in_flight = 2     # default: half of max_in_flight, rounded up
 max_body_readers = 64
 client_attempts = 1
 client_period_seconds = 1

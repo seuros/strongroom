@@ -19,6 +19,7 @@ use strongroom_core::auth::session::load_session_in_scope;
 use super::accounts::Account;
 use super::audit::shown;
 use super::client::Client;
+use super::decode;
 use super::response::{ApiError, json};
 use super::{MeResponse, PublicState, read_body};
 use crate::metrics::{Outcome as _, PasswordChangeOutcome};
@@ -62,9 +63,8 @@ async fn decide(
     let scope = account.scope.ok_or(ApiError::INVALID_SESSION)?;
     state.password_change.admit()?;
     let bytes = read_body(req).await?;
-    let body: ChangeBody<'_> =
-        serde_json::from_slice(&bytes).map_err(|_| ApiError::INVALID_JSON)?;
-    let session = load_session_in_scope(&state.pool, &token, scope).await?;
+    let body: ChangeBody<'_> = decode(&bytes)?;
+    let session = state.db.run(|db| load_session_in_scope(db, &token, scope)).await?;
     session.identity_verified.ok_or(ApiError::IDENTITY_UNVERIFIED)?;
     // A refused new password spends no budget and verifies nothing: it can
     // never confirm a guess of the current one.
@@ -74,9 +74,10 @@ async fn decide(
         current_password: &body.current_password,
         new_password: &body.new_password,
     };
-    let issued =
-        change_password(&state.pool, scope, &token, change, state.sessions, &state.passwords)
-            .await?;
+    let issued = state
+        .db
+        .run(|db| change_password(db, scope, &token, change, state.sessions, &state.passwords))
+        .await?;
     let cookie = account.cookie.issue(&issued.token, issued.session.expires_at)?;
     Ok(json(StatusCode::OK, MeResponse::from(&issued.session), Some(cookie)))
 }
@@ -93,7 +94,7 @@ const fn outcome(result: &Result<Response, ApiError>) -> PasswordChangeOutcome {
         Err(ApiError::Rejected(..)) => PasswordChangeOutcome::Malformed,
         Err(ApiError::Throttled(..)) => PasswordChangeOutcome::Throttled,
         Err(ApiError::Saturated | ApiError::Busy) => PasswordChangeOutcome::Busy,
-        Err(ApiError::Overloaded(_)) => PasswordChangeOutcome::Unavailable,
+        Err(ApiError::Overloaded(_) | ApiError::DbDown(_)) => PasswordChangeOutcome::Unavailable,
         Err(_) => PasswordChangeOutcome::Error,
     }
 }

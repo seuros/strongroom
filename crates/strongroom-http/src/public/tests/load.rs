@@ -3,6 +3,7 @@
 
 use super::*;
 use sqlx::Connection as _;
+use sqlx::PgPool;
 use sqlx::postgres::PgConnection;
 use std::time::Instant;
 use tokio::task::JoinSet;
@@ -300,8 +301,7 @@ async fn burst(
 ) {
     set_hash(pool, hash).await;
     let before = snapshot(pool).await;
-    let state = Arc::new(PublicState::new(pool.clone(), config).expect("state"));
-    let server = Server::start(Arc::clone(&state), config).await;
+    let (state, server) = Server::fresh(pool, config).await;
     let memory = Memory::start(Arc::clone(&state));
     let start = Instant::now();
     let barrier = Arc::new(tokio::sync::Barrier::new(CLIENTS));
@@ -331,8 +331,7 @@ async fn paced(
 ) {
     set_hash(pool, hash).await;
     let before = snapshot(pool).await;
-    let state = Arc::new(PublicState::new(pool.clone(), config).expect("state"));
-    let server = Server::start(Arc::clone(&state), config).await;
+    let (state, server) = Server::fresh(pool, config).await;
     let memory = Memory::start(Arc::clone(&state));
     let start = Instant::now();
     let mut clients = JoinSet::new();
@@ -417,8 +416,7 @@ async fn early_refusals(config: &Config, pool: &PgPool) {
 async fn slow_disconnects(config: &Config, pool: &PgPool) {
     let slots = usize::from(config.login_limits.max_body_readers.get());
     for round in 0..3 {
-        let state = Arc::new(PublicState::new(pool.clone(), config).expect("state"));
-        let server = Server::start(Arc::clone(&state), config).await;
+        let (state, server) = Server::fresh(pool, config).await;
         let mut clients = Vec::new();
         for index in 0..slots {
             clients.push(write_request(server.addr, "{", MAX_BODY_BYTES, index).await);

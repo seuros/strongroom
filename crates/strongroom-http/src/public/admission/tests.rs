@@ -2,7 +2,7 @@ use super::*;
 use std::assert_matches;
 
 #[test]
-fn default_budgets_separate_clients_under_a_high_global_breaker() {
+fn default_budgets_separate_clients_under_a_high_global_budget() {
     let admission = LoginAdmission::new(LoginLimits::default());
     assert_eq!(admission.workers.available_permits(), 4);
     assert_eq!(admission.readers.available_permits(), 64);
@@ -44,4 +44,22 @@ fn a_full_reader_pool_refuses_without_charging_budgets() {
         "client budget spent by the admitted attempt"
     );
     assert_eq!(admission.readers.available_permits(), 1, "refusals release their slot");
+}
+
+#[test]
+fn one_org_cannot_take_every_login_slot() {
+    let admission = LoginAdmission::new(LoginLimits::default());
+    let orgs = &admission.orgs;
+    let lane = |org: Uuid| KeyedFair::<ORG_LANES>::lane(orgs.seed.hash_one(org));
+    let loud = Uuid::from_u128(1);
+    let quiet = (2..=u128::from(u16::MAX))
+        .map(Uuid::from_u128)
+        .find(|org| lane(*org) != lane(loud))
+        .expect("org");
+    let held = [orgs.admit(loud), orgs.admit(loud)];
+    assert!(held.iter().all(Option::is_some), "half of four slots");
+    assert!(orgs.admit(loud).is_none());
+    assert!(orgs.admit(quiet).is_some());
+    drop(held);
+    assert!(orgs.admit(loud).is_some(), "slots return on drop");
 }

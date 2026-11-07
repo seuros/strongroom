@@ -1,4 +1,5 @@
 use super::*;
+use sqlx::PgPool;
 use std::assert_matches;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,6 +40,7 @@ fn admission_state() -> PublicState {
         let n = |value: u16| value.try_into().expect("nonzero");
         config.login_limits = LoginLimits {
             max_in_flight: n(1),
+            org_max_in_flight: None,
             max_body_readers: n(8),
             client_attempts: n(1),
             client_period_seconds: n(1),

@@ -118,7 +118,7 @@ pub async fn run_public(boot: Boot) -> anyhow::Result<()> {
         .server
         .service_listen
         .map(|addr| {
-            ServiceState::new(pool.clone(), &config, &service_keys, state.metrics())
+            ServiceState::new(state.db(), &config, &service_keys, state.metrics())
                 .map(|s| (addr, s))
         })
         .transpose()?;

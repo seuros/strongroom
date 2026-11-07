@@ -104,7 +104,7 @@ pub(super) async fn mint(
     let body: TokenBody = serde_json::from_slice(&bytes).map_err(|_| ApiError::INVALID_JSON)?;
     let (audience_name, audience) =
         tokens.audience(account.name(), &body.audience).ok_or(ApiError::UNKNOWN_AUDIENCE)?;
-    let session = load_session_in_scope(&state.pool, &session_token, scope).await?;
+    let session = state.db.run(|db| load_session_in_scope(db, &session_token, scope)).await?;
     let now = Timestamp::now();
     session.is_valid_at(now).ok_or(ApiError::INVALID_SESSION)?;
     let request = MintRequest {

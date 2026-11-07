@@ -13,6 +13,8 @@ categories = ["authentication", "web-programming::http-server"]
 
 [dependencies]
 strongroom-core.workspace = true
+breaker-machines.workspace = true
+fair-machines.workspace = true
 jiff.workspace = true
 probabilistic-machines.workspace = true
 rama = { workspace = true, features = ["net", "tcp"] }

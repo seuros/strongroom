@@ -10,11 +10,7 @@ use std::num::NonZeroU16;
 
 use serde::Deserialize;
 
-use super::{ConfigError, invalid};
-
-const fn n(value: u16) -> NonZeroU16 {
-    NonZeroU16::new(value).expect("nonzero default")
-}
+use super::{ConfigError, invalid, n};
 
 /// Per-public-router login admission. Defaults favor mixed legacy workloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -22,6 +18,8 @@ const fn n(value: u16) -> NonZeroU16 {
 pub struct LoginLimits {
     /// Logins doing database and password-hash work at once (after the body).
     pub max_in_flight: NonZeroU16,
+    /// Of those, at most this many for one org. Default: half, rounded up.
+    pub org_max_in_flight: Option<NonZeroU16>,
     /// Logins still receiving their (small, time-bounded) bodies.
     pub max_body_readers: NonZeroU16,
     /// Sustained attempts per period for one client address (IPv6: its /64).
@@ -45,6 +43,7 @@ impl Default for LoginLimits {
     fn default() -> Self {
         Self {
             max_in_flight: n(4),
+            org_max_in_flight: None,
             max_body_readers: n(64),
             client_attempts: n(1),
             client_period_seconds: n(1),
@@ -369,85 +368,134 @@ const SESSION_STORE: &str = "4 x (global_burst + global rate x session_period_se
 const USER_STORE: &str = "4 x (global_burst + global rate x user_period_seconds) must not \
                           exceed 16 x user_keys_per_shard";
 
+/// `attempts` per `period` seconds sustained, bursting to `burst`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    pub attempts: NonZeroU16,
+    pub period: NonZeroU16,
+    pub burst: NonZeroU16,
+}
+
+/// A [`Rate`] per key, over at most `keys_per_shard` keys in each of 16 shards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyedRate {
+    pub rate: Rate,
+    pub keys_per_shard: NonZeroU16,
+}
+
+const ONE: NonZeroU16 = NonZeroU16::MIN;
+
 /// [`store_fits`] for `table`, refused with `rule` naming its keyed store.
 ///
-/// A client store is charged before the breaker, so one client's junk never
-/// spends what other clients need: the rule sizes it for the clients the
-/// breaker admits, while a spray of distinct addresses can still fill it and
-/// refuse new clients until their keys age out.
+/// A client store is charged before the global budget, so one client's junk
+/// never spends what other clients need: the rule sizes it for the clients the
+/// global budget admits, while a spray of distinct addresses can still fill it
+/// and refuse new clients until their keys age out.
 fn keyed(
     table: &'static str,
     rule: &'static str,
-    global: [NonZeroU16; 3],
-    key_period: NonZeroU16,
-    keys_per_shard: NonZeroU16,
+    global: Rate,
+    key: KeyedRate,
 ) -> Result<(), ConfigError> {
-    store_fits(global, key_period, keys_per_shard).ok_or(invalid(table, rule))
+    let global = [global.burst, global.attempts, global.period];
+    store_fits(global, key.rate.period, key.keys_per_shard).ok_or(invalid(table, rule))
 }
+
+macro_rules! keyed_rate {
+    ($self:ident, $attempts:expr, $period:ident, $burst:ident, $keys:ident) => {
+        KeyedRate {
+            rate: Rate { attempts: $attempts, period: $self.$period, burst: $self.$burst },
+            keys_per_shard: $self.$keys,
+        }
+    };
+}
+
+macro_rules! budget_accessor {
+    (clients) => {
+        #[must_use]
+        pub const fn clients(&self) -> KeyedRate {
+            keyed_rate!(
+                self,
+                self.client_attempts,
+                client_period_seconds,
+                client_burst,
+                client_keys_per_shard
+            )
+        }
+    };
+    (identities) => {
+        #[must_use]
+        pub const fn identities(&self) -> KeyedRate {
+            keyed_rate!(self, ONE, identity_period_seconds, identity_burst, identity_keys_per_shard)
+        }
+    };
+    (users) => {
+        #[must_use]
+        pub const fn users(&self) -> KeyedRate {
+            keyed_rate!(self, ONE, user_period_seconds, user_burst, user_keys_per_shard)
+        }
+    };
+    (sessions) => {
+        #[must_use]
+        pub const fn sessions(&self) -> KeyedRate {
+            keyed_rate!(self, ONE, session_period_seconds, session_burst, session_keys_per_shard)
+        }
+    };
+}
+
+macro_rules! global_rate {
+    ($($ty:ident),*) => {$(
+        impl $ty {
+            #[must_use]
+            pub const fn global(&self) -> Rate {
+                Rate {
+                    attempts: self.global_attempts,
+                    period: self.global_period_seconds,
+                    burst: self.global_burst,
+                }
+            }
+        }
+    )*};
+}
+
+macro_rules! keyed_budgets {
+    ($($ty:ident $table:literal [$($key:ident $(: $rule:ident)?),+];)*) => {
+        global_rate!($($ty),*);
+        $(impl $ty {
+            $(budget_accessor!($key);)+
+
+            pub(super) fn validate(&self) -> Result<(), ConfigError> {
+                $($(keyed($table, $rule, self.global(), self.$key())?;)?)+
+                Ok(())
+            }
+        })*
+    };
+}
+
+keyed_budgets! {
+    LoginLimits "login_limits" [clients, identities: IDENTITY_STORE];
+    RotationLimits "rotation_limits" [clients: CLIENT_STORE, sessions: SESSION_STORE];
+    RegistrationLimits "registration_limits" [identities: IDENTITY_STORE];
+    VerificationIssueLimits "verification_issue_limits" [users: USER_STORE];
+    VerifyLimits "verify_limits" [clients: CLIENT_STORE];
+    RecoveryIssueLimits "recovery_issue_limits" [identities: IDENTITY_STORE];
+    RecoveryLimits "recovery_limits" [clients: CLIENT_STORE];
+    PasswordChangeLimits "password_change_limits" [users: USER_STORE];
+}
+
+global_rate!(RegistrationCancelLimits, EventFeedLimits, AccountControlLimits, ImportLimits);
 
 impl LoginLimits {
-    pub(super) fn validate(&self) -> Result<(), ConfigError> {
-        let global = [self.global_burst, self.global_attempts, self.global_period_seconds];
-        let (period, keys) = (self.identity_period_seconds, self.identity_keys_per_shard);
-        keyed("login_limits", IDENTITY_STORE, global, period, keys)
+    #[must_use]
+    pub fn org_slots(&self) -> NonZeroU16 {
+        self.org_max_in_flight.unwrap_or_else(|| self.max_in_flight.div_ceil(n(2)))
     }
-}
 
-impl RegistrationLimits {
-    pub(super) fn validate(&self) -> Result<(), ConfigError> {
-        let global = [self.global_burst, self.global_attempts, self.global_period_seconds];
-        let (period, keys) = (self.identity_period_seconds, self.identity_keys_per_shard);
-        keyed("registration_limits", IDENTITY_STORE, global, period, keys)
-    }
-}
-
-impl VerificationIssueLimits {
-    pub(super) fn validate(&self) -> Result<(), ConfigError> {
-        let global = [self.global_burst, self.global_attempts, self.global_period_seconds];
-        let (period, keys) = (self.user_period_seconds, self.user_keys_per_shard);
-        keyed("verification_issue_limits", USER_STORE, global, period, keys)
-    }
-}
-
-impl RecoveryIssueLimits {
-    pub(super) fn validate(&self) -> Result<(), ConfigError> {
-        let global = [self.global_burst, self.global_attempts, self.global_period_seconds];
-        let (period, keys) = (self.identity_period_seconds, self.identity_keys_per_shard);
-        keyed("recovery_issue_limits", IDENTITY_STORE, global, period, keys)
-    }
-}
-
-impl VerifyLimits {
-    pub(super) fn validate(&self) -> Result<(), ConfigError> {
-        let global = [self.global_burst, self.global_attempts, self.global_period_seconds];
-        let (period, keys) = (self.client_period_seconds, self.client_keys_per_shard);
-        keyed("verify_limits", CLIENT_STORE, global, period, keys)
-    }
-}
-
-impl RecoveryLimits {
-    pub(super) fn validate(&self) -> Result<(), ConfigError> {
-        let global = [self.global_burst, self.global_attempts, self.global_period_seconds];
-        let (period, keys) = (self.client_period_seconds, self.client_keys_per_shard);
-        keyed("recovery_limits", CLIENT_STORE, global, period, keys)
-    }
-}
-
-impl RotationLimits {
-    pub(super) fn validate(&self) -> Result<(), ConfigError> {
-        let global = [self.global_burst, self.global_attempts, self.global_period_seconds];
-        let (period, keys) = (self.client_period_seconds, self.client_keys_per_shard);
-        keyed("rotation_limits", CLIENT_STORE, global, period, keys)?;
-        let (period, keys) = (self.session_period_seconds, self.session_keys_per_shard);
-        keyed("rotation_limits", SESSION_STORE, global, period, keys)
-    }
-}
-
-impl PasswordChangeLimits {
-    pub(super) fn validate(&self) -> Result<(), ConfigError> {
-        let global = [self.global_burst, self.global_attempts, self.global_period_seconds];
-        let (period, keys) = (self.user_period_seconds, self.user_keys_per_shard);
-        keyed("password_change_limits", USER_STORE, global, period, keys)
+    pub(super) fn validate_slots(&self) -> Result<(), ConfigError> {
+        (self.org_slots() <= self.max_in_flight).ok_or(invalid(
+            "login_limits.org_max_in_flight",
+            "must not exceed login_limits.max_in_flight",
+        ))
     }
 }
 

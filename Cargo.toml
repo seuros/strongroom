@@ -18,6 +18,8 @@ anyhow = "1.0.104"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "getrandom", "password-hash", "zeroize"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
 bcrypt = "0.19.3"
+breaker-machines = { version = "0.24.0", default-features = false, features = ["async"] }
+fair-machines = "0.3.0"
 getrandom = "0.4.3"
 jiff = { version = "0.2.39", features = ["serde"] }
 jiff-sqlx = { version = "0.2.1", features = ["postgres"] }

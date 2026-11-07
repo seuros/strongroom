@@ -249,10 +249,7 @@ fn plausible_email(address: &str) -> bool {
 fn request_digest(kind: &str, identity: &str) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"strongroom:registration:request:v1:");
-    for value in [kind, identity] {
-        hash.update((value.len() as u64).to_be_bytes());
-        hash.update(value.as_bytes());
-    }
+    super::hash_fields(&mut hash, [kind, identity]);
     hash.finalize().into()
 }
 
@@ -273,15 +270,7 @@ fn classify(error: sqlx::Error) -> RegistrationError {
         match db.code().as_deref() {
             Some("P1001") => return RegistrationError::InvalidScope,
             Some("P1005") => return RegistrationError::BindingConflict,
-            // Either the exact-value constraint or the canonical email index.
-            Some("23505")
-                if matches!(
-                    db.constraint(),
-                    Some("identities_unique_value" | "identities_email_canonical_idx")
-                ) =>
-            {
-                return RegistrationError::IdentityTaken;
-            }
+            _ if super::identity_taken(db) => return RegistrationError::IdentityTaken,
             _ => {}
         }
     }

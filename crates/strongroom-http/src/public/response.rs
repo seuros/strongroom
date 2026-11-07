@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use rama::http::header::{self, InvalidHeaderValue};
 use rama::http::service::web::response::{IntoResponse, Json};
-use rama::http::{HeaderValue, Response, StatusCode};
+use rama::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use strongroom_core::auth::account_control::AccountControlError;
+use strongroom_core::auth::events::FeedError;
 use strongroom_core::auth::password_change::PasswordChangeError;
 use strongroom_core::auth::provision::ProvisionError;
 use strongroom_core::auth::recovery::RecoveryError;
@@ -50,6 +51,8 @@ pub enum ApiError {
     Core(Error),
     /// A database wait hit its deadline (pool, lock or statement): retryable 503.
     Overloaded(Error),
+    /// The database circuit is open: refused before any database work.
+    DbDown(Duration),
     /// A `Set-Cookie` value could not be encoded.
     Header(InvalidHeaderValue),
 }
@@ -89,6 +92,16 @@ impl From<AccountControlError> for ApiError {
     }
 }
 
+impl From<FeedError> for ApiError {
+    fn from(err: FeedError) -> Self {
+        match err {
+            // Restored, failed over or copied: the consumer must start over.
+            FeedError::CursorAhead => Self::Conflict("cursor_ahead"),
+            FeedError::Core(core) => core.into(),
+        }
+    }
+}
+
 impl From<ProvisionError> for ApiError {
     fn from(err: ProvisionError) -> Self {
         match err {
@@ -97,9 +110,7 @@ impl From<ProvisionError> for ApiError {
             ProvisionError::BindingConflict => Self::Conflict("binding_conflict"),
             ProvisionError::IdentityConflict => Self::Conflict("identity_taken"),
             // The namespace's org/app binding is wrong: a deployment error.
-            ProvisionError::InvalidScope => Self::Core(Error::Db(sqlx::Error::Protocol(
-                "the namespace's app does not belong to its org".into(),
-            ))),
+            ProvisionError::InvalidScope => Self::invalid_scope(),
             ProvisionError::Database(db) => Error::Db(db).into(),
         }
     }
@@ -149,9 +160,7 @@ impl From<RegistrationError> for ApiError {
             RegistrationError::BindingConflict => Self::Conflict("binding_conflict"),
             RegistrationError::IdentityTaken => Self::Conflict("identity_taken"),
             // The namespace's org/app binding is wrong: a deployment error.
-            RegistrationError::InvalidScope => Self::Core(Error::Db(sqlx::Error::Protocol(
-                "the namespace's app does not belong to its org".into(),
-            ))),
+            RegistrationError::InvalidScope => Self::invalid_scope(),
             RegistrationError::NotFound => Self::NOT_FOUND,
             RegistrationError::AlreadyVerified => Self::Conflict("already_verified"),
             RegistrationError::IdentityDisabled => Self::Conflict("identity_disabled"),
@@ -169,6 +178,29 @@ impl From<Error> for ApiError {
             other => Self::Core(other),
         }
     }
+}
+
+impl ApiError {
+    fn invalid_scope() -> Self {
+        Self::Core(Error::Db(sqlx::Error::Protocol(
+            "the namespace's app does not belong to its org".into(),
+        )))
+    }
+
+    pub(crate) const fn is_outage(&self) -> bool {
+        matches!(self, Self::Core(Error::Db(db)) | Self::Overloaded(Error::Db(db)) if unreachable(db))
+    }
+}
+
+const fn unreachable(err: &sqlx::Error) -> bool {
+    matches!(
+        err,
+        sqlx::Error::PoolTimedOut
+            | sqlx::Error::PoolClosed
+            | sqlx::Error::Io(_)
+            | sqlx::Error::Tls(_)
+            | sqlx::Error::WorkerCrashed
+    )
 }
 
 /// Pool exhaustion, `lock_not_available` (55P03) or `query_canceled` (57014).
@@ -227,6 +259,7 @@ impl IntoResponse for ApiError {
                 );
                 retryable(StatusCode::SERVICE_UNAVAILABLE, "server busy", Duration::from_secs(1))
             }
+            Self::DbDown(delay) => retryable(StatusCode::SERVICE_UNAVAILABLE, "server busy", delay),
             Self::Header(err) => internal(&err),
         }
     }
@@ -242,10 +275,13 @@ fn internal(err: &(dyn StdError + 'static)) -> Response {
 pub fn json(status: StatusCode, body: impl Serialize, cookie: Option<HeaderValue>) -> Response {
     let mut response =
         (status, cookie.map(|value| [(header::SET_COOKIE, value)]), Json(body)).into_response();
-    let headers = response.headers_mut();
+    private(response.headers_mut());
+    response
+}
+
+pub fn private(headers: &mut HeaderMap) {
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    response
 }
 
 fn error(status: StatusCode, message: impl fmt::Display) -> Response {

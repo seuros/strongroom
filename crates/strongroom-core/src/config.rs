@@ -24,9 +24,9 @@ pub use accounts::{
 };
 pub use browser::{BrowserConfig, BrowserOrigin};
 pub use limits::{
-    AccountControlLimits, EventFeedLimits, ImportLimits, LoginLimits, PasswordChangeLimits,
-    RecoveryIssueLimits, RecoveryLimits, RegistrationCancelLimits, RegistrationLimits,
-    RotationLimits, VerificationIssueLimits, VerifyLimits,
+    AccountControlLimits, EventFeedLimits, ImportLimits, KeyedRate, LoginLimits,
+    PasswordChangeLimits, Rate, RecoveryIssueLimits, RecoveryLimits, RegistrationCancelLimits,
+    RegistrationLimits, RotationLimits, VerificationIssueLimits, VerifyLimits,
 };
 pub use network::TrustedProxy;
 pub use passwords::{PasswordPolicy, PasswordRefusal};
@@ -120,16 +120,18 @@ pub struct ServerConfig {
     pub shutdown_grace_seconds: NonZeroU16,
 }
 
+const fn n(value: u16) -> NonZeroU16 {
+    NonZeroU16::new(value).expect("nonzero default")
+}
+
 mod defaults {
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::num::NonZeroU16;
 
+    use super::n;
+
     pub const fn admin_listen() -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8081))
-    }
-
-    const fn n(value: u16) -> NonZeroU16 {
-        NonZeroU16::new(value).expect("nonzero default")
     }
 
     pub const fn max_connections() -> NonZeroU16 {
@@ -478,6 +480,7 @@ impl Config {
     /// Returns [`ConfigError::Invalid`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.server.validate()?;
+        self.login_limits.validate_slots()?;
         self.login_limits.validate()?;
         self.registration_limits.validate()?;
         self.verification_issue_limits.validate()?;

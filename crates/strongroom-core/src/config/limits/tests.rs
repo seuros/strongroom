@@ -122,3 +122,18 @@ fn keyed_stores_must_outlast_what_the_global_breaker_admits() {
         }
     }
 }
+
+#[test]
+fn an_org_gets_half_the_login_slots_unless_told_otherwise() {
+    let slots =
+        |settings| parsed("login_limits", settings).map(|c| c.login_limits.org_slots().get());
+    assert_eq!(slots("max_in_flight = 4").expect("default"), 2);
+    assert_eq!(slots("max_in_flight = 5").expect("rounded up"), 3);
+    assert_eq!(slots("max_in_flight = 1").expect("one slot"), 1);
+    assert_eq!(slots("max_in_flight = 4\norg_max_in_flight = 4").expect("whole"), 4);
+    assert_matches!(
+        slots("max_in_flight = 4\norg_max_in_flight = 5"),
+        Err(ConfigError::Invalid { field: "login_limits.org_max_in_flight", .. })
+    );
+    assert!(slots("org_max_in_flight = 0").is_err());
+}
