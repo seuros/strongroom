@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/seuros/strongroom/compare/v0.5.0...v0.6.0) (2026-11-07)
+
+
+### Features
+
+* database circuit breaker and per-org login slots ([254b34f](https://github.com/seuros/strongroom/commit/254b34f7d31f039545eb30dd25252377cb57718c))
+
 ## [0.5.0](https://github.com/seuros/strongroom/compare/v0.4.0...v0.5.0) (2026-11-07)
 
 
