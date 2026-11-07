@@ -1,6 +1,8 @@
-//! Password login, explicit session rotation/logout, read-only `/me`,
-//! self-service password change, and the confirmation of the verification and
-//! recovery links the service API issues.
+//! The public API: password login and the session endpoints.
+//!
+//! Login, explicit rotation and logout, read-only `/me`, self-service password
+//! change, confirmation of the links the service API issues, and audience
+//! tokens with the key set that verifies them.
 
 use std::borrow::Cow;
 use std::convert::Infallible;
@@ -18,6 +20,7 @@ use rama::http::service::web::response::IntoResponse;
 use rama::http::{HeaderValue, Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use strongroom_core::auth::audience_token::TokenKeys;
 use strongroom_core::auth::login::{LoginPolicy, LoginRequest, LoginResult, login_with_password};
 use strongroom_core::auth::session::{
     Rotation, SessionInfo, load_session, revoke_session, rotate_session,
@@ -41,6 +44,7 @@ mod cookie;
 mod password;
 mod recovery;
 pub(crate) mod response;
+mod token;
 mod verify;
 
 use crate::metrics::Metrics;
@@ -53,6 +57,7 @@ use browser::{BrowserPolicy, OriginPermit};
 use client::ClientResolver;
 use cookie::SessionCookie;
 use response::{ApiError, json};
+use token::{KeySet, Tokens};
 
 /// Largest accepted request body; a login payload is a few hundred bytes.
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -83,6 +88,8 @@ pub struct PublicState {
     accounts: Box<[Account]>,
     identity_tags: IdentityTags,
     metrics: Arc<Metrics>,
+    /// Audience tokens and their key set; `None` serves neither route.
+    tokens: Option<Tokens>,
 }
 
 impl PublicState {
@@ -108,7 +115,16 @@ impl PublicState {
             accounts: accounts::configure(config)?,
             identity_tags: IdentityTags::default(),
             metrics: Arc::default(),
+            tokens: None,
         })
+    }
+
+    /// Mints audience tokens with `keys`, as `config.tokens` describes, and
+    /// publishes the key set. Without `[tokens]` this changes nothing.
+    #[must_use]
+    pub fn with_token_keys(mut self, config: &Config, keys: TokenKeys) -> Self {
+        self.tokens = config.tokens.as_ref().map(|tokens| Tokens::new(tokens, keys));
+        self
     }
 
     /// Counters shared with the admin listener's `/admin/metrics`.
@@ -135,6 +151,10 @@ fn shared_router(state: &Arc<PublicState>) -> Router {
             Action::Verify => routes.registers,
             Action::Recover => routes.recovers,
             Action::ChangePassword => routes.scope.is_some(),
+            Action::Token => {
+                routes.scope.is_some()
+                    && state.tokens.as_ref().is_some_and(|tokens| tokens.mints_for(routes.name()))
+            }
             Action::Login | Action::Rotate | Action::Logout | Action::Me => true,
         });
         for action in actions {
@@ -145,14 +165,18 @@ fn shared_router(state: &Arc<PublicState>) -> Router {
                 | Action::Rotate
                 | Action::Verify
                 | Action::Recover
-                | Action::ChangePassword => router.with_post(&path, endpoint.clone()),
+                | Action::ChangePassword
+                | Action::Token => router.with_post(&path, endpoint.clone()),
                 Action::Logout => router.with_delete(&path, endpoint.clone()),
                 Action::Me => router.with_get(&path, endpoint.clone()),
             }
             .with_options(path, endpoint);
         }
     }
-    router
+    match &state.tokens {
+        Some(tokens) => router.with_get(token::JWKS_PATH, KeySet::new(tokens)),
+        None => router,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -167,10 +191,12 @@ enum Action {
     Recover,
     /// Only on named namespaces.
     ChangePassword,
+    /// Only on named namespaces an audience accepts.
+    Token,
 }
 
 impl Action {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Login,
         Self::Logout,
         Self::Rotate,
@@ -178,6 +204,7 @@ impl Action {
         Self::Verify,
         Self::Recover,
         Self::ChangePassword,
+        Self::Token,
     ];
 
     const fn path(self) -> &'static str {
@@ -190,14 +217,18 @@ impl Action {
             Self::Verify => "/verify",
             Self::Recover => "/recovery",
             Self::ChangePassword => "/auth/password",
+            Self::Token => "/token",
         }
     }
 
     const fn method(self) -> &'static str {
         match self {
-            Self::Login | Self::Rotate | Self::Verify | Self::Recover | Self::ChangePassword => {
-                "POST"
-            }
+            Self::Login
+            | Self::Rotate
+            | Self::Verify
+            | Self::Recover
+            | Self::ChangePassword
+            | Self::Token => "POST",
             Self::Logout => "DELETE",
             Self::Me => "GET",
         }
@@ -277,7 +308,7 @@ impl Endpoint {
         // session endpoints share one bound.
         let session_slot = match self.action {
             Action::Login | Action::Verify | Action::Recover | Action::ChangePassword => None,
-            Action::Rotate | Action::Logout | Action::Me => {
+            Action::Rotate | Action::Logout | Action::Me | Action::Token => {
                 if let Ok(slot) = state.session_slots.try_acquire() {
                     Some(slot)
                 } else {
@@ -294,6 +325,7 @@ impl Endpoint {
             Action::Verify => verify::confirm(state, account, audit.client(), req).await,
             Action::Recover => recovery::complete(state, account, audit.client(), req).await,
             Action::ChangePassword => password::change(state, account, audit.client(), req).await,
+            Action::Token => token::mint(state, account, req).await,
         };
         drop(session_slot);
         (Some(permit), result)

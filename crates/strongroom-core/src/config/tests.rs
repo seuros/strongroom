@@ -622,3 +622,103 @@ fn the_daemon_sweeps_only_when_asked_and_within_bounds() {
         }
     }
 }
+
+const TOKEN_ACCOUNTS: &str = r#"
+[accounts.users]
+table = "users"
+org_id = "00000000-0000-7000-8000-000000000001"
+app_id = "00000000-0000-7000-8000-000000000002"
+"#;
+
+const TOKENS: &str = r#"
+[tokens]
+issuer = "https://auth.example.test"
+signing_key_env = "STRONGROOM_TOKEN_SIGNING_KEY"
+
+[tokens.audiences.maps]
+namespaces = ["users"]
+"#;
+
+fn with_tokens(tokens: &str) -> Result<Config, ConfigError> {
+    format!("{VALID}\n{TOKEN_ACCOUNTS}\n{tokens}").parse()
+}
+
+/// RFC 8037 A.1's key as PKCS#8 PEM.
+const TOKEN_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+    MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n\
+    -----END PRIVATE KEY-----";
+
+#[test]
+fn tokens_are_optional_and_validated_against_the_namespaces() {
+    assert!(VALID.parse::<Config>().expect("config").tokens.is_none());
+    let config = with_tokens(TOKENS).expect("tokens config");
+    let tokens = config.tokens.expect("tokens");
+    assert_eq!(tokens.issuer, "https://auth.example.test");
+    assert_eq!(tokens.audiences["maps"].ttl_seconds.as_secs(), 600);
+    assert_eq!(tokens.key_vars().collect::<Vec<_>>(), ["STRONGROOM_TOKEN_SIGNING_KEY"]);
+
+    let cases: &[(&str, &str, &str)] = &[
+        ("https://auth.example.test", "http://auth.example.test", "tokens.issuer"),
+        ("https://auth.example.test", "https://auth.example.test/?a=1", "tokens.issuer"),
+        ("https://auth.example.test", "https://u:p@auth.example.test", "tokens.issuer"),
+        ("https://auth.example.test", "auth.example.test", "tokens.issuer"),
+        ("STRONGROOM_TOKEN_SIGNING_KEY\"", "lower_case\"", "tokens.signing_key_env"),
+        (
+            "signing_key_env = \"STRONGROOM_TOKEN_SIGNING_KEY\"",
+            "signing_key_env = \"STRONGROOM_TOKEN_SIGNING_KEY\"\n\
+             previous_key_env = \"STRONGROOM_TOKEN_SIGNING_KEY\"",
+            "tokens.previous_key_env",
+        ),
+        ("[tokens.audiences.maps]", "[tokens.audiences.Maps]", "tokens.audiences"),
+        ("namespaces = [\"users\"]", "namespaces = []", "tokens.audiences.namespaces"),
+        ("namespaces = [\"users\"]", "namespaces = [\"admin\"]", "tokens.audiences.namespaces"),
+        (
+            "namespaces = [\"users\"]",
+            "namespaces = [\"users\", \"users\"]",
+            "tokens.audiences.namespaces",
+        ),
+    ];
+    for (from, to, field) in cases {
+        let error = with_tokens(&TOKENS.replacen(from, to, 1)).expect_err(to);
+        assert_matches!(error, ConfigError::Invalid { field: found, .. } if found == *field, "{to}");
+    }
+    assert!(
+        with_tokens(&TOKENS.replacen("https://auth.example.test", "http://127.0.0.1:9294", 1))
+            .is_ok()
+    );
+    for ttl in ["59", "3601"] {
+        let doc = format!("{TOKENS}ttl_seconds = {ttl}\n");
+        assert_matches!(with_tokens(&doc), Err(ConfigError::Parse { .. }), "{ttl}");
+    }
+    // Tokens need a named namespace: the unscoped routes cannot mint.
+    let unscoped: Result<Config, _> = format!("{VALID}\n{TOKENS}").parse();
+    assert_matches!(
+        unscoped,
+        Err(ConfigError::Invalid { field: "tokens.audiences.namespaces", .. })
+    );
+}
+
+#[test]
+fn token_keys_come_from_the_environment_and_never_into_errors() {
+    let tokens = with_tokens(TOKENS).expect("config").tokens.expect("tokens");
+    let missing = tokens.keys(|_| None).expect_err("missing key");
+    assert_matches!(&missing, ConfigError::TokenKey { variable, reason: "is not set" } if variable == "STRONGROOM_TOKEN_SIGNING_KEY");
+    let garbage = tokens.keys(|_| Some("secret-not-a-key".into())).expect_err("garbage");
+    assert!(!garbage.to_string().contains("secret-not-a-key"), "{garbage}");
+    let keys = tokens.keys(|_| Some(TOKEN_KEY_PEM.into())).expect("PEM key");
+    assert!(keys.jwks_json().contains("kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k"));
+
+    let rotating = with_tokens(&TOKENS.replacen(
+        "signing_key_env = \"STRONGROOM_TOKEN_SIGNING_KEY\"",
+        "signing_key_env = \"STRONGROOM_TOKEN_SIGNING_KEY\"\nprevious_key_env = \"STRONGROOM_TOKEN_PREVIOUS_KEY\"",
+        1,
+    ))
+    .expect("config")
+    .tokens
+    .expect("tokens");
+    let same = rotating.keys(|_| Some(TOKEN_KEY_PEM.into())).expect_err("same key twice");
+    assert_matches!(
+        same,
+        ConfigError::TokenKey { reason: "holds the same key as `signing_key_env`", .. }
+    );
+}

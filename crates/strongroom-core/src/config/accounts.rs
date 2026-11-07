@@ -104,16 +104,20 @@ impl TryFrom<String> for EnvName {
     type Error = ConfigError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        let bytes = value.as_bytes();
-        (bytes.first().is_some_and(|b| b.is_ascii_uppercase() || *b == b'_')
-            && bytes.len() <= 128
-            && bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'))
-        .ok_or(invalid(
+        is_env_name(&value).ok_or(invalid(
             "accounts.service_key_env",
             "must be an environment variable name: [A-Z_][A-Z0-9_]*, at most 128 bytes",
         ))?;
         Ok(Self(value))
     }
+}
+
+/// `[A-Z_][A-Z0-9_]*`, at most 128 bytes.
+pub(super) fn is_env_name(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.first().is_some_and(|b| b.is_ascii_uppercase() || *b == b'_')
+        && bytes.len() <= 128
+        && bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }
 
 impl EnvName {

@@ -271,6 +271,7 @@ pub struct Metrics {
     sessions_busy: AtomicU64,
     rotations_throttled: AtomicU64,
     rotations_rate_limited: AtomicU64,
+    tokens_issued: AtomicU64,
     connections_refused: AtomicU64,
     request_timeouts: AtomicU64,
     pub(crate) refused_identities: DistinctWindow,
@@ -331,6 +332,10 @@ impl Metrics {
         self.rotations_throttled.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn token_issued(&self) {
+        self.tokens_issued.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn rotation_rate_limited(&self) {
         self.rotations_rate_limited.fetch_add(1, Ordering::Relaxed);
     }
@@ -362,6 +367,11 @@ impl Metrics {
                 "strongroom_session_busy_total",
                 "Session requests refused for lack of a slot.",
                 &self.sessions_busy,
+            ),
+            (
+                "strongroom_audience_tokens_issued_total",
+                "Audience tokens minted from a live session.",
+                &self.tokens_issued,
             ),
             (
                 "strongroom_rotations_throttled_total",

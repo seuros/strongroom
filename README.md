@@ -20,7 +20,8 @@ It is:
   session lookup and self-service password change over HTTP, plus
   self-service registration, email verification links, password recovery links,
   account suspension and session revocation, imports of pre-hashed accounts
-  and an account event feed for the application's server;
+  and an account event feed for the application's server, and short-lived
+  audience tokens that let other services verify a live session offline;
 - `strongroom-admin`, a local operator CLI for schema migrations, retention, importing
   pre-hashed accounts and replacing their password hashes;
 - two gems: `strongroomd`, whose platform gems bundle both binaries, and
@@ -32,7 +33,9 @@ It is not:
 - an identity provider: there is no MFA or social login, and Strongroom sends
   no mail (the application mails the verification and recovery links
   Strongroom issues);
-- an OAuth2 or OpenID Connect server, and it issues no JWTs;
+- an OAuth2 or OpenID Connect server: its only JWTs are
+  [audience tokens](#audience-tokens), minutes-long assertions of a live
+  session, never ID, access-delegation or refresh tokens;
 - an authorization system: roles and permissions stay in your application;
 - a UI.
 
@@ -460,6 +463,33 @@ routes.
 Names match `[a-z][a-z0-9_]*`, at most 32 bytes. Orgs, apps, tables and service
 key variables must all be distinct across namespaces.
 
+### `[tokens]`
+
+Optional. Mints [audience tokens](#audience-tokens) and publishes the key set
+that verifies them. Needs named namespaces.
+
+```toml
+[tokens]
+issuer = "https://auth.example.com"
+signing_key_env = "STRONGROOM_TOKEN_SIGNING_KEY"
+# previous_key_env = "STRONGROOM_TOKEN_PREVIOUS_KEY"
+
+[tokens.audiences.maps]
+namespaces = ["users"]
+ttl_seconds = 600
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `issuer` | required | The `iss` claim: an `https` URI (`http` only on loopback), no query, fragment or credentials, at most 255 bytes. A stable name, not where the daemon listens |
+| `signing_key_env` | required | Environment variable holding the Ed25519 key that signs, as PKCS#8 PEM |
+| `previous_key_env` | none | Environment variable holding the key that signed before the last rotation; only its public half is kept, and published |
+| `audiences.<name>.namespaces` | required | Named namespaces whose sessions may mint for this audience |
+| `audiences.<name>.ttl_seconds` | `600` | Token lifetime, 60 to 3600; a token never outlives its session |
+
+Audience names match `[a-z][a-z0-9._-]*`, at most 64 bytes, at most 16 of
+them. Generate a key with `openssl genpkey -algorithm ed25519`.
+
 ### Environment
 
 | Variable | Used by | Meaning |
@@ -469,6 +499,7 @@ key variables must all be distinct across namespaces.
 | `STRONGROOM_DATABASE_URL_FILE` | both | Reads `database.url` from a file (same permission rules); conflicts with `STRONGROOM_DATABASE_URL` |
 | `STRONGROOM_ADMIN_LISTEN` | `strongroomd` | Overrides `server.admin_listen`; ignored by `strongroom-admin` |
 | each `service_key_env` | `strongroomd` | A namespace's service key, read once at boot and removed from the environment; never needed by `strongroom-admin` |
+| `tokens.signing_key_env`, `tokens.previous_key_env` | `strongroomd` | Token signing keys, read once at boot and removed from the environment |
 | `RUST_LOG` | both | Log filter (default `info`); logs go to stderr |
 
 ## HTTP API
@@ -484,6 +515,8 @@ key variables must all be distinct across namespaces.
 | `POST` | `/accounts/<name>/auth/password` | Changes the session's password and rotates the session onto it (named namespaces only); see [Password change](#password-change) |
 | `POST` | `/accounts/<name>/verify` | Confirms a verification link (registering namespaces only); see [Registration](#registration) |
 | `POST` | `/accounts/<name>/recovery` | Completes a password recovery (namespaces with a service key); see [Password recovery](#password-recovery) |
+| `POST` | `/accounts/<name>/token` | Mints an audience token from the current session (namespaces an audience names); see [Audience tokens](#audience-tokens) |
+| `GET` | `/.well-known/jwks.json` | The key set that verifies audience tokens (when `[tokens]` is configured) |
 
 Each session route also answers `OPTIONS` preflights for allowed origins. With named
 accounts the paths become `/accounts/<name>/auth/login` and so on, the login
@@ -915,6 +948,63 @@ the family. `503` with `Retry-After` answers a change whose own session was
 being rotated or logged out by another request at that very moment; nothing
 changed, retry.
 
+## Audience tokens
+
+Some services need to know who is calling without asking Strongroom on every
+request: a tile server, a websocket gateway. An audience token is a compact
+JWS (`alg: EdDSA`, RFC 8037) asserting that a session was live when it was
+minted, for one named audience. The service verifies it offline against
+`GET /.well-known/jwks.json`.
+
+### `POST /accounts/<name>/token`
+
+```json
+{"audience": "maps"}
+```
+
+Authenticated by the session, cookie or bearer, under the same browser policy
+as the other session mutations (allowed `Origin`, `X-Strongroom-Request: 1`).
+It answers:
+
+```json
+{"token": "eyJ…", "token_type": "Bearer", "audience": "maps", "expires_at": "2026-11-07T12:10:00Z"}
+```
+
+The token's claims:
+
+| Claim | Value |
+| --- | --- |
+| `iss` | `tokens.issuer` |
+| `aud` | the audience |
+| `sub` | the kernel user ID (the `user_id` of `/me`) |
+| `ns` | the namespace |
+| `org`, `app` | the namespace's org and app |
+| `iat`, `nbf` | minting time |
+| `exp` | `iat + ttl_seconds`, or the session's expiry if sooner |
+| `jti` | 128 random bits, base64url |
+| `identity_verified` | as `/me` reports it |
+
+No email, identity, local ID or session secret is included. Tokens are not
+stored: a logged-out, revoked or suspended session mints no more, and tokens
+already issued end at `exp`, which is why lifetimes are minutes.
+
+- `400 unknown audience` for an audience that does not exist or does not
+  accept the namespace, decided before the session is looked up;
+  `401 invalid session` otherwise, as for `/me`.
+- The route exists only in namespaces an audience names, and only when the
+  daemon has keys; without `[tokens]` neither route is served.
+- `strongroom_audience_tokens_issued_total` counts minted tokens.
+
+### `GET /.well-known/jwks.json`
+
+The current key, then the previous one during a rotation, as RFC 8037 JWKs
+(`kty: OKP`, `crv: Ed25519`, `use: sig`, `alg: EdDSA`) whose `kid` is the
+RFC 7638 thumbprint. Public, with `Cache-Control: public, max-age=300`.
+
+To rotate: start the daemon with the new key in `signing_key_env` and the old
+one in `previous_key_env`, wait for verifiers to refetch the key set and for
+the longest `ttl_seconds` to pass, then drop `previous_key_env`.
+
 ## Account control
 
 Every keyed namespace lets the application's server suspend, reinstate and
@@ -1011,7 +1101,7 @@ says nothing about the stored one.
   account's password can keep handing new hashes over with
   `strongroom-admin replace-password` or the service API.
 - MFA. Imports with `mfa_required = true` are refused.
-- OAuth2, OpenID Connect, JWTs, SSO.
+- OAuth2, OpenID Connect, SSO, and JWTs beyond [audience tokens](#audience-tokens).
 - A remote admin API. Orgs and apps are created with SQL; the service API
   imports, registers, suspends and signs out a namespace's accounts, but
   disabling an account or identity for good is done in SQL (which ends its

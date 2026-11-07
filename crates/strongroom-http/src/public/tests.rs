@@ -18,6 +18,7 @@ const CONFIG: &str = include_str!("../../tests/fixtures/config.toml");
 
 mod load;
 mod namespaced;
+mod token;
 
 /// `(method, uri, headers, body, expected status, expected body)`.
 type Case<'a> = (Method, &'a str, Headers<'a>, &'a str, StatusCode, &'a str);

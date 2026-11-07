@@ -2896,6 +2896,7 @@ dependencies = [
  "getrandom 0.4.3",
  "jiff",
  "jiff-sqlx",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2917,11 +2918,13 @@ name = "strongroom-http"
 version = "0.4.0"
 dependencies = [
  "argon2",
+ "base64ct",
  "bcrypt",
  "jiff",
  "probabilistic-machines",
  "rama",
  "rama-http-backend",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.11.1",

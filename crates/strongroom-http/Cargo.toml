@@ -29,8 +29,10 @@ uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 argon2.workspace = true
+base64ct.workspace = true
 bcrypt.workspace = true
 rama = { workspace = true, features = ["tcp"] }
+ring.workspace = true
 tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time", "test-util"] }
 

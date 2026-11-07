@@ -67,6 +67,7 @@ impl ApiError {
     pub const INVALID_SERVICE_KEY: Self =
         Self::Rejected(StatusCode::UNAUTHORIZED, "invalid service key");
     pub const NOT_FOUND: Self = Self::Rejected(StatusCode::NOT_FOUND, "not found");
+    pub const UNKNOWN_AUDIENCE: Self = Self::Rejected(StatusCode::BAD_REQUEST, "unknown audience");
     pub const INVALID_REGISTRATION: Self =
         Self::Rejected(StatusCode::BAD_REQUEST, "invalid registration request");
     pub const INVALID_RECOVERY: Self =

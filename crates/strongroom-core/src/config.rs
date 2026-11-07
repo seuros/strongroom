@@ -17,6 +17,7 @@ mod browser;
 mod limits;
 mod network;
 mod passwords;
+mod tokens;
 pub use accounts::{
     AccountConfig, AccountsConfig, AdapterTable, EnvName, RecoveryTtl, ServiceKeys,
     UnverifiedGrace, VerificationTtl,
@@ -29,6 +30,7 @@ pub use limits::{
 };
 pub use network::TrustedProxy;
 pub use passwords::{PasswordPolicy, PasswordRefusal};
+pub use tokens::{AudienceConfig, TokenTtl, TokensConfig};
 
 /// Complete deployment configuration (`strongroom.toml`).
 #[derive(Debug, Clone, Deserialize)]
@@ -71,6 +73,9 @@ pub struct Config {
     pub accounts: AccountsConfig,
     #[serde(default)]
     pub retention: RetentionConfig,
+    /// Audience tokens; absent means none are minted and no key set is served.
+    #[serde(default)]
+    pub tokens: Option<TokensConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -368,6 +373,9 @@ pub enum ConfigError {
     /// Never carries the key itself, only where it was looked for.
     #[error("invalid service key for `{namespace}` in `{variable}`: {reason}")]
     ServiceKey { namespace: String, variable: String, reason: &'static str },
+    /// Never carries the key itself, only where it was looked for.
+    #[error("invalid token signing key in `{variable}`: {reason}")]
+    TokenKey { variable: String, reason: &'static str },
 }
 
 /// Loading succeeded, but the deployment should be told about these.
@@ -487,6 +495,9 @@ impl Config {
             .ok_or(invalid("cookies.secure", "`false` is only allowed on a loopback listener"))?;
         self.browser.validate()?;
         self.accounts.validate()?;
+        if let Some(tokens) = &self.tokens {
+            tokens.validate(&self.accounts)?;
+        }
         (!self.accounts.uses_service_listener() || self.server.service_listen.is_some()).ok_or(
             invalid("server.service_listen", "must be set when a namespace has `service_key_env`"),
         )

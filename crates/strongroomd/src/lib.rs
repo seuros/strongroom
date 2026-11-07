@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use sqlx::PgPool;
-use strongroom_core::config::{ADMIN_LISTEN_ENV, Config, SchemaName, ServiceKeys};
+use strongroom_core::auth::audience_token::TokenKeys;
+use strongroom_core::config::{ADMIN_LISTEN_ENV, Config, SchemaName, ServiceKeys, TokensConfig};
 use strongroom_core::db::migrations::{self, LATEST_VERSION, MigrationOutcome};
 use strongroom_core::db::pool::{self, Timeouts};
 use strongroom_core::db::prune;
@@ -36,29 +37,36 @@ pub struct Boot {
     cli: cli::Public,
     config: Config,
     service_keys: ServiceKeys,
+    token_keys: Option<TokenKeys>,
 }
 
-/// Sets up logging, loads the config and takes the service keys out of the
-/// environment: only their digests stay in memory, and no thread or child
-/// process can read the variables afterwards.
+/// Sets up logging, loads the config and takes the keys out of the environment.
+///
+/// Only service key digests and parsed signing keys stay in memory, and no
+/// thread or child process can read the variables afterwards.
 ///
 /// Call it from `main` before starting any runtime or thread: it changes the
 /// process environment.
 ///
 /// # Errors
 ///
-/// Fails when tracing, the config or a service key cannot be set up. The
-/// variables are removed even then.
+/// Fails when tracing, the config, a service key or a signing key cannot be
+/// set up. The variables are removed even then.
 pub fn boot_public(cli: cli::Public) -> anyhow::Result<Boot> {
     init_tracing()?;
     let config = load_config(&cli.config, |key| env::var_os(key))?;
     // A missing key must stop the boot before anything connects.
     let service_keys = config.accounts.service_keys(|key| env::var_os(key));
+    let token_keys = config.tokens.as_ref().map(|tokens| tokens.keys(|key| env::var_os(key)));
     for variable in config.accounts.service_key_vars() {
         forget_variable(variable);
     }
+    for variable in config.tokens.iter().flat_map(TokensConfig::key_vars) {
+        forget_variable(variable);
+    }
     let service_keys = service_keys.context("reading service keys")?;
-    Ok(Boot { cli, config, service_keys })
+    let token_keys = token_keys.transpose().context("reading token signing keys")?;
+    Ok(Boot { cli, config, service_keys, token_keys })
 }
 
 /// Removes `variable` from the process environment.
@@ -78,7 +86,7 @@ fn forget_variable(variable: &str) {
 /// Fails when the database, the schema check or a listener cannot be set up,
 /// or when a listener stops with an error.
 pub async fn run_public(boot: Boot) -> anyhow::Result<()> {
-    let Boot { cli, config, service_keys } = boot;
+    let Boot { cli, config, service_keys, token_keys } = boot;
     if config.server.listen.ip().is_loopback() && config.server.trusted_proxies.is_empty() {
         tracing::warn!(
             "loopback listener without server.trusted_proxies: clients behind a local proxy \
@@ -98,6 +106,13 @@ pub async fn run_public(boot: Boot) -> anyhow::Result<()> {
 
     let state = PublicState::new(pool.clone(), &config)
         .context("rendering the session cookie and verification redirects")?;
+    let state = match token_keys {
+        Some(keys) => {
+            tracing::info!("minting audience tokens and serving /.well-known/jwks.json");
+            state.with_token_keys(&config, keys)
+        }
+        None => state,
+    };
     let health = AdminState::new(pool.clone(), config.database.schema.clone(), state.metrics());
     let service = config
         .server

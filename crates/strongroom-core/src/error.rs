@@ -26,6 +26,9 @@ pub enum Error {
     /// OS randomness failed while issuing a recovery link.
     #[error("recovery token generation failed")]
     RecoveryTokenGeneration,
+    /// OS randomness failed while minting an audience token's identifier.
+    #[error("audience token generation failed")]
+    AudienceTokenGeneration,
 }
 
 /// Internal reason an authentication attempt or session lookup was refused.
