@@ -76,7 +76,7 @@ class AdapterTestController < ActionController::Base
     render json: {error: "authentication busy"},
            status: error.is_a?(Strongroom::Busy) ? :service_unavailable : :too_many_requests
   end
-  rescue_from ActionController::InvalidAuthenticityToken do
+  rescue_from Strongroom::Rails::Authentication::MUTATION_REFUSED do
     render json: {error: "csrf required"}, status: :unprocessable_entity
   end
 

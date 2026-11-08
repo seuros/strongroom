@@ -9,6 +9,12 @@ module Strongroom
       extend ActiveSupport::Concern
 
       INTENT_HEADER = "HTTP_X_STRONGROOM_REQUEST"
+      # Rails main deprecates InvalidAuthenticityToken (no longer defined, only proxied) for InvalidCrossOriginRequest.
+      MUTATION_REFUSED = if ::ActionController.const_defined?(:InvalidAuthenticityToken, false)
+        ::ActionController::InvalidAuthenticityToken
+      else
+        ::ActionController::InvalidCrossOriginRequest
+      end
 
       def self.origin(value)
         NetHTTPTransport.endpoint(value)
@@ -93,7 +99,7 @@ module Strongroom
 
       def strongroom_verify_mutation!(verb)
         unless request.request_method == verb.to_s.upcase && strongroom_mutation_intended?
-          raise ::ActionController::InvalidAuthenticityToken, "verified mutation intent required"
+          raise MUTATION_REFUSED, "verified mutation intent required"
         end
       end
 
