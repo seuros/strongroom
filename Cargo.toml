@@ -3,7 +3,7 @@ members = ["crates/strongroom", "crates/strongroom-core", "crates/strongroom-htt
 resolver = "3"
 
 [workspace.package]
-version = "0.6.0" # x-release-please-version
+version = "0.7.0" # x-release-please-version
 edition = "2024"
 rust-version = "1.99"
 license = "BSD-3-Clause"
@@ -12,8 +12,8 @@ homepage = "https://github.com/seuros/strongroom"
 readme = "README.md"
 
 [workspace.dependencies]
-strongroom-core = { path = "crates/strongroom-core", version = "0.6.0" } # x-release-please-version
-strongroom-http = { path = "crates/strongroom-http", version = "0.6.0" } # x-release-please-version
+strongroom-core = { path = "crates/strongroom-core", version = "0.7.0" } # x-release-please-version
+strongroom-http = { path = "crates/strongroom-http", version = "0.7.0" } # x-release-please-version
 anyhow = "1.0.104"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "getrandom", "password-hash", "zeroize"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
