@@ -198,7 +198,9 @@ wildcards. An API-mode app must also provide:
 - HTTPS and a cookie scope that fits the deployment (Secure, SameSite=Lax:
   same-site subdomains work, cross-site frontends do not).
 
-Refusals raise `ActionController::InvalidAuthenticityToken` (422) on both paths.
+Refusals raise `ActionController::InvalidAuthenticityToken` (422) on both paths;
+on Rails versions that deprecate it, `ActionController::InvalidCrossOriginRequest`
+(also 422). `Strongroom::Rails::Authentication::MUTATION_REFUSED` names the one in use.
 The Railtie maps `Strongroom::InvalidRequest` to 400, `Unauthorized` to 401,
 `RateLimited` to 429 and `Busy`/`ProtocolError`/`Unavailable` to 503 for
 controllers that do not `rescue_from` them.
