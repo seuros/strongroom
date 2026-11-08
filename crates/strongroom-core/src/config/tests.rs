@@ -682,10 +682,18 @@ fn tokens_are_optional_and_validated_against_the_namespaces() {
         let error = with_tokens(&TOKENS.replacen(from, to, 1)).expect_err(to);
         assert_matches!(error, ConfigError::Invalid { field: found, .. } if found == *field, "{to}");
     }
-    assert!(
-        with_tokens(&TOKENS.replacen("https://auth.example.test", "http://127.0.0.1:9294", 1))
-            .is_ok()
-    );
+    for issuer in ["http://127.0.0.1:9294", "urn:example:kernel", "tag:example.test,2026:kernel"] {
+        let doc = TOKENS.replacen("https://auth.example.test", issuer, 1);
+        assert_eq!(with_tokens(&doc).expect(issuer).tokens.expect("tokens").issuer, issuer);
+    }
+    for issuer in ["urn:", "URN:example", "urn:with space", ":nothing", "1urn:x"] {
+        let doc = TOKENS.replacen("https://auth.example.test", issuer, 1);
+        assert_matches!(
+            with_tokens(&doc),
+            Err(ConfigError::Invalid { field: "tokens.issuer", .. }),
+            "{issuer}"
+        );
+    }
     for ttl in ["59", "3601"] {
         let doc = format!("{TOKENS}ttl_seconds = {ttl}\n");
         assert_matches!(with_tokens(&doc), Err(ConfigError::Parse { .. }), "{ttl}");

@@ -16,6 +16,10 @@ module Strongroom
              "identity_verified" => :boolean}.freeze
     METADATA = LOGIN.merge("org_id" => :uuid, "app_id" => :uuid).freeze
     SERVICE_KEY_HEADER = "X-Strongroom-Service-Key"
+    AUDIENCE = /\A[a-z][a-z0-9._-]{0,63}\z/
+    COMPACT_JWS = /\A[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\z/
+    AUDIENCE_TOKEN = {"token" => :string, "token_type" => :string, "audience" => :string,
+                      "expires_at" => :timestamp}.freeze
     attr_reader :endpoint, :issuer, :namespace, :org_id, :app_id, :cookie_name, :service_endpoint
 
     def initialize(endpoint:, issuer:, namespace:, org_id:, app_id:, cookie_base: "__Host-strongroom_session",
@@ -118,6 +122,20 @@ module Strongroom
     def logout(token:)
       request(:delete, "auth/logout", token: Token.coerce(token), status: 204)
       nil
+    end
+
+    def audience_token(token:, audience:)
+      raise InvalidRequest, "invalid audience" unless audience.is_a?(String) && audience.match?(AUDIENCE)
+      response = request(:post, "token", token: Token.coerce(token), body: JSON.generate(audience: audience),
+        refusable: true)
+      values = object(response, AUDIENCE_TOKEN)
+      minted = values["token"]
+      unless values["token_type"] == "Bearer" && values["audience"] == audience &&
+          minted.bytesize <= 8192 && minted.match?(COMPACT_JWS)
+        raise ProtocolError, "invalid token response"
+      end
+      raise Unauthorized, "session expired" unless values["expires_at"] > Time.now
+      AudienceToken.new(value: minted, audience: audience, expires_at: values["expires_at"])
     end
 
     def discard(token:)
@@ -361,7 +379,7 @@ module Strongroom
       value.is_a?(String) && value.match?(UUID) && value != "00000000-0000-0000-0000-000000000000"
     end
 
-    def request(method, suffix, token: nil, body: nil, status: 200)
+    def request(method, suffix, token: nil, body: nil, status: 200, refusable: false)
       headers = {"Accept" => "application/json", "Accept-Encoding" => "identity",
                  "Cache-Control" => "no-store", "X-Strongroom-Request" => "1"}
       headers["Content-Type"] = "application/json" if body
@@ -369,6 +387,7 @@ module Strongroom
       response = @transport.call(method, "/accounts/#{namespace}/#{suffix}", headers: headers, body: body)
       bounded!(response)
       case response.status
+      when 400 then raise InvalidRequest, "request refused" if refusable
       when 401 then raise Unauthorized, "authentication failed"
       when 403 then raise ProtocolError, "authentication request refused by service policy"
       when 409 then conflict!(response)

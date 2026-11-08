@@ -70,7 +70,7 @@ impl TryFrom<u16> for TokenTtl {
 impl TokensConfig {
     pub(super) fn validate(&self, accounts: &AccountsConfig) -> Result<(), ConfigError> {
         valid_issuer(&self.issuer)
-            .ok_or(invalid("tokens.issuer", "must be an https URI (http only on loopback) without query or fragment, at most 255 bytes"))?;
+            .ok_or(invalid("tokens.issuer", "must be a URI of at most 255 bytes; a web issuer must be https (http only on loopback), without query, fragment or credentials"))?;
         is_env_name(&self.signing_key_env).ok_or(invalid(
             "tokens.signing_key_env",
             "must be an environment variable name: [A-Z_][A-Z0-9_]*, at most 128 bytes",
@@ -149,9 +149,25 @@ fn valid_audience(name: &str) -> bool {
         && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(b))
 }
 
+/// A URI (`scheme:` then visible ASCII, at most 255 bytes), as the binding
+/// issuer adapters already use. A web issuer must be `https` (`http` only on
+/// loopback), without query, fragment or credentials.
 fn valid_issuer(issuer: &str) -> bool {
-    if issuer.len() > 255 || issuer.trim() != issuer {
+    let Some((scheme, rest)) = issuer.split_once(':') else {
         return false;
+    };
+    let well_formed = issuer.len() <= 255
+        && !rest.is_empty()
+        && scheme.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b))
+        && rest.bytes().all(|b| b.is_ascii_graphic());
+    if !well_formed {
+        return false;
+    }
+    if scheme != "http" && scheme != "https" {
+        return true;
     }
     let Ok(url) = url::Url::parse(issuer) else {
         return false;
@@ -162,8 +178,7 @@ fn valid_issuer(issuer: &str) -> bool {
         Some(url::Host::Ipv6(address)) => address.is_loopback(),
         None => return false,
     };
-    let scheme = url.scheme() == "https" || (url.scheme() == "http" && loopback);
-    scheme
+    (scheme == "https" || loopback)
         && url.query().is_none()
         && url.fragment().is_none()
         && url.username().is_empty()

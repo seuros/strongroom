@@ -51,6 +51,32 @@ module Strongroom
     end
   end
 
+  class AudienceToken
+    attr_reader :audience, :expires_at
+
+    def initialize(value:, audience:, expires_at:)
+      @value, @audience, @expires_at = value.dup.freeze, audience.dup.freeze, expires_at
+      freeze
+    end
+
+    def reveal = @value
+    def inspect = "#<Strongroom::AudienceToken audience=#{audience} expires_at=#{expires_at.iso8601} token=[FILTERED]>"
+    alias to_s inspect
+    def pretty_print(printer) = printer.text(inspect)
+
+    def as_json(*)
+      raise TypeError, "audience tokens must not be serialized"
+    end
+
+    def marshal_dump
+      raise TypeError, "audience tokens must not be serialized"
+    end
+
+    def encode_with(coder)
+      coder.map = {"audience" => audience, "token" => "[FILTERED]"}
+    end
+  end
+
   # A link's secret and its expiry. Put the token in the URL fragment of a link
   # to your own page, which posts it to the kernel; nothing here is safe to log
   # or serialize.

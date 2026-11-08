@@ -222,6 +222,48 @@ class ClientTest < Minitest::Test
       transport.requests.map { |request| request[:path] }
   end
 
+  def audience_reply(**overrides)
+    {"token" => "eyJhbGciOiJFZERTQSJ9.eyJhdWQiOiJtYXBzIn0.c2ln", "token_type" => "Bearer", "audience" => "maps",
+     "expires_at" => (Time.now + 600).utc.iso8601}.merge(overrides)
+  end
+
+  def test_audience_tokens_are_minted_from_the_session_and_stay_redacted
+    transport = QueueTransport.new(response(data: audience_reply))
+    minted = client(transport).audience_token(token: wire, audience: "maps")
+    assert_equal audience_reply["token"], minted.reveal
+    assert_equal "maps", minted.audience
+    assert_operator minted.expires_at, :>, Time.now
+    request = transport.requests.first
+    assert_equal [:post, "/accounts/users/token"], [request[:method], request[:path]]
+    assert_equal "Bearer #{wire}", request[:headers]["Authorization"]
+    assert_equal "1", request[:headers]["X-Strongroom-Request"]
+    assert_equal({"audience" => "maps"}, JSON.parse(request[:body]))
+    [minted.inspect, minted.to_s, YAML.dump(minted)].each { |text| refute_includes text, minted.reveal }
+    refute_includes JSON.generate(minted), minted.reveal
+    assert_raises(TypeError) { minted.as_json }
+    assert_raises(TypeError) { Marshal.dump(minted) }
+  end
+
+  def test_audience_token_refusals
+    [nil, "", "Maps", "a" * 65, "maps\n"].each do |audience|
+      transport = QueueTransport.new
+      assert_raises(Strongroom::InvalidRequest) { client(transport).audience_token(token: wire, audience: audience) }
+      assert_empty transport.requests
+    end
+    assert_raises(Strongroom::Unauthorized) { client(QueueTransport.new).audience_token(token: "nope", audience: "maps") }
+    {400 => Strongroom::InvalidRequest, 401 => Strongroom::Unauthorized, 503 => Strongroom::Busy}.each do |status, error|
+      transport = QueueTransport.new(response(status: status, data: {"error" => "refused"}))
+      assert_raises(error) { client(transport).audience_token(token: wire, audience: "maps") }
+    end
+    [audience_reply("audience" => "other"), audience_reply("token_type" => "DPoP"), audience_reply("token" => "a.b"),
+     audience_reply("token" => "a.b.c d"), audience_reply("extra" => 1), audience_reply.except("expires_at")].each do |data|
+      transport = QueueTransport.new(response(data: data))
+      assert_raises(Strongroom::ProtocolError) { client(transport).audience_token(token: wire, audience: "maps") }
+    end
+    expired = QueueTransport.new(response(data: audience_reply("expires_at" => (Time.now - 1).utc.iso8601)))
+    assert_raises(Strongroom::Unauthorized) { client(expired).audience_token(token: wire, audience: "maps") }
+  end
+
   def test_issuer_is_explicit_and_independent_of_the_network_endpoint
     moved = Strongroom::Client.new(endpoint: "https://auth-2.example.test", issuer: Fixtures::ISSUER, namespace: "users",
       org_id: fixture("session")["org_id"], app_id: fixture("session")["app_id"],

@@ -3,8 +3,8 @@
 Rails adapter for [Strongroom](https://github.com/seuros/strongroom), a Postgres-first authentication kernel
 that acts as your application's security coprocessor: Rails never sees password
 hashes or session secrets. Registration and recovery links go through the
-kernel's service API from your server; MFA, JWT minting, mail and automatic
-routes are deliberately absent.
+kernel's service API from your server; MFA, mail and automatic routes are
+deliberately absent, and the only JWTs are the kernel's own audience tokens.
 
 > **Status: pre-production.** Strongroom has not been audited and is not approved
 > for production traffic or real credential imports.
@@ -520,6 +520,24 @@ owner would inherit the account whoever registered it prepared (your records
 for that `external_id`). On `Strongroom::IdentityUnverified`, cancel that
 registration and let the owner register afresh; do not send a verification
 link instead, which would let the owner verify that account and recover it.
+
+## Audience tokens
+
+When the daemon has `[tokens]` configured, it signs short-lived tokens that
+let another service verify a session offline against
+`/.well-known/jwks.json`. Your server holds the session, so it asks for them:
+
+```ruby
+minted = client.audience_token(token: session_token, audience: "maps")
+render json: {token: minted.reveal, expires_at: minted.expires_at}
+```
+
+- An audience the kernel does not serve for this namespace raises
+  `Strongroom::InvalidRequest`; an ended session raises `Strongroom::Unauthorized`.
+- The token never outlives the session, and nothing is stored: a logged-out
+  session mints no more.
+- `Strongroom::AudienceToken` is redacted in `inspect`, YAML and JSON; only
+  `reveal` returns the bearer value.
 
 ## Running the daemon
 

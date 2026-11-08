@@ -487,7 +487,7 @@ ttl_seconds = 600
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `issuer` | required | The `iss` claim: an `https` URI (`http` only on loopback), no query, fragment or credentials, at most 255 bytes. A stable name, not where the daemon listens |
+| `issuer` | required | The `iss` claim: a URI of at most 255 bytes, such as `urn:example:kernel`; an `http(s)` issuer must be `https` (`http` only on loopback), without query, fragment or credentials. A stable name, not where the daemon listens |
 | `signing_key_env` | required | Environment variable holding the Ed25519 key that signs, as PKCS#8 PEM |
 | `previous_key_env` | none | Environment variable holding the key that signed before the last rotation; only its public half is kept, and published |
 | `audiences.<name>.namespaces` | required | Named namespaces whose sessions may mint for this audience |
