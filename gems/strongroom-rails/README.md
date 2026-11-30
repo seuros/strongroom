@@ -53,11 +53,6 @@ Configure existing Strongroom org/app IDs, not Rails IDs.
 Use separate namespaces/bindings for users and admins; naming a namespace
 `admin` does not implement MFA or authorize an admin migration.
 
-Build the registry in a Rails initializer's `to_prepare` block. Pass the model
-as a lambda (`model: -> { User }`): the account resolves it on first use, so
-building the registry does not load the model, or Active Record, during boot.
-This example deliberately leaves your binding storage and eligibility policy explicit:
-
 ```ruby
 Rails.application.config.to_prepare do
   client = Strongroom::Client.new(
