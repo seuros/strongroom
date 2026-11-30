@@ -53,9 +53,10 @@ Configure existing Strongroom org/app IDs, not Rails IDs.
 Use separate namespaces/bindings for users and admins; naming a namespace
 `admin` does not implement MFA or authorize an admin migration.
 
-Build the registry in a Rails initializer's `to_prepare` block so reloadable
-model classes are resolved afresh. This example deliberately leaves your
-binding storage and eligibility policy explicit:
+Build the registry in a Rails initializer's `to_prepare` block. Pass the model
+as a lambda (`model: -> { User }`): the account resolves it on first use, so
+building the registry does not load the model, or Active Record, during boot.
+This example deliberately leaves your binding storage and eligibility policy explicit:
 
 ```ruby
 Rails.application.config.to_prepare do
@@ -65,7 +66,7 @@ Rails.application.config.to_prepare do
   )
 
   users = Strongroom::Rails::Account.new(
-    client: client, table: "users", model: User,
+    client: client, table: "users", model: -> { User },
     # Your store must uniquely bind issuer + namespace + org + app + kernel
     # user_id to a pre-existing local record. Missing binding returns nil.
     resolve: ->(subject) { YourTrustedBindingStore.lookup(subject)&.record },
@@ -104,7 +105,8 @@ authenticate (for example an asset build without credentials) can opt out with
 
 Add additional `Account` objects to the registry for other approved namespaces.
 At most 16 are supported; names, tables and same-issuer audiences must be distinct.
-Pass actual model classes, never class names from parameters/configuration.
+Pass a model class or a lambda returning one, never class names from
+parameters/configuration. A lambda is checked against `table:` when first called.
 `register` defaults false; `register: true` needs a client configured with
 `service_endpoint:` and `service_key:` and enables `register_account` and
 `issue_verification` on the account; `issue_recovery`, `events`, `suspend`,
@@ -306,7 +308,7 @@ client = Strongroom::Client.new(
   org_id: ENV.fetch("STRONGROOM_USERS_ORG_ID"), app_id: ENV.fetch("STRONGROOM_USERS_APP_ID"),
   service_endpoint: ENV.fetch("STRONGROOM_SERVICE_ENDPOINT"), service_key: ENV.fetch("STRONGROOM_USERS_SERVICE_KEY")
 )
-users = Strongroom::Rails::Account.new(client: client, table: "users", model: User, register: true,
+users = Strongroom::Rails::Account.new(client: client, table: "users", model: -> { User }, register: true,
   resolve: ..., eligible: ...)
 
 registration = users.register_account(external_id: user.id.to_s, identity: params[:email],

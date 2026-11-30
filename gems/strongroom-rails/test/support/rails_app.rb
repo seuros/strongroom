@@ -223,7 +223,7 @@ module AdapterCase
       @resolved_subjects << subject
       @user if subject.user_id == fixture("session")["user_id"]
     }
-    admin_account = account(@admin_client, SyntheticAdmin) { |subject|
+    admin_account = account(@admin_client, SyntheticAdmin, lazy: true) { |subject|
       @admin if subject.user_id == @admin_metadata["user_id"]
     }
     Rails.application.config.x.strongroom_accounts = Strongroom::Rails::Registry.new(user_account, admin_account,
@@ -234,8 +234,8 @@ module AdapterCase
     @csrf = JSON.parse(@browser.last_response.body).fetch("token")
   end
 
-  def account(c, model, register: false, &resolver)
-    Strongroom::Rails::Account.new(client: c, table: model.table_name, model: model, register: register,
+  def account(c, model, register: false, lazy: false, &resolver)
+    Strongroom::Rails::Account.new(client: c, table: model.table_name, model: lazy ? -> { model } : model, register: register,
       resolve: resolver, eligible: ->(record) { record.active && record.confirmed && !record.mfa })
   end
 

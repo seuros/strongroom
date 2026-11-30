@@ -3,7 +3,17 @@
 module Strongroom
   module Rails
     class Account
-      attr_reader :client, :table, :model, :register, :cookie_name
+      attr_reader :client, :table, :register, :cookie_name
+
+      def self.checked_model(model, table)
+        unless model.is_a?(Class) && model.respond_to?(:table_name)
+          raise ConfigurationError, "model must be a class responding to table_name, not #{model.inspect}"
+        end
+        unless model.table_name == table
+          raise ConfigurationError, "#{model}.table_name is #{model.table_name.inspect}, not #{table.inspect}"
+        end
+        model
+      end
 
       def initialize(client:, table:, model:, resolve:, eligible:, register: false)
         raise ConfigurationError, "client must be a Strongroom::Client" unless client.is_a?(Client)
@@ -11,11 +21,10 @@ module Strongroom
           raise ConfigurationError, "table must be a lowercase SQL identifier of at most 63 characters"
         end
         raise ConfigurationError, "table #{table} is a PostgreSQL system name (pg_*)" if table.start_with?("pg_")
-        unless model.is_a?(Class) && model.respond_to?(:table_name)
-          raise ConfigurationError, "model must be a class responding to table_name, not #{model.inspect}"
-        end
-        unless model.table_name == table
-          raise ConfigurationError, "#{model}.table_name is #{model.table_name.inspect}, not #{table.inspect}"
+        if model.is_a?(Module) || !model.respond_to?(:call)
+          self.class.checked_model(model, table)
+        elsif !model.respond_to?(:arity) || model.arity.positive?
+          raise ConfigurationError, "model callable must take no arguments and return the model class"
         end
         raise ConfigurationError, "resolve must be callable (subject -> record or nil)" unless resolve.respond_to?(:call)
         raise ConfigurationError, "eligible must be callable (record -> true)" unless eligible.respond_to?(:call)
@@ -92,6 +101,8 @@ module Strongroom
       rescue StandardError
         raise Unavailable, "local principal lookup unavailable", cause: nil
       end
+
+      def model = @model.is_a?(Module) ? @model : self.class.checked_model(@model.call, table)
 
       private
 
