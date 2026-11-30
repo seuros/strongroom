@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/seuros/strongroom/compare/v0.7.0...v0.7.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **deps:** bump url to 2.5.9 (RUSTSEC-2026-0592) ([#11](https://github.com/seuros/strongroom/issues/11)) ([de53153](https://github.com/seuros/strongroom/commit/de53153bc74b2fb2c346e7c54f65b3bea9effd4a))
+
 ## [0.7.0](https://github.com/seuros/strongroom/compare/v0.6.0...v0.7.0) (2026-11-08)
 
 
