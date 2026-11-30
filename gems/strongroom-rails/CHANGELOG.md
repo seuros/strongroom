@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.5.1...strongroom-rails-v0.6.0) (2026-11-30)
+
+
+### Features
+
+* **strongroom-rails:** accept a lambda for Account model: so building the registry loads no model at boot ([#10](https://github.com/seuros/strongroom/issues/10)) ([99a71c4](https://github.com/seuros/strongroom/commit/99a71c428c5b142eeaccb60c205c67f961ef9a64))
+
 ## [0.5.1](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.5.0...strongroom-rails-v0.5.1) (2026-11-08)
 
 
