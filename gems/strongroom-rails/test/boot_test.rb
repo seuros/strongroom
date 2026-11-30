@@ -56,6 +56,8 @@ class BootValidationTest < Minitest::Test
       boot("config.api_only = true\n#{REGISTRY}")
     assert_equal "booted warden=nil strategy=nil", boot("config.api_only = true\nconfig.middleware.use ActionDispatch::Cookies\n#{REGISTRY}")
     assert_equal "booted warden=nil strategy=nil", boot("config.strongroom.verify_on_boot = false")
+    lazy = REGISTRY.sub("model: BootUser", 'model: -> { raise "model loaded at boot" }')
+    assert_equal "booted warden=nil strategy=nil", boot("config.middleware.use ActionDispatch::Cookies\n#{lazy}")
   end
 
   def test_boot_verification_names_the_misconfiguration
@@ -76,6 +78,7 @@ class BootValidationTest < Minitest::Test
      {table: "Users"} => /lowercase SQL identifier/,
      {table: "pg_authid"} => /PostgreSQL system name/,
      {model: "SyntheticUser"} => /model must be a class/,
+     {model: ->(_) {}} => /model callable must take no arguments/,
      {table: "admin_users"} => /SyntheticUser.table_name is "users", not "admin_users"/,
      {resolve: nil} => /resolve must be callable/,
      {eligible: :yes} => /eligible must be callable/,
@@ -84,6 +87,12 @@ class BootValidationTest < Minitest::Test
       error = assert_raises(Strongroom::ConfigurationError) { Strongroom::Rails::Account.new(**valid, **override) }
       assert_match message, error.message
     end
+    assert_equal SyntheticUser, Strongroom::Rails::Account.new(**valid, model: -> { SyntheticUser }).model
+    {-> { "SyntheticUser" } => /model must be a class/, -> { SyntheticAdmin } => /SyntheticAdmin.table_name is "admin_users"/}
+      .each do |model, message|
+        account = Strongroom::Rails::Account.new(**valid, model: model)
+        assert_match message, assert_raises(Strongroom::ConfigurationError) { account.model }.message
+      end
     users = Strongroom::Rails::Account.new(**valid)
     other = client(QueueTransport.new, namespace: "staff", org_id: SecureRandom.uuid, app_id: SecureRandom.uuid)
     staff = Strongroom::Rails::Account.new(**valid, client: other, table: "staff", model: SyntheticStaff)
