@@ -92,17 +92,8 @@ impl fmt::Debug for ProvisionError {
     }
 }
 
-impl fmt::Debug for ImportFields {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ImportFields(<redacted>)")
-    }
-}
-
-impl fmt::Debug for ProvisionRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ProvisionRequest(<redacted>)")
-    }
-}
+crate::redacted::redacted_debug!(ImportFields);
+crate::redacted::redacted_debug!(ProvisionRequest);
 
 pub(super) fn secret_hash<'de, D: serde::Deserializer<'de>>(
     deserializer: D,

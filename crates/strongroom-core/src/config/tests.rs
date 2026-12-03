@@ -730,3 +730,41 @@ fn token_keys_come_from_the_environment_and_never_into_errors() {
         ConfigError::TokenKey { reason: "holds the same key as `signing_key_env`", .. }
     );
 }
+
+#[test]
+fn environment_supplies_the_legacy_hmac_pepper() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let config = file(&dir, "strongroom.toml", VALID, 0o600);
+    let pepper = "file-pepper-0123456789-abcdefghijklmnop";
+    let secret = file(&dir, "pepper", &format!("{pepper}\n"), 0o600);
+    let loaded = |pairs: &[(&str, &OsStr)]| {
+        Config::load(&config, |key| {
+            pairs.iter().find(|(name, _)| *name == key).map(|(_, value)| value.to_os_string())
+        })
+    };
+    let none = loaded(&[]).expect("no pepper is fine");
+    assert!(none.config.legacy_hmac_pepper.is_none());
+
+    let from_env = loaded(&[(LEGACY_HMAC_PEPPER_ENV, OsStr::new(pepper))]).expect("env pepper");
+    assert_eq!(from_env.config.legacy_hmac_pepper.expect("set").bytes(), pepper.as_bytes());
+    // The file's trailing newline is not part of the pepper.
+    let from_file =
+        loaded(&[(LEGACY_HMAC_PEPPER_FILE_ENV, secret.as_os_str())]).expect("file pepper");
+    let from_file = from_file.config.legacy_hmac_pepper.expect("set");
+    assert_eq!(from_file.bytes(), pepper.as_bytes());
+    assert_eq!(format!("{from_file:?}"), "LegacyPepper(<redacted>)");
+
+    let both = loaded(&[
+        (LEGACY_HMAC_PEPPER_ENV, OsStr::new(pepper)),
+        (LEGACY_HMAC_PEPPER_FILE_ENV, secret.as_os_str()),
+    ]);
+    assert_matches!(both, Err(ConfigError::Invalid { field: LEGACY_HMAC_PEPPER_FILE_ENV, .. }));
+    let short = loaded(&[(LEGACY_HMAC_PEPPER_ENV, OsStr::new("too-short"))]);
+    assert_matches!(short, Err(ConfigError::Invalid { field: LEGACY_HMAC_PEPPER_ENV, .. }));
+    #[cfg(unix)]
+    {
+        let shared = file(&dir, "shared-pepper", pepper, 0o644);
+        let refused = loaded(&[(LEGACY_HMAC_PEPPER_FILE_ENV, shared.as_os_str())]);
+        assert_matches!(refused, Err(ConfigError::File { path, .. }) if path == shared);
+    }
+}

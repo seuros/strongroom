@@ -76,7 +76,24 @@ pub struct Config {
     /// Audience tokens; absent means none are minted and no key set is served.
     #[serde(default)]
     pub tokens: Option<TokensConfig>,
+    /// Pepper for imported `hmac_sha256$v1` records, from
+    /// [`LEGACY_HMAC_PEPPER_ENV`] or [`LEGACY_HMAC_PEPPER_FILE_ENV`] only.
+    #[serde(skip)]
+    pub legacy_hmac_pepper: Option<LegacyPepper>,
 }
+
+/// A legacy HMAC pepper. `Debug` redacts it; the bytes zeroize on drop.
+#[derive(Clone)]
+pub struct LegacyPepper(zeroize::Zeroizing<Vec<u8>>);
+
+impl LegacyPepper {
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+crate::redacted::redacted_debug!(LegacyPepper);
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -352,6 +369,10 @@ pub const DATABASE_URL_ENV: &str = "STRONGROOM_DATABASE_URL";
 pub const DATABASE_URL_FILE_ENV: &str = "STRONGROOM_DATABASE_URL_FILE";
 /// Overrides `server.admin_listen`; still subject to the loopback rule.
 pub const ADMIN_LISTEN_ENV: &str = "STRONGROOM_ADMIN_LISTEN";
+/// Pepper for imported `hmac_sha256$v1` password records (read once at boot).
+pub const LEGACY_HMAC_PEPPER_ENV: &str = "STRONGROOM_LEGACY_HMAC_PEPPER";
+/// Path of a private file holding that pepper.
+pub const LEGACY_HMAC_PEPPER_FILE_ENV: &str = "STRONGROOM_LEGACY_HMAC_PEPPER_FILE";
 
 /// Configuration and secret files are small; refuse anything larger.
 const MAX_FILE_BYTES: u64 = 64 * 1024;
@@ -454,6 +475,28 @@ impl Config {
         if let Some(url) = url {
             config.database.url =
                 url.into_string().map_err(|_| invalid(DATABASE_URL_ENV, "must be valid UTF-8"))?;
+        }
+        let pepper = env(LEGACY_HMAC_PEPPER_ENV);
+        if let Some(file) = env(LEGACY_HMAC_PEPPER_FILE_ENV) {
+            pepper.is_none().ok_or(invalid(
+                LEGACY_HMAC_PEPPER_FILE_ENV,
+                "conflicts with STRONGROOM_LEGACY_HMAC_PEPPER",
+            ))?;
+            let file = PathBuf::from(file);
+            let (mut secret, mode) = read_bounded(&file)?;
+            check_mode(&file, mode, true, &mut warnings)?;
+            secret.truncate(secret.trim_end_matches(['\r', '\n']).len());
+            config.legacy_hmac_pepper = Some(LegacyPepper(secret.into_bytes().into()));
+        }
+        if let Some(pepper) = pepper {
+            let pepper = pepper
+                .into_string()
+                .map_err(|_| invalid(LEGACY_HMAC_PEPPER_ENV, "must be valid UTF-8"))?;
+            config.legacy_hmac_pepper = Some(LegacyPepper(pepper.into_bytes().into()));
+        }
+        if let Some(pepper) = &config.legacy_hmac_pepper {
+            (pepper.bytes().len() >= crate::auth::password::LEGACY_HMAC_MIN_PEPPER_BYTES)
+                .ok_or(invalid(LEGACY_HMAC_PEPPER_ENV, "must be at least 32 bytes"))?;
         }
         if let Some(listen) = env(ADMIN_LISTEN_ENV) {
             config.server.admin_listen =

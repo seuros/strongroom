@@ -11,7 +11,10 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use sqlx::PgPool;
 use strongroom_core::auth::audience_token::TokenKeys;
-use strongroom_core::config::{ADMIN_LISTEN_ENV, Config, SchemaName, ServiceKeys, TokensConfig};
+use strongroom_core::config::{
+    ADMIN_LISTEN_ENV, Config, LEGACY_HMAC_PEPPER_ENV, LEGACY_HMAC_PEPPER_FILE_ENV, SchemaName,
+    ServiceKeys, TokensConfig,
+};
 use strongroom_core::db::migrations::{self, LATEST_VERSION, MigrationOutcome};
 use strongroom_core::db::pool::{self, Timeouts};
 use strongroom_core::db::prune;
@@ -64,6 +67,7 @@ pub fn boot_public(cli: cli::Public) -> anyhow::Result<Boot> {
     for variable in config.tokens.iter().flat_map(TokensConfig::key_vars) {
         forget_variable(variable);
     }
+    forget_variable(strongroom_core::config::LEGACY_HMAC_PEPPER_ENV);
     let service_keys = service_keys.context("reading service keys")?;
     let token_keys = token_keys.transpose().context("reading token signing keys")?;
     Ok(Boot { cli, config, service_keys, token_keys })
@@ -96,6 +100,12 @@ pub async fn run_public(boot: Boot) -> anyhow::Result<()> {
     if cli.migrate {
         tracing::warn!("--migrate: the serving process is applying schema migrations");
         migrate(&config).await?;
+    }
+
+    if let Some(pepper) = &config.legacy_hmac_pepper {
+        strongroom_core::auth::password::install_legacy_hmac_pepper(pepper.bytes().to_vec())
+            .map_err(|_| anyhow::anyhow!("the legacy HMAC pepper is already installed"))?;
+        tracing::info!("legacy hmac_sha256$v1 records verify and upgrade to Argon2id on login");
     }
 
     let pool = pool::connect(&config.database).await.context("connecting to the database")?;
@@ -260,7 +270,8 @@ fn termination() -> std::io::Result<impl Future<Output = ()> + Send + 'static> {
 }
 
 /// Runs one operator command with the configured database authority. Never opens
-/// a listener, so `STRONGROOM_ADMIN_LISTEN` is not even parsed.
+/// a listener or verifies legacy HMAC passwords, so daemon-only listener and
+/// pepper environment settings are ignored.
 ///
 /// # Errors
 ///
@@ -268,13 +279,10 @@ fn termination() -> std::io::Result<impl Future<Output = ()> + Send + 'static> {
 /// errors, or tracing setup.
 pub async fn run_admin(cli: cli::Admin) -> anyhow::Result<()> {
     init_tracing()?;
-    let config =
-        load_config(
-            &cli.config,
-            |key| {
-                if key == ADMIN_LISTEN_ENV { None } else { env::var_os(key) }
-            },
-        )?;
+    let config = load_config(&cli.config, |key| match key {
+        ADMIN_LISTEN_ENV | LEGACY_HMAC_PEPPER_ENV | LEGACY_HMAC_PEPPER_FILE_ENV => None,
+        _ => env::var_os(key),
+    })?;
     match cli.command {
         cli::AdminCommand::Migrate(_) => {
             let outcome = migrate(&config).await?;

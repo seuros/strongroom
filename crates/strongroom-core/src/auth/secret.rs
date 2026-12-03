@@ -144,11 +144,7 @@ macro_rules! link_token {
             }
         }
 
-        impl ::std::fmt::Debug for $name {
-            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                f.write_str(concat!(stringify!($name), "(<redacted>)"))
-            }
-        }
+        $crate::redacted::redacted_debug!($name);
     };
 }
 pub(super) use link_token;

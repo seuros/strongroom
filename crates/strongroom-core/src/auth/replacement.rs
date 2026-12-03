@@ -89,17 +89,8 @@ impl fmt::Debug for ReplacementError {
     }
 }
 
-impl fmt::Debug for ReplacementFields {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ReplacementFields(<redacted>)")
-    }
-}
-
-impl fmt::Debug for PasswordReplacement {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PasswordReplacement(<redacted>)")
-    }
-}
+crate::redacted::redacted_debug!(ReplacementFields);
+crate::redacted::redacted_debug!(PasswordReplacement);
 
 impl PasswordReplacement {
     /// Parses a bounded TOML document, masking parser errors that can echo secrets.

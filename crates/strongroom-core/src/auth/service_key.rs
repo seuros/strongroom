@@ -2,8 +2,6 @@
 //! service listener. The daemon reads each one from its environment variable
 //! at boot and keeps only its digest.
 
-use std::fmt;
-
 use subtle::ConstantTimeEq as _;
 
 use super::secret::{Kind, Secret};
@@ -52,11 +50,7 @@ impl ServiceKeyDigest {
     }
 }
 
-impl fmt::Debug for ServiceKeyDigest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ServiceKeyDigest(<redacted>)")
-    }
-}
+crate::redacted::redacted_debug!(ServiceKeyDigest);
 
 #[cfg(test)]
 mod tests;

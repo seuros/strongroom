@@ -1,6 +1,5 @@
 //! Session lookup, rotation and revocation.
 
-use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -95,17 +94,8 @@ impl SessionTokenDigest {
     }
 }
 
-impl fmt::Debug for SessionToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SessionToken(<redacted>)")
-    }
-}
-
-impl fmt::Debug for SessionTokenDigest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SessionTokenDigest(<redacted>)")
-    }
-}
+crate::redacted::redacted_debug!(SessionToken);
+crate::redacted::redacted_debug!(SessionTokenDigest);
 
 /// A session as stored, decoded straight from the row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]

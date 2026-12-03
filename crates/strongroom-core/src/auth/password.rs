@@ -1,15 +1,19 @@
 //! Argon2id generation and bounded legacy password verification.
 //!
-//! Imported bcrypt credentials are verify-only. Successful verification returns
-//! a fresh Argon2id replacement; the login transaction persists it atomically.
+//! Imported bcrypt and legacy peppered HMAC-SHA256 credentials are verify-only.
+//! Successful verification returns a fresh Argon2id replacement; the login
+//! transaction persists it atomically.
 //! Passwords longer than bcrypt's 72-byte limit verify against the same prefix
 //! bcrypt-ruby stored, and keep their record rather than binding the suffix.
 
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use argon2::{Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier};
+use base64ct::{Base64UrlUnpadded, Encoding as _};
+use hmac::{Hmac, KeyInit as _, Mac as _};
+use sha2::Sha256;
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
@@ -26,6 +30,22 @@ const BCRYPT_MAX_COST: u32 = 12;
 /// Class a refusal must pay for: unknown, Argon2id only, or a bcrypt cost.
 const UNKNOWN_CLASS: u32 = 0;
 const ARGON_CLASS: u32 = 1;
+/// A legacy HMAC record costs next to nothing to check, below every real
+/// class, so its verification always pads to at least Argon2id: a cheap
+/// answer would reveal an existing, not yet upgraded account.
+const LEGACY_HMAC_CLASS: u32 = UNKNOWN_CLASS;
+const _: () = assert!(LEGACY_HMAC_CLASS < ARGON_CLASS, "legacy records must pad up");
+/// `hmac_sha256$v1$<salt>$<digest>`: base64url (unpadded) HMAC-SHA256 under an
+/// application-wide pepper of `"<salt>:<password>"`, the salt used as written.
+/// The scheme of a Cloudflare Worker application whose accounts are imported.
+const LEGACY_HMAC_PREFIX: &str = "hmac_sha256$v1$";
+/// Bounds on the imported salt string: base64url, as the source minted it.
+const LEGACY_HMAC_MAX_SALT: usize = 128;
+const LEGACY_HMAC_DIGEST_BYTES: usize = 32;
+/// The source application refused a pepper shorter than this.
+pub const LEGACY_HMAC_MIN_PEPPER_BYTES: usize = 32;
+/// Installed once at boot from the environment; never stored or logged.
+static LEGACY_HMAC_PEPPER: OnceLock<Zeroizing<Vec<u8>>> = OnceLock::new();
 /// Monotonic high-water mark, so refusals never cost less than the most
 /// expensive verifier class this process has seen in the stored inventory.
 static REFUSAL_CLASS: AtomicU32 = AtomicU32::new(UNKNOWN_CLASS);
@@ -92,7 +112,8 @@ pub(super) async fn verify_and_upgrade(
     password: String,
 ) -> Result<Option<String>, Error> {
     password_job(password, move |password| {
-        let pad = padding(&hash, REFUSAL_CLASS.load(Ordering::Relaxed));
+        // Never pad below Argon2id, even before the inventory was first read.
+        let pad = padding(&hash, REFUSAL_CLASS.load(Ordering::Relaxed).max(ARGON_CLASS));
         let verified = match check_password(&hash, password) {
             Ok(verified) => verified,
             Err(reason) => {
@@ -176,7 +197,64 @@ pub(super) fn observe_credential_cost(hash: &str) {
 
 /// Verifier class a stored hash belongs to; unsupported records stay cheap.
 fn stored_class(hash: &str) -> u32 {
+    if is_legacy_hmac(hash) {
+        return LEGACY_HMAC_CLASS;
+    }
     bcrypt_cost(hash).unwrap_or(ARGON_CLASS)
+}
+
+/// Installs the pepper legacy `hmac_sha256$v1` records verify under.
+///
+/// Call once at boot, before serving. Without it such records refuse as an
+/// unusable credential hash, after the same padded work as any refusal.
+///
+/// # Errors
+///
+/// Returns the pepper back if it is shorter than
+/// [`LEGACY_HMAC_MIN_PEPPER_BYTES`] or one is already installed.
+pub fn install_legacy_hmac_pepper(pepper: Vec<u8>) -> Result<(), Zeroizing<Vec<u8>>> {
+    let pepper = Zeroizing::new(pepper);
+    if pepper.len() < LEGACY_HMAC_MIN_PEPPER_BYTES {
+        return Err(pepper);
+    }
+    LEGACY_HMAC_PEPPER.set(pepper)
+}
+
+fn is_legacy_hmac(hash: &str) -> bool {
+    hash.starts_with(LEGACY_HMAC_PREFIX)
+}
+
+/// The salt as written and the decoded digest of a canonical legacy record.
+fn legacy_hmac_parts(hash: &str) -> Result<(&str, [u8; LEGACY_HMAC_DIGEST_BYTES]), AuthError> {
+    let rest = hash.strip_prefix(LEGACY_HMAC_PREFIX).ok_or(AuthError::InvalidCredentialHash)?;
+    let (salt, digest) = rest.split_once('$').ok_or(AuthError::InvalidCredentialHash)?;
+    (!salt.is_empty()
+        && salt.len() <= LEGACY_HMAC_MAX_SALT
+        && salt.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .ok_or(AuthError::InvalidCredentialHash)?;
+    let mut decoded = [0; LEGACY_HMAC_DIGEST_BYTES];
+    let written = Base64UrlUnpadded::decode(digest, &mut decoded)
+        .map_err(|_| AuthError::InvalidCredentialHash)?;
+    (written.len() == LEGACY_HMAC_DIGEST_BYTES).ok_or(AuthError::InvalidCredentialHash)?;
+    Ok((salt, decoded))
+}
+
+fn check_legacy_hmac(hash: &str, password: &str) -> Result<Verified, AuthError> {
+    let (salt, expected) = legacy_hmac_parts(hash)?;
+    // No pepper means the record can never be proven: an unusable hash.
+    let pepper = LEGACY_HMAC_PEPPER.get().ok_or(AuthError::InvalidCredentialHash)?;
+    legacy_hmac_matches(pepper, salt, password, &expected)
+        .then_some(Verified::Rehash)
+        .ok_or(AuthError::InvalidCredentials)
+}
+
+/// Constant-time comparison of the source scheme's digest.
+fn legacy_hmac_matches(pepper: &[u8], salt: &str, password: &str, expected: &[u8]) -> bool {
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(pepper) else { return false };
+    mac.update(salt.as_bytes());
+    mac.update(b":");
+    mac.update(password.as_bytes());
+    mac.verify_slice(expected).is_ok()
 }
 
 /// Work needed to imitate `class`. Unknown and Argon2id classes use the
@@ -254,6 +332,9 @@ fn check_password(hash: &str, password: &str) -> Result<Verified, AuthError> {
     (!unsupported_password(hash, password)).ok_or(AuthError::InvalidCredentials)?;
     if is_bcrypt(hash) {
         return check_bcrypt(hash, password);
+    }
+    if is_legacy_hmac(hash) {
+        return check_legacy_hmac(hash, password);
     }
     let (parsed, params) = bounded_argon(hash)?;
     Argon2::default().verify_password(password.as_bytes(), &parsed).map_err(
@@ -335,6 +416,10 @@ pub(super) fn validate_import_hash(hash: &str) -> Result<(), AuthError> {
         let output =
             Base64Bcrypt::decode_vec(&hash[29..]).map_err(|_| AuthError::InvalidCredentialHash)?;
         return (salt.len() == 16 && output.len() == 23).ok_or(AuthError::InvalidCredentialHash);
+    }
+    if is_legacy_hmac(hash) {
+        // Structural only: a pepper is a serving secret the importer never needs.
+        return legacy_hmac_parts(hash).map(drop);
     }
     let (parsed, params) = bounded_argon(hash)?;
     // An import may exceed current policy, never fall below it: a weaker record

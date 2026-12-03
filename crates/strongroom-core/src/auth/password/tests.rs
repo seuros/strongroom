@@ -382,3 +382,86 @@ async fn password_worker_failures_remain_infrastructure_errors() {
         Err(Error::PasswordHashing)
     );
 }
+
+// Golden vectors produced by the source application's WebCrypto implementation
+// (HMAC-SHA256 under the pepper of `"<salt>:<password>"`), not this Rust one.
+const LEGACY_PEPPER: &[u8] = b"test-pepper-0123456789-abcdefghijklmnopqrstuv";
+const LEGACY_ASCII: &str =
+    "hmac_sha256$v1$Zm9vYmFyYmF6cXV4cXV1eA$jZ6tjullA7XPJ7AJp0cVvs_enz2DFNAjonGXZD-kN04";
+const LEGACY_ASCII_PASSWORD: &str = "correct horse battery staple";
+const LEGACY_UNICODE: &str =
+    "hmac_sha256$v1$AAAAAAAAAAAAAAAAAAAAAA$E9_-INrCR9ejqyGlMZpInGFLo6blQmXRRGiSm25KYZg";
+const LEGACY_UNICODE_PASSWORD: &str = "pässwörd ✓ ünïcode";
+
+/// The pepper is process-wide; every test that needs it installs the same one.
+fn with_legacy_pepper() {
+    let _ = install_legacy_hmac_pepper(LEGACY_PEPPER.to_vec());
+    assert_eq!(LEGACY_HMAC_PEPPER.get().map(|pepper| pepper.as_slice()), Some(LEGACY_PEPPER));
+}
+
+#[test]
+fn legacy_hmac_records_from_the_source_application_verify_and_rehash() {
+    with_legacy_pepper();
+    assert_eq!(check_password(LEGACY_ASCII, LEGACY_ASCII_PASSWORD), Ok(Verified::Rehash));
+    // UTF-8 bytes, as the source's TextEncoder produced them.
+    assert_eq!(check_password(LEGACY_UNICODE, LEGACY_UNICODE_PASSWORD), Ok(Verified::Rehash));
+    assert_eq!(
+        check_password(LEGACY_ASCII, "correct horse battery stapler"),
+        Err(AuthError::InvalidCredentials)
+    );
+    assert_eq!(check_password(LEGACY_ASCII, ""), Err(AuthError::InvalidCredentials));
+}
+
+#[test]
+fn a_legacy_record_never_matches_under_another_pepper() {
+    let (salt, digest) = legacy_hmac_parts(LEGACY_ASCII).expect("canonical record");
+    assert!(legacy_hmac_matches(LEGACY_PEPPER, salt, LEGACY_ASCII_PASSWORD, &digest));
+    let other = b"another-pepper-of-at-least-32-bytes!!";
+    assert!(!legacy_hmac_matches(other, salt, LEGACY_ASCII_PASSWORD, &digest));
+}
+
+#[tokio::test]
+async fn successful_legacy_verification_returns_a_fresh_argon2id_hash() {
+    with_legacy_pepper();
+    let replacement = verify_and_upgrade(LEGACY_ASCII.into(), LEGACY_ASCII_PASSWORD.into())
+        .await
+        .expect("verified")
+        .expect("a legacy record is always replaced");
+    assert!(replacement.starts_with("$argon2id$"), "{replacement}");
+    assert_eq!(check_password(&replacement, LEGACY_ASCII_PASSWORD), Ok(Verified::Keep));
+}
+
+/// HMAC costs next to nothing: an un-upgraded account must not answer faster
+/// than an unknown identity, so a legacy record always pays at least Argon2id.
+#[test]
+fn legacy_records_are_padded_to_at_least_argon2id() {
+    assert_eq!(stored_class(LEGACY_ASCII), LEGACY_HMAC_CLASS);
+    assert_eq!(padding(LEGACY_ASCII, ARGON_CLASS), Some(ARGON_CLASS));
+    assert_eq!(padding(LEGACY_ASCII, BCRYPT_MAX_COST), Some(BCRYPT_MAX_COST));
+}
+
+#[test]
+fn legacy_imports_are_validated_structurally() {
+    assert_eq!(validate_import_hash(LEGACY_ASCII), Ok(()));
+    assert_eq!(validate_import_hash(LEGACY_UNICODE), Ok(()));
+    let digest = "jZ6tjullA7XPJ7AJp0cVvs_enz2DFNAjonGXZD-kN04";
+    let refused = [
+        "hmac_sha256$v1$".to_string(),
+        "hmac_sha256$v1$Zm9vYmFyYmF6cXV4cXV1eA".to_string(),
+        format!("hmac_sha256$v1${digest}"),
+        format!("hmac_sha256$v1$sa lt${digest}"),
+        format!("hmac_sha256$v1$salt/plus+${digest}"),
+        format!("hmac_sha256$v1$Zm9vYmFyYmF6cXV4cXV1eA${digest}="),
+        "hmac_sha256$v1$Zm9vYmFyYmF6cXV4cXV1eA$jZ6tjullA7XPJ7AJp0cVvs_enz2DFNAjonGXZD-k".into(),
+        format!("hmac_sha256$v2$Zm9vYmFyYmF6cXV4cXV1eA${digest}"),
+        format!("hmac_sha256$v1${}${digest}", "a".repeat(129)),
+    ];
+    for hash in &refused {
+        assert_eq!(validate_import_hash(hash), Err(AuthError::InvalidCredentialHash), "{hash}");
+    }
+}
+
+#[test]
+fn a_short_legacy_pepper_is_refused() {
+    assert!(install_legacy_hmac_pepper(vec![b'x'; LEGACY_HMAC_MIN_PEPPER_BYTES - 1]).is_err());
+}

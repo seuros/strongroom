@@ -40,8 +40,10 @@ fn cli(config: &Path, subcommand: &str, document: &Path, apply: bool) -> Output 
     let mut command = Command::new(env!("CARGO_BIN_EXE_strongroom-admin"));
     command
         .env("STRONGROOM_CONFIG", config)
-        // An operator command must not even parse a listener configuration.
+        // Operator commands must ignore daemon-only listener and pepper settings.
         .env("STRONGROOM_ADMIN_LISTEN", "must-not-be-used")
+        .env("STRONGROOM_LEGACY_HMAC_PEPPER", "must-not-be-used")
+        .env("STRONGROOM_LEGACY_HMAC_PEPPER_FILE", config.join("missing-pepper"))
         .env("RUST_LOG", "off")
         .arg(subcommand)
         .arg(document);

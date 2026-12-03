@@ -62,8 +62,9 @@ It is not:
   database; Strongroom warns at startup when a remote URL does not require TLS.
 
 Passwords are verified with Argon2id. Imported bcrypt (`$2a$`, `$2b$`, `$2y$`,
-cost 4 to 12) and below-policy Argon2id hashes are upgraded to current Argon2id
-on the next successful login. Every attempt — success, wrong password or unknown
+cost 4 to 12), legacy peppered HMAC-SHA256 (`hmac_sha256$v1$`, see
+[Legacy HMAC records](#legacy-hmac-records)) and below-policy Argon2id hashes
+are upgraded to current Argon2id on the next successful login. Every attempt — success, wrong password or unknown
 identity — costs about the most expensive verifier class in the stored
 inventory, which is re-read at most once a minute, so an already-upgraded
 account cannot be recognized by how fast it answers. Session tokens are `sr1_`
@@ -256,6 +257,26 @@ replacement per password change, or name the hash you replace in
 An importing namespace takes the same imports and replacements over the
 [service API](#imports-over-the-service-api), so the application's server needs
 neither the database nor this command.
+
+### Legacy HMAC records
+
+Some applications stored `hmac_sha256$v1$<salt>$<digest>`: the unpadded
+base64url HMAC-SHA256, keyed by one application-wide pepper, of
+`"<salt>:<password>"` with the salt used as written. Strongroom imports these
+records like any other hash (structural validation only, no pepper needed to
+import), verifies them with the pepper it reads at boot from
+`STRONGROOM_LEGACY_HMAC_PEPPER` or `STRONGROOM_LEGACY_HMAC_PEPPER_FILE` (at
+least 32 bytes), and replaces each with Argon2id on its first successful login.
+Without a pepper they refuse as an unusable hash.
+
+An HMAC check costs next to nothing, so a legacy record always pays at least
+one Argon2id verification: refusing an account that never logged in since its
+import takes as long as refusing an unknown identity. HMAC is not a password
+hash. Before removing the pepper, use `replace-password` with a supported
+non-HMAC hash for each account that still has a legacy HMAC record, or have
+those accounts reset their passwords. Re-importing an HMAC record does not
+remove its dependency on the pepper. Remove the pepper only after no legacy
+HMAC records remain.
 
 ## Configuration
 
@@ -506,6 +527,8 @@ them. Generate a key with `openssl genpkey -algorithm ed25519`.
 | `STRONGROOM_ADMIN_LISTEN` | `strongroomd` | Overrides `server.admin_listen`; ignored by `strongroom-admin` |
 | each `service_key_env` | `strongroomd` | A namespace's service key, read once at boot and removed from the environment; never needed by `strongroom-admin` |
 | `tokens.signing_key_env`, `tokens.previous_key_env` | `strongroomd` | Token signing keys, read once at boot and removed from the environment |
+| `STRONGROOM_LEGACY_HMAC_PEPPER` | `strongroomd` | Pepper for imported `hmac_sha256$v1` records (at least 32 bytes), read once at boot and removed from the environment |
+| `STRONGROOM_LEGACY_HMAC_PEPPER_FILE` | `strongroomd` | Reads that pepper from a private file (same permission rules); conflicts with `STRONGROOM_LEGACY_HMAC_PEPPER` |
 | `RUST_LOG` | both | Log filter (default `info`); logs go to stderr |
 
 ## HTTP API

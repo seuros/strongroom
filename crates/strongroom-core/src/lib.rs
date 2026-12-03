@@ -9,5 +9,6 @@ pub mod db;
 pub mod domain;
 pub mod error;
 pub mod machines;
+mod redacted;
 
 pub use error::{AuthError, Error};

@@ -606,3 +606,71 @@ async fn newly_bound_scope_is_visible_after_waiting_on_its_insertion() {
     attempt(&pool, "user@example.com", "legacy-pässword").await.expect("bound password");
     cleanup(&pool, &schema).await;
 }
+
+// Golden record from the source application's WebCrypto implementation: HMAC-SHA256
+// under LEGACY_HMAC_PEPPER of "Zm9vYmFyYmF6cXV4cXV1eA:correct horse battery staple".
+const LEGACY_HMAC: &str =
+    "hmac_sha256$v1$Zm9vYmFyYmF6cXV4cXV1eA$jZ6tjullA7XPJ7AJp0cVvs_enz2DFNAjonGXZD-kN04";
+const LEGACY_HMAC_PASSWORD: &str = "correct horse battery staple";
+const LEGACY_HMAC_PEPPER: &[u8] = b"test-pepper-0123456789-abcdefghijklmnopqrstuv";
+
+/// Process-wide, like the daemon's boot installs it; every test uses the same one.
+fn with_legacy_pepper() {
+    let _ =
+        strongroom_core::auth::password::install_legacy_hmac_pepper(LEGACY_HMAC_PEPPER.to_vec());
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn legacy_hmac_records_log_in_and_are_upgraded_to_argon2id() {
+    with_legacy_pepper();
+    let (pool, schema) = seeded_database("legacyhmac").await;
+    let credential: Uuid =
+        sqlx::query_scalar("UPDATE credentials SET secret_hash = $1 RETURNING id")
+            .bind(LEGACY_HMAC)
+            .fetch_one(&pool)
+            .await
+            .expect("legacy hmac credential");
+    let refused = attempt(&pool, "user@example.com", "not the password").await;
+    assert_matches!(refused, Err(Error::Auth(AuthError::InvalidCredentials)));
+    assert_eq!(stored_hash(&pool, credential).await, LEGACY_HMAC, "a refusal never upgrades");
+
+    attempt(&pool, "user@example.com", LEGACY_HMAC_PASSWORD).await.expect("legacy login");
+    let upgraded = stored_hash(&pool, credential).await;
+    assert!(upgraded.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{upgraded}");
+    let audited: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT subject_id FROM events WHERE event_type = 'PasswordHashUpgrade'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("upgrade audit");
+    assert_eq!(audited, [credential]);
+    // The legacy record is gone: the same password now proves the Argon2id one.
+    attempt(&pool, "user@example.com", LEGACY_HMAC_PASSWORD).await.expect("second login");
+    assert_eq!(stored_hash(&pool, credential).await, upgraded);
+    cleanup(&pool, &schema).await;
+}
+
+/// An HMAC check costs microseconds. Unpadded, refusing an account still on its
+/// legacy record would be far faster than refusing an unknown identity (which
+/// pays Argon2id dummy work), revealing both that it exists and that it never
+/// logged in since the import.
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn refusing_a_legacy_hmac_account_costs_as_much_as_an_unknown_identity() {
+    with_legacy_pepper();
+    let (pool, schema) = seeded_database("legacyhmaccost").await;
+    sqlx::query("UPDATE credentials SET secret_hash = $1")
+        .bind(LEGACY_HMAC)
+        .execute(&pool)
+        .await
+        .expect("legacy hmac credential");
+    // Warm up the inventory read and the worker pool before timing.
+    let _ = timed_refusal(&pool, "missing@example.com").await;
+    let (unknown, result) = timed_refusal(&pool, "missing@example.com").await;
+    assert_matches!(result, Err(Error::Auth(AuthError::IdentityNotFound)));
+    let (legacy, result) = timed_refusal(&pool, "user@example.com").await;
+    assert_matches!(result, Err(Error::Auth(AuthError::InvalidCredentials)));
+    assert!(legacy * 2 >= unknown, "legacy account refused in {legacy:?}, unknown in {unknown:?}");
+    cleanup(&pool, &schema).await;
+}
