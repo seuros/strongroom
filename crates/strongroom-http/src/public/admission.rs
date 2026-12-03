@@ -122,7 +122,7 @@ impl Orgs {
     }
 
     fn admit(&self, org: Uuid) -> Option<OrgSlot<'_>> {
-        let lane = self.lanes().admit(self.seed.hash_one(org), NonZeroU32::MIN)?;
+        let lane = self.lanes().admit(self.seed.hash_one(org), NonZeroU32::MIN).ok()?;
         Some(OrgSlot { orgs: self, lane })
     }
 }
@@ -137,7 +137,7 @@ pub struct OrgSlot<'a> {
 impl Drop for OrgSlot<'_> {
     fn drop(&mut self) {
         let released = self.orgs.lanes().release(self.lane, NonZeroU32::MIN);
-        debug_assert!(released);
+        debug_assert!(released.is_ok(), "{released:?}");
     }
 }
 
