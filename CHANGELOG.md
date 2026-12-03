@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/seuros/strongroom/compare/v0.7.1...v0.8.0) (2026-12-03)
+
+
+### Features
+
+* verify and upgrade imported hmac_sha256$v1 password records ([a64e872](https://github.com/seuros/strongroom/commit/a64e872091f3dded98b86376de437ec3b2b8b48d))
+
 ## [0.7.1](https://github.com/seuros/strongroom/compare/v0.7.0...v0.7.1) (2026-11-30)
 
 
