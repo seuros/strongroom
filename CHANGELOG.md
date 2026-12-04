@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.9.0](https://github.com/seuros/strongroom/compare/v0.8.0...v0.9.0) (2026-12-04)
+
+
+### Features
+
+* delegated grants and personal access tokens (migration 013) ([9811a2f](https://github.com/seuros/strongroom/commit/9811a2f73eecd523e3144bf1891f95c3b4b4798c))
+* **strongroom-http:** delegation and personal-token service routes ([4937a18](https://github.com/seuros/strongroom/commit/4937a1844a79064a6dd00463df530c0f4cf34ae5))
+* **strongroom:** client SDK: shared delegation rules, service client, OAuth 2.1 adapter, JWKS verification, rama helpers ([8bf6e41](https://github.com/seuros/strongroom/commit/8bf6e41aab68f35b6ecbb7155fb13c91befcab69))
+* **strongroomd:** delegation-client admin command, delegation retention in the sweeper ([5a76322](https://github.com/seuros/strongroom/commit/5a763225240da6a19ea14de61bef557faddaec31))
+
 ## [0.8.0](https://github.com/seuros/strongroom/compare/v0.7.1...v0.8.0) (2026-12-03)
 
 
