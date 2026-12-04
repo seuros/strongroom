@@ -21,6 +21,7 @@ pub struct AccountsConfig(BTreeMap<String, AccountConfig>);
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountConfig {
+    pub webauthn: Option<super::PasskeyConfig>,
     /// Names of OIDC providers trusted for this namespace.
     #[serde(default)]
     pub oidc_providers: Vec<String>,

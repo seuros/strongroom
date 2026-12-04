@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::config::{OidcAlgorithm, OidcProvider};
 
 pub(super) mod session;
-pub use session::{StepUp, federated_login, link, record_rejection, unlink};
+pub use session::{PasskeyProof, StepUp, federated_login, link, record_rejection, unlink};
 
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 pub enum VerificationError {

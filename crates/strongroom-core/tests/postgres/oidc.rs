@@ -10,7 +10,7 @@ fn assertion(nonce: &str) -> rp::VerifiedIdentity {
     assertion_for("member", nonce)
 }
 
-fn assertion_for(subject: &str, nonce: &str) -> rp::VerifiedIdentity {
+pub fn assertion_for(subject: &str, nonce: &str) -> rp::VerifiedIdentity {
     let rng = SystemRandom::new();
     let algorithm = &signature::ECDSA_P256_SHA256_FIXED_SIGNING;
     let key = signature::EcdsaKeyPair::generate_pkcs8(algorithm, &rng).expect("key");
@@ -33,7 +33,7 @@ fn assertion_for(subject: &str, nonce: &str) -> rp::VerifiedIdentity {
         .expect("verified")
 }
 
-fn provider(allow_signup: bool) -> OidcProvider {
+pub fn provider(allow_signup: bool) -> OidcProvider {
     serde_json::from_value(json!({"name":"test","issuer":"https://issuer.example",
         "audiences":["client"],"algorithms":["ES256"],"allow_signup":allow_signup}))
     .expect("policy")
@@ -48,11 +48,12 @@ async fn oidc_links_once_and_unlink_revokes_bound_session() {
     let password = issue(&pool).await;
     let proof = assertion("link");
     for supplied in [None, Some("incorrect")] {
-        let bad = || rp::StepUp { password: supplied, code: None, key: None };
+        let bad = || rp::StepUp { password: supplied, code: None, key: None, passkey: None };
         assert!(rp::link(&pool, scope, &password.token, &proof, bad()).await.is_err());
     }
     assert!(rp::federated_login(&pool, scope, ttl, &proof, &provider(false)).await.is_err());
-    let step_up = || rp::StepUp { password: Some("password123"), code: None, key: None };
+    let step_up =
+        || rp::StepUp { password: Some("password123"), code: None, key: None, passkey: None };
     let identity = rp::link(&pool, scope, &password.token, &proof, step_up()).await.expect("link");
     assert!(rp::federated_login(&pool, scope, ttl, &proof, &provider(false)).await.is_err());
     let fresh = assertion("login");
@@ -75,7 +76,7 @@ async fn oidc_links_once_and_unlink_revokes_bound_session() {
                 scope,
                 &password.token,
                 identity,
-                rp::StepUp { password: supplied, code: None, key: None }
+                rp::StepUp { password: supplied, code: None, key: None, passkey: None }
             )
             .await
             .is_err()
@@ -122,7 +123,7 @@ async fn oidc_links_once_and_unlink_revokes_bound_session() {
             scope,
             &signup.token,
             id,
-            rp::StepUp { password: None, code: None, key: None }
+            rp::StepUp { password: None, code: None, key: None, passkey: None }
         )
         .await
         .is_err()
@@ -141,7 +142,7 @@ fn ttl() -> SessionTtl {
 /// A step-up proof: the seed password, an optional code and the TOTP key.
 macro_rules! step_up {
     ($password:expr, $code:expr, $key:expr) => {
-        rp::StepUp { password: $password, code: $code, key: $key }
+        rp::StepUp { password: $password, code: $code, key: $key, passkey: None }
     };
 }
 
@@ -183,7 +184,7 @@ async fn footprint(pool: &PgPool) -> [i64; 8] {
     row.into()
 }
 
-async fn current_step(pool: &PgPool) -> i64 {
+pub async fn current_step(pool: &PgPool) -> i64 {
     sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()) / 30)::bigint")
         .fetch_one(pool)
         .await
@@ -338,15 +339,19 @@ async fn enrolled_member_must_prove_totp_to_link_and_unlink() {
                 .await
         }
     };
-    // No server key: a configuration fault, not the member's failure.
-    assert_matches!(
-        rp::link(&pool, SCOPE, &session.token, &proof, step_up!(Some("password123"), None, None))
-            .await,
-        Err(Error::MfaSecretUnreadable)
-    );
+    // No server key: a supplied code cannot be checked. That is a configuration
+    // fault, not the member's failure, and it neither counts nor burns the step.
+    let good = super::mfa::totp(&SEED, step);
+    let keyless = |code| {
+        rp::link(&pool, SCOPE, &session.token, &proof, step_up!(Some("password123"), code, None))
+    };
+    assert_matches!(keyless(Some(&good)).await, Err(Error::MfaSecretUnreadable));
     assert_eq!(mfa_failures(&pool).await, None);
     refused(try_link(None).await);
     assert_eq!(mfa_failures(&pool).await, Some(1), "a missing code counts");
+    // With no code there is nothing to check: a missing proof, key or not.
+    refused(keyless(None).await);
+    assert_eq!(mfa_failures(&pool).await, Some(2), "a missing proof counts without a key too");
     refused(
         rp::link(
             &pool,
@@ -357,9 +362,8 @@ async fn enrolled_member_must_prove_totp_to_link_and_unlink() {
         )
         .await,
     );
-    assert_eq!(mfa_failures(&pool).await, Some(2), "a wrong code counts");
+    assert_eq!(mfa_failures(&pool).await, Some(3), "a wrong code counts");
     // A correct code does not rescue a wrong password, and is not counted.
-    let good = super::mfa::totp(&SEED, step);
     refused(
         rp::link(
             &pool,
@@ -424,7 +428,7 @@ async fn enrolled_member_must_prove_totp_to_link_and_unlink() {
 
 /// Enrolls the seed user through the MFA API: the seed, the step its
 /// confirmation used, and the recovery codes.
-async fn enroll_through_api(
+pub async fn enroll_through_api(
     pool: &PgPool,
     token: &SessionToken,
     key: &TotpKey,

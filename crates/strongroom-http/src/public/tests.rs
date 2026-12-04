@@ -20,6 +20,7 @@ const CONFIG: &str = include_str!("../../tests/fixtures/config.toml");
 mod load;
 mod namespaced;
 mod oidc;
+mod passkey;
 mod token;
 
 /// `(method, uri, headers, body, expected status, expected body)`.

@@ -18,6 +18,8 @@ mod delegation;
 mod limits;
 mod network;
 mod oidc;
+mod webauthn;
+pub use webauthn::PasskeyConfig;
 mod passwords;
 mod tokens;
 pub use accounts::{
@@ -602,6 +604,11 @@ impl Config {
             .ok_or(invalid("cookies.secure", "`false` is only allowed on a loopback listener"))?;
         self.browser.validate()?;
         self.accounts.validate()?;
+        for (_, account) in self.accounts.iter() {
+            if let Some(passkeys) = &account.webauthn {
+                passkeys.build()?;
+            }
+        }
         if let Some(tokens) = &self.tokens {
             tokens.validate(&self.accounts)?;
         }

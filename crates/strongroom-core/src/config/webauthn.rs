@@ -1,0 +1,64 @@
+//! Per-account relying-party and browser-origin policy.
+
+use serde::Deserialize;
+use url::Url;
+use webauthn_rs::prelude::{Webauthn, WebauthnBuilder};
+
+use super::{ConfigError, invalid};
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyConfig {
+    pub rp_id: String,
+    pub rp_name: String,
+    pub origins: Vec<Url>,
+    #[serde(default)]
+    pub allow_insecure_localhost: bool,
+}
+
+impl PasskeyConfig {
+    /// Builds the relying party using exact, validated browser origins.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed RP settings and origins outside the RP domain.
+    pub fn build(&self) -> Result<Webauthn, ConfigError> {
+        let bad = || invalid("accounts.webauthn", "invalid relying party or origin");
+        let (first, others) = self.origins.split_first().ok_or_else(bad)?;
+        if self.rp_name.trim().is_empty()
+            || self.rp_name.len() > 128
+            || self.origins.len() > 16
+            || self.rp_id.ends_with('.')
+        {
+            return Err(bad());
+        }
+        for origin in &self.origins {
+            let host = origin.domain().ok_or_else(bad)?;
+            if !(host == self.rp_id
+                || host.strip_suffix(&self.rp_id).is_some_and(|s| s.ends_with('.')))
+                || !(origin.scheme() == "https"
+                    || (origin.scheme() == "http"
+                        && host == "localhost"
+                        && self.allow_insecure_localhost))
+                || !origin.username().is_empty()
+                || origin.password().is_some()
+                || origin.path() != "/"
+                || origin.query().is_some()
+                || origin.fragment().is_some()
+            {
+                return Err(bad());
+            }
+        }
+        let mut builder = WebauthnBuilder::new(&self.rp_id, first)
+            .map_err(|_| bad())?
+            .rp_name(&self.rp_name)
+            .timeout(std::time::Duration::from_secs(300));
+        for origin in others {
+            builder = builder.append_allowed_origin(origin);
+        }
+        builder.build().map_err(|_| bad())
+    }
+}
+
+#[cfg(test)]
+mod tests;

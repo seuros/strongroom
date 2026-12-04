@@ -4,6 +4,45 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[derive(Deserialize)]
+pub struct PasskeyOptions {
+    pub ceremony: String,
+    pub options: serde_json::Value,
+}
+
+#[derive(Serialize)]
+pub struct PasskeyFactorBegin<'a> {
+    pub challenge: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct PasskeyAssertion<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub challenge: Option<&'a str>,
+    pub ceremony: &'a str,
+    pub assertion: &'a serde_json::Value,
+}
+
+#[derive(Serialize)]
+pub struct PasskeyRegistration<'a> {
+    pub ceremony: &'a str,
+    pub attestation: &'a serde_json::Value,
+    pub label: &'a str,
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyRegistered {
+    pub credential_id: Uuid,
+    pub recovery_codes: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct PasskeyRemove<'a> {
+    pub credential_id: Uuid,
+    #[serde(flatten)]
+    pub proof: OidcStepUp<'a>,
+}
+
 /// Assertion submitted to `/auth/oidc` or `/oidc/link`.
 #[derive(Serialize)]
 pub struct OidcAssertion<'a> {

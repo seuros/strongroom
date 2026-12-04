@@ -7,6 +7,7 @@ pub mod events;
 pub mod login;
 pub mod mfa;
 pub mod oidc;
+pub mod passkey;
 pub mod password;
 pub mod password_change;
 pub mod personal_token;

@@ -1541,6 +1541,62 @@ Never link by email, even when the provider marks it verified. Entra email
 claims are not stable ownership proofs (nOAuth); Strongroom uses the tenant
 issuer and `tid|oid`. Other providers use the exact issuer and `sub`.
 
+## Passkeys (WebAuthn)
+
+Enable passkeys for a named account:
+
+```toml
+[accounts.users.webauthn]
+rp_id = "example.com"
+rp_name = "Example"
+origins = ["https://app.example.com"]
+```
+
+Origins must use HTTPS. For local development only, use `rp_id = "localhost"`
+and set `allow_insecure_localhost = true` to allow an HTTP localhost origin.
+The app relays the browser ceremony JSON; Strongroom verifies it. A begin
+response contains an opaque `ceremony` handle and browser `options` containing
+`publicKey`. Relay the options to `navigator.credentials.create` or `.get` and
+submit the resulting credential JSON with the handle. The serialized verifier
+state stays in PostgreSQL and is never sent to the browser. Ceremonies expire
+after at most five minutes.
+
+All paths below are POST under `/accounts/<name>`:
+
+| Path | Request |
+| --- | --- |
+| `/auth/passkey/begin` | `{}` |
+| `/auth/passkey/finish` | `ceremony`, `assertion` |
+| `/auth/mfa/passkey/begin` | `challenge` from the password or OIDC login response |
+| `/auth/mfa/passkey/finish` | `challenge`, `ceremony`, `assertion` |
+| `/auth/passkey/register/begin` | Session and step-up (`password` and `code` as applicable) |
+| `/auth/passkey/register/finish` | Session, `ceremony`, `attestation`, `label` |
+| `/auth/passkey/remove` | Session, `credential_id`, and step-up |
+| `/auth/passkey/step-up/begin` | Session and `{}` |
+
+For credential management, submit the current password if the member has
+one. Otherwise the session family must come from a federated or verified
+passkey login within the last ten minutes. If any second factor is active,
+also submit a fresh `code` (TOTP or recovery), or `ceremony` and `assertion`
+from the step-up route. Use the same session for both requests. Registration
+begin accepts an optional `display_name`; the user handle remains opaque.
+
+Registration requests a resident key. The passkey registration result does
+not expose a verified residency property: the browser's `credProps` signal
+is not signed. An explicit `rk: false` makes the credential second-factor
+only; an absent hint stays unknown. Primary login still requires a matching
+user handle in a valid, user-verified discoverable assertion.
+
+Discoverable primary login requires user verification and issues `amr = {hwk}`;
+it does not ask for TOTP afterward. A passkey used after password or OIDC
+yields `{pwd,hwk}` or `{fed,hwk}`. Failed second-factor assertions spend the
+same MFA budget as bad codes. Registration returns `credential_id` and
+`recovery_codes`; only enrollment of the first second factor supplies codes.
+Recovery codes can still be submitted to `/auth/mfa`. Removing the last
+second factor retires its recovery set. Removing a passkey cannot leave the
+user without a usable primary credential, and revokes sessions whose primary
+credential was that passkey.
+
 ## Not implemented
 
 - Mail. Strongroom sends none: the application mails the verification and

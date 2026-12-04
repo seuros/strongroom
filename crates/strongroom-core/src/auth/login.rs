@@ -196,6 +196,9 @@ pub async fn start_login(
     request: LoginRequest<'_>,
     policy: impl Into<LoginPolicy>,
 ) -> Result<PasswordLogin, Error> {
+    if request.identity_kind == "webauthn" {
+        return Err(AuthError::InvalidCredentials.into());
+    }
     let policy = policy.into();
     if let Some(result) = attempt_login(pool, request, policy).await? {
         return Ok(result);
@@ -294,7 +297,7 @@ async fn attempt_login(
         upgraded.ok_or(AuthError::InvalidCredentials)?;
     }
 
-    if has_active_totp(&mut tx, locked.user_id).await? {
+    if has_login_factor(&mut tx, locked.user_id, request.org_id).await? {
         let challenge = second_factor::issue(&mut tx, request, locked).await?;
         tx.commit().await?;
         return Ok(Some(PasswordLogin::MfaRequired(challenge)));
@@ -326,17 +329,16 @@ async fn attempt_login(
     })))
 }
 
-pub(super) async fn has_active_totp(
+pub(super) async fn has_login_factor(
     tx: &mut Transaction<'_, Postgres>,
-    user_id: Uuid,
+    user: Uuid,
+    org: Uuid,
 ) -> Result<bool, Error> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM credentials
-         WHERE user_id = $1 AND kind = 'totp' AND state = 'Active')",
-    )
-    .bind(user_id)
-    .fetch_one(&mut **tx)
-    .await?)
+        "SELECT EXISTS (SELECT 1 FROM credentials c LEFT JOIN identities i ON i.id = c.identity_id
+         WHERE c.user_id = $1 AND c.state = 'Active'
+           AND (c.kind = 'totp' OR (c.kind = 'webauthn' AND i.org_id = $2 AND i.state = 'Verified')))",
+    ).bind(user).bind(org).fetch_one(&mut **tx).await?)
 }
 
 /// Refuses before any verification ran, paying bounded dummy work instead.
@@ -420,4 +422,4 @@ impl fmt::Debug for LoginRequest<'_> {
 pub(super) mod second_factor;
 #[cfg(test)]
 mod tests;
-pub use second_factor::redeem_mfa;
+pub use second_factor::{begin_passkey_factor, redeem_mfa, redeem_mfa_code, redeem_passkey_factor};

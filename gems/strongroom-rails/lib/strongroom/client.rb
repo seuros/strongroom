@@ -147,6 +147,54 @@ module Strongroom
     rescue JSON::GeneratorError
       raise InvalidRequest, "invalid login payload", cause: nil
     end
+
+    def begin_passkey_login
+      passkey_options("auth/passkey/begin", {})
+    end
+
+    def finish_passkey_login(ceremony:, assertion:)
+      login_answer(request(:post, "auth/passkey/finish", body: JSON.generate(ceremony: ceremony, assertion: assertion)))
+    end
+
+    def begin_passkey_factor(challenge:)
+      challenge = challenge.challenge if challenge.is_a?(MfaRequired)
+      passkey_options("auth/mfa/passkey/begin", {challenge: challenge})
+    end
+
+    def finish_passkey_factor(challenge:, ceremony:, assertion:)
+      challenge = challenge.challenge if challenge.is_a?(MfaRequired)
+      login_answer(request(:post, "auth/mfa/passkey/finish",
+        body: JSON.generate(challenge: challenge, ceremony: ceremony, assertion: assertion)))
+    end
+
+    def begin_passkey_registration(token:, password: nil, code: nil)
+      passkey_options("auth/passkey/register/begin", {password: password, code: code}, token: token)
+    end
+
+    def finish_passkey_registration(token:, ceremony:, attestation:, label:)
+      response = request(:post, "auth/passkey/register/finish", token: token, status: 201,
+        body: JSON.generate(ceremony: ceremony, attestation: attestation, label: label))
+      JSON.parse(response.body)
+    rescue JSON::ParserError
+      raise ProtocolError, "invalid passkey registration response", cause: nil
+    end
+
+    def remove_passkey(token:, credential_id:, password: nil, code: nil)
+      request(:post, "auth/passkey/remove", token: token, status: 204,
+        body: JSON.generate(credential_id: credential_id, password: password, code: code))
+      nil
+    end
+
+    def passkey_options(path, body, token: nil)
+      result = JSON.parse(request(:post, path, token: token, body: JSON.generate(body)).body)
+      unless result.is_a?(Hash) && result["ceremony"].is_a?(String) && result["options"].is_a?(Hash)
+        raise ProtocolError, "invalid passkey options"
+      end
+      result
+    rescue JSON::ParserError
+      raise ProtocolError, "invalid passkey options", cause: nil
+    end
+    private :passkey_options
     private :authenticated
 
     def session(token:)

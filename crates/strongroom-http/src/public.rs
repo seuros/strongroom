@@ -176,9 +176,11 @@ fn shared_router(state: &Arc<PublicState>) -> Router {
             Action::Oidc | Action::OidcLink | Action::OidcUnlink => {
                 !routes.oidc_providers.is_empty()
             }
-            Action::Mfa | Action::MfaBegin | Action::MfaConfirm | Action::MfaRemove => {
-                state.mfa_key.is_some() && (routes.scope.is_some() || matches!(action, Action::Mfa))
+            Action::Mfa => state.mfa_key.is_some() || routes.webauthn.is_some(),
+            Action::MfaBegin | Action::MfaConfirm | Action::MfaRemove => {
+                state.mfa_key.is_some() && routes.scope.is_some()
             }
+            Action::Passkey(_) => routes.webauthn.is_some(),
             Action::Token => {
                 routes.scope.is_some()
                     && state.tokens.as_ref().is_some_and(|tokens| tokens.mints_for(routes.name()))
@@ -201,6 +203,7 @@ fn shared_router(state: &Arc<PublicState>) -> Router {
                 | Action::Oidc
                 | Action::OidcLink
                 | Action::OidcUnlink
+                | Action::Passkey(_)
                 | Action::Token => router.with_post(&path, endpoint.clone()),
                 Action::Logout => router.with_delete(&path, endpoint.clone()),
                 Action::Me => router.with_get(&path, endpoint.clone()),
@@ -235,10 +238,11 @@ enum Action {
     Oidc,
     OidcLink,
     OidcUnlink,
+    Passkey(passkey::CeremonyAction),
 }
 
 impl Action {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 23] = [
         Self::Login,
         Self::Logout,
         Self::Rotate,
@@ -254,6 +258,14 @@ impl Action {
         Self::Oidc,
         Self::OidcLink,
         Self::OidcUnlink,
+        Self::Passkey(passkey::CeremonyAction::LoginBegin),
+        Self::Passkey(passkey::CeremonyAction::LoginFinish),
+        Self::Passkey(passkey::CeremonyAction::FactorBegin),
+        Self::Passkey(passkey::CeremonyAction::FactorFinish),
+        Self::Passkey(passkey::CeremonyAction::RegisterBegin),
+        Self::Passkey(passkey::CeremonyAction::RegisterFinish),
+        Self::Passkey(passkey::CeremonyAction::Remove),
+        Self::Passkey(passkey::CeremonyAction::StepUpBegin),
     ];
 
     const fn path(self) -> &'static str {
@@ -274,6 +286,7 @@ impl Action {
             Self::Oidc => "/auth/oidc",
             Self::OidcLink => "/oidc/link",
             Self::OidcUnlink => "/oidc/unlink",
+            Self::Passkey(action) => action.path(),
         }
     }
 
@@ -291,6 +304,7 @@ impl Action {
             | Self::Oidc
             | Self::OidcLink
             | Self::OidcUnlink
+            | Self::Passkey(_)
             | Self::Token => "POST",
             Self::Logout => "DELETE",
             Self::Me => "GET",
@@ -381,6 +395,7 @@ impl Endpoint {
             | Action::MfaRemove
             | Action::Oidc
             | Action::OidcLink
+            | Action::Passkey(_)
             | Action::OidcUnlink => {
                 if let Ok(slot) = state.session_slots.try_acquire() {
                     Some(slot)
@@ -404,6 +419,9 @@ impl Endpoint {
             }
             action @ (Action::Mfa | Action::MfaBegin | Action::MfaConfirm | Action::MfaRemove) => {
                 mfa::handle(state, account, audit.client(), action, req).await
+            }
+            Action::Passkey(action) => {
+                passkey::handle(state, account, audit.client(), action, req).await
             }
         };
         drop(session_slot);
@@ -484,10 +502,9 @@ async fn login(
     let login = match state.db.run(|db| start_login(db, body.request(), policy)).await? {
         PasswordLogin::Session(login) => login,
         PasswordLogin::MfaRequired(challenge) => {
-            state
-                .mfa_key
-                .as_ref()
-                .ok_or(ApiError::Auth(strongroom_core::AuthError::InvalidCredentials))?;
+            if state.mfa_key.is_none() && account.webauthn.is_none() {
+                return Err(ApiError::Auth(strongroom_core::AuthError::InvalidCredentials));
+            }
             return Ok(json(
                 StatusCode::ACCEPTED,
                 serde_json::json!({"mfa_required": true, "challenge": challenge.expose()}),
@@ -515,6 +532,7 @@ async fn complete_login(
 
 mod mfa;
 mod oidc;
+mod passkey;
 
 async fn logout(
     state: &PublicState,

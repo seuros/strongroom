@@ -37,9 +37,11 @@ toml.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 url.workspace = true
 zeroize.workspace = true
+webauthn-rs.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+webauthn-authenticator-rs.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [lints]

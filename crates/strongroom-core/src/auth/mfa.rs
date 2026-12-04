@@ -7,7 +7,6 @@ use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::password::verify_and_upgrade;
 use super::session::{SessionScope, SessionToken};
 use super::totp::{SEED_BYTES, TotpError, TotpKey, matching_step};
 
@@ -41,9 +40,7 @@ crate::redacted::redacted_debug!(RecoveryCodes);
 #[derive(FromRow)]
 struct Member {
     user_id: Uuid,
-    credential_id: Uuid,
     identity_id: Uuid,
-    secret_hash: String,
 }
 
 const SESSION_MEMBER: &str = "\
@@ -51,7 +48,7 @@ SELECT s.user_id, s.credential_id, s.identity_id, c.secret_hash
 FROM session_context($1, $2) ctx
 JOIN sessions s ON s.id = ctx.session_id
 JOIN credentials c ON c.id = s.credential_id
-WHERE ctx.org_id = $3 AND ctx.app_id = $4 AND c.kind = 'password'";
+WHERE ctx.org_id = $3 AND ctx.app_id = $4";
 
 async fn member(
     db: impl sqlx::PgExecutor<'_>,
@@ -150,19 +147,12 @@ WITH activated AS (
     UPDATE credentials SET state = 'Active', last_used_step = $2, updated_at = clock_timestamp()
     WHERE id = $1 AND kind = 'totp' AND state = 'Pending'
     RETURNING id, user_id
-), revoked AS (
-    UPDATE credentials c SET state = 'Revoked', updated_at = clock_timestamp()
-    FROM activated a WHERE c.user_id = a.user_id AND c.kind = 'recovery_code' AND c.state = 'Active'
-    RETURNING c.id
-), inserted AS (
-    INSERT INTO credentials (user_id, kind, state, secret_hash)
-    SELECT user_id, 'recovery_code', 'Active', digest FROM activated, unnest($3::text[]) AS digest
 ), logged AS (
     INSERT INTO events
         (org_id, app_id, actor_type, actor_id, subject_type, subject_id, event_type, at,
          user_id, identity_id)
-    SELECT $4, $5, 'user', user_id, 'credential', id, 'MfaEnrolled',
-           clock_timestamp(), user_id, $6 FROM activated
+    SELECT $3, $4, 'user', user_id, 'credential', id, 'MfaEnrolled',
+           clock_timestamp(), user_id, $5 FROM activated
 )
 SELECT id FROM activated";
 
@@ -186,29 +176,58 @@ pub async fn confirm(
         .ok_or(EnrollmentError::Code)?;
     let seed = key.open(id, member.user_id, &encrypted)?;
     let step = matching_step(&seed, now, code).ok_or(EnrollmentError::Code)?;
+    sqlx::query_scalar::<_, Uuid>(CONFIRM)
+        .bind(id)
+        .bind(step)
+        .bind(scope.org_id)
+        .bind(scope.app_id)
+        .bind(member.identity_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let codes = first_recovery_set(&mut tx, member.user_id, id).await?;
+    tx.commit().await?;
+    Ok(codes)
+}
+
+pub(super) async fn first_recovery_set(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+    enrolled: Uuid,
+) -> Result<RecoveryCodes, EnrollmentError> {
+    let other: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM credentials WHERE user_id = $1 AND id <> $2
+         AND kind IN ('totp','webauthn') AND state = 'Active')",
+    )
+    .bind(user)
+    .bind(enrolled)
+    .fetch_one(&mut **tx)
+    .await?;
+    if other {
+        return Ok(RecoveryCodes(Vec::new()));
+    }
     let codes = (0..10)
         .map(|_| {
             random::<20>().map(|bytes| Zeroizing::new(Base64UrlUnpadded::encode_string(&bytes)))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let hashes: Vec<_> = codes.iter().map(|code| recovery_digest(code)).collect();
-    sqlx::query_scalar::<_, Uuid>(CONFIRM)
-        .bind(id)
-        .bind(step)
-        .bind(hashes)
-        .bind(scope.org_id)
-        .bind(scope.app_id)
-        .bind(member.identity_id)
-        .fetch_one(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    sqlx::query(
+        "INSERT INTO credentials (user_id, kind, state, secret_hash)
+        SELECT $1, 'recovery_code', 'Active', digest FROM unnest($2::text[]) AS digest",
+    )
+    .bind(user)
+    .bind(hashes)
+    .execute(&mut **tx)
+    .await?;
     Ok(RecoveryCodes(codes))
 }
 
 const REMOVE: &str = "\
 WITH revoked AS (
     UPDATE credentials SET state = 'Revoked', updated_at = clock_timestamp()
-    WHERE user_id = $1 AND kind IN ('totp', 'recovery_code') AND state IN ('Active', 'Pending')
+    WHERE user_id = $1 AND state IN ('Active', 'Pending') AND (kind = 'totp' OR
+        (kind = 'recovery_code' AND NOT EXISTS (SELECT 1 FROM credentials
+         WHERE user_id = $1 AND kind = 'webauthn' AND state = 'Active')))
     RETURNING id, kind
 ), invalidated AS (
     UPDATE tokens SET state = 'Revoked', updated_at = clock_timestamp()
@@ -233,17 +252,37 @@ pub async fn remove(
     scope: SessionScope,
     password: &str,
 ) -> Result<(), EnrollmentError> {
-    let before = member(pool, token, scope).await?;
-    verify_and_upgrade(before.secret_hash.clone(), password.to_owned()).await?;
-    let (mut tx, member) = lock_member(pool, token, scope).await?;
-    if before.credential_id != member.credential_id || before.secret_hash != member.secret_hash {
-        return Err(crate::Error::from(crate::AuthError::InvalidCredentials).into());
-    }
+    remove_with_proof(
+        pool,
+        token,
+        scope,
+        super::oidc::StepUp { password: Some(password), code: None, key: None, passkey: None },
+    )
+    .await
+}
+
+/// Removes TOTP after shared credential-management step-up.
+///
+/// # Errors
+///
+/// Refuses invalid sessions or proofs and propagates storage errors.
+pub async fn remove_with_proof(
+    pool: &PgPool,
+    token: &SessionToken,
+    scope: SessionScope,
+    proof: super::oidc::StepUp<'_>,
+) -> Result<(), EnrollmentError> {
+    let (mut tx, user) = super::oidc::session::lock_member(pool, scope, token, proof).await?;
+    let identity: Uuid =
+        sqlx::query_scalar("SELECT identity_id FROM sessions WHERE token_digest = $1")
+            .bind(&token.digest().as_bytes()[..])
+            .fetch_one(&mut *tx)
+            .await?;
     sqlx::query_scalar::<_, i64>(REMOVE)
-        .bind(member.user_id)
+        .bind(user)
         .bind(scope.org_id)
         .bind(scope.app_id)
-        .bind(member.identity_id)
+        .bind(identity)
         .fetch_one(&mut *tx)
         .await?;
     tx.commit().await?;

@@ -67,6 +67,8 @@ mod mfa;
 mod migration_tests;
 #[path = "postgres/oidc.rs"]
 mod oidc;
+#[path = "postgres/passkey.rs"]
+mod passkey;
 #[path = "postgres/passwords.rs"]
 mod passwords;
 #[path = "postgres/personal_tokens.rs"]

@@ -3,7 +3,7 @@ use super::{
     Request, Response, StatusCode, client, complete_login, header, json, read_body,
 };
 use strongroom_core::auth::{
-    login::redeem_mfa,
+    login::redeem_mfa_code,
     mfa::{self, EnrollmentError},
 };
 
@@ -22,8 +22,11 @@ struct Code {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Password {
-    password: String,
+struct RemovalProof {
+    password: Option<String>,
+    code: Option<String>,
+    ceremony: Option<String>,
+    assertion: Option<serde_json::Value>,
 }
 
 pub(super) async fn handle(
@@ -33,7 +36,6 @@ pub(super) async fn handle(
     action: Action,
     req: Request,
 ) -> Result<Response, ApiError> {
-    let key = state.mfa_key.as_ref().ok_or(ApiError::NOT_FOUND)?;
     let _admission = state.mfa_admission.admit(client.key())?;
     if matches!(action, Action::Mfa) {
         let replaced = account.cookie.presented_cookie(req.headers());
@@ -41,10 +43,20 @@ pub(super) async fn handle(
         let policy = LoginPolicy { ttl: state.sessions.ttl, unverified_grace: account.grace() };
         let result = state
             .db
-            .run(|db| redeem_mfa(db, account.scope, policy, key, &body.challenge, &body.code))
+            .run(|db| {
+                redeem_mfa_code(
+                    db,
+                    account.scope,
+                    policy,
+                    state.mfa_key.as_ref(),
+                    &body.challenge,
+                    &body.code,
+                )
+            })
             .await?;
         return complete_login(state, account, result, replaced).await;
     }
+    let key = state.mfa_key.as_ref().ok_or(ApiError::NOT_FOUND)?;
     let scope = account.scope.ok_or(ApiError::NOT_FOUND)?;
     let token = account.cookie.token(req.headers()).ok_or(ApiError::INVALID_SESSION)?;
     match action {
@@ -66,13 +78,24 @@ pub(super) async fn handle(
         }
         Action::MfaRemove => {
             state.password_change.admit()?;
-            let body: Password = decode(req).await?;
+            let body: RemovalProof = decode(req).await?;
             let session = state
                 .db
                 .run(|db| strongroom_core::auth::session::load_session_in_scope(db, &token, scope))
                 .await?;
             let _worker = state.password_change.work(session.user_id)?;
-            state.db.run(|db| mfa::remove(db, &token, scope, &body.password)).await?;
+            let rp = account.webauthn.as_ref().and_then(|config| config.build().ok());
+            let proof = strongroom_core::auth::oidc::StepUp {
+                password: body.password.as_deref(),
+                code: body.code.as_deref(),
+                key: Some(key),
+                passkey: super::passkey::step_up_proof(
+                    rp.as_ref(),
+                    body.ceremony.as_deref(),
+                    body.assertion.as_ref(),
+                ),
+            };
+            state.db.run(|db| mfa::remove_with_proof(db, &token, scope, proof)).await?;
             Ok((
                 StatusCode::NO_CONTENT,
                 [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -83,7 +106,7 @@ pub(super) async fn handle(
     }
 }
 
-async fn decode<T: serde::de::DeserializeOwned>(req: Request) -> Result<T, ApiError> {
+pub(super) async fn decode<T: serde::de::DeserializeOwned>(req: Request) -> Result<T, ApiError> {
     serde_json::from_slice(&read_body(req).await?).map_err(|_| ApiError::INVALID_JSON)
 }
 

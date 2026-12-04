@@ -12,12 +12,14 @@ pub(super) use keys::Provider;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Assertion {
+struct Redemption {
     provider: String,
     id_token: String,
     nonce: String,
     password: Option<String>,
     code: Option<String>,
+    ceremony: Option<String>,
+    assertion: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -26,16 +28,20 @@ struct Unlink {
     identity_id: Uuid,
     password: Option<String>,
     code: Option<String>,
+    ceremony: Option<String>,
+    assertion: Option<serde_json::Value>,
 }
 
 const fn proof<'a>(
     state: &'a PublicState,
     password: Option<&'a str>,
     code: Option<&'a str>,
+    passkey: Option<oidc::PasskeyProof<'a>>,
 ) -> oidc::StepUp<'a> {
-    oidc::StepUp { password, code, key: state.mfa_key.as_ref() }
+    oidc::StepUp { password, code, key: state.mfa_key.as_ref(), passkey }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) async fn handle(
     state: &PublicState,
     account: &Account,
@@ -45,6 +51,7 @@ pub(super) async fn handle(
 ) -> Result<Response, ApiError> {
     let _admission = state.oidc_admission.admit(client.key())?;
     let scope = account.scope.ok_or(ApiError::NOT_FOUND)?;
+    let rp = account.webauthn.as_ref().and_then(|config| config.build().ok());
     let member = account.cookie.token(req.headers());
     let replaced = account.cookie.presented_cookie(req.headers());
     let management = matches!(action, Action::OidcLink | Action::OidcUnlink);
@@ -73,14 +80,23 @@ pub(super) async fn handle(
                     scope,
                     &member,
                     body.identity_id,
-                    proof(state, body.password.as_deref(), body.code.as_deref()),
+                    proof(
+                        state,
+                        body.password.as_deref(),
+                        body.code.as_deref(),
+                        super::passkey::step_up_proof(
+                            rp.as_ref(),
+                            body.ceremony.as_deref(),
+                            body.assertion.as_ref(),
+                        ),
+                    ),
                 )
             })
             .await;
         audit_refusal(state, scope, result).await?;
         return Ok((StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response());
     }
-    let body: Assertion = serde_json::from_slice(&bytes).map_err(|_| ApiError::INVALID_JSON)?;
+    let body: Redemption = serde_json::from_slice(&bytes).map_err(|_| ApiError::INVALID_JSON)?;
     let denied = || ApiError::Auth(AuthError::InvalidCredentials);
     let provider = state
         .oidc_providers
@@ -106,7 +122,16 @@ pub(super) async fn handle(
                     scope,
                     &member,
                     &assertion,
-                    proof(state, body.password.as_deref(), body.code.as_deref()),
+                    proof(
+                        state,
+                        body.password.as_deref(),
+                        body.code.as_deref(),
+                        super::passkey::step_up_proof(
+                            rp.as_ref(),
+                            body.ceremony.as_deref(),
+                            body.assertion.as_ref(),
+                        ),
+                    ),
                 )
             })
             .await;
@@ -122,7 +147,9 @@ pub(super) async fn handle(
     match audit_refusal(state, scope, result).await? {
         PasswordLogin::Session(login) => complete_login(state, account, login, replaced).await,
         PasswordLogin::MfaRequired(challenge) => {
-            state.mfa_key.as_ref().ok_or_else(denied)?;
+            if state.mfa_key.is_none() && account.webauthn.is_none() {
+                return Err(denied());
+            }
             Ok(json(
                 StatusCode::ACCEPTED,
                 serde_json::json!({"mfa_required": true, "challenge": challenge.expose()}),

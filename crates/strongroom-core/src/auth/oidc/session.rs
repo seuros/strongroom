@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::VerifiedIdentity;
 use crate::auth::login::{
-    ISSUE_SESSION_SQL, LoginResult, PasswordLogin, has_active_totp, second_factor,
+    ISSUE_SESSION_SQL, LoginResult, PasswordLogin, has_login_factor, second_factor,
 };
 use crate::auth::session::{SessionScope, SessionToken};
 use crate::config::SessionTtl;
@@ -143,7 +143,7 @@ pub async fn federated_login(
     };
     consume(&mut tx, scope, &binding, assertion).await?;
     audit(&mut tx, scope, &binding, "OidcLogin").await?;
-    let result = if has_active_totp(&mut tx, binding.user_id).await? {
+    let result = if has_login_factor(&mut tx, binding.user_id, scope.org_id).await? {
         PasswordLogin::MfaRequired(
             second_factor::issue_bound(
                 &mut tx,
@@ -231,10 +231,18 @@ pub struct StepUp<'a> {
     pub password: Option<&'a str>,
     pub code: Option<&'a str>,
     pub key: Option<&'a crate::auth::totp::TotpKey>,
+    pub passkey: Option<PasskeyProof<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct PasskeyProof<'a> {
+    pub rp: &'a webauthn_rs::prelude::Webauthn,
+    pub ceremony: &'a str,
+    pub assertion: &'a serde_json::Value,
 }
 
 const SESSION_OWNER: &str = "\
-SELECT s.user_id, s.id, s.amr[1] = 'fed'
+SELECT s.user_id, s.id, s.amr[1] IN ('fed', 'hwk')
     AND s.root_issued_at > clock_timestamp() - interval '10 minutes'
 FROM session_context($1, $2) ctx JOIN sessions s ON s.id = ctx.session_id
 WHERE ctx.org_id = $3 AND ctx.app_id = $4";
@@ -244,7 +252,7 @@ SELECT id, secret_hash FROM credentials
 WHERE user_id = $1 AND kind = 'password' AND state = 'Active'
 ORDER BY id LIMIT 1";
 
-async fn lock_member(
+pub(in crate::auth) async fn lock_member(
     pool: &PgPool,
     scope: SessionScope,
     token: &SessionToken,
@@ -285,15 +293,30 @@ async fn lock_member(
     {
         return Err(AuthError::InvalidCredentials.into());
     }
-    if has_active_totp(&mut tx, user).await? {
-        let key = proof.key.ok_or(Error::MfaSecretUnreadable)?;
+    if has_login_factor(&mut tx, user, scope.org_id).await? {
         let throttled: bool =
             sqlx::query_scalar(second_factor::THROTTLED).bind(user).fetch_one(&mut *tx).await?;
         if throttled {
             return Err(AuthError::InvalidCredentials.into());
         }
-        if second_factor::prove(&mut tx, user, key, proof.code.unwrap_or_default()).await?.is_none()
-        {
+        let verified = if let Some(passkey) = proof.passkey {
+            crate::auth::passkey::prove_bound(
+                &mut tx,
+                scope,
+                passkey.rp,
+                user,
+                session,
+                passkey.ceremony,
+                passkey.assertion,
+                true,
+            )
+            .await?
+        } else if let Some(code) = proof.code {
+            second_factor::prove_code(&mut tx, user, proof.key, code).await?.is_some()
+        } else {
+            false
+        };
+        if !verified {
             let locked: Option<(i32, jiff_sqlx::Timestamp)> =
                 sqlx::query_as(second_factor::FAILURE)
                     .bind(None::<Uuid>)
@@ -364,15 +387,7 @@ WITH revoked AS (
     FROM identities i
     WHERE i.id = $1 AND i.org_id = $2 AND i.user_id = $3 AND i.kind = 'oidc'
       AND c.identity_id = i.id AND c.user_id = $3 AND c.kind = 'federated' AND c.state = 'Active'
-      AND EXISTS (
-        SELECT 1 FROM identities alternate JOIN credentials ac
-          ON ac.user_id = alternate.user_id
-          AND (ac.identity_id = alternate.id OR (ac.kind = 'password' AND ac.identity_id IS NULL))
-        WHERE alternate.user_id = $3 AND alternate.org_id = $2 AND alternate.id <> i.id
-          AND alternate.state = 'Verified' AND ac.state = 'Active'
-          AND ((alternate.kind = 'oidc' AND ac.kind = 'federated')
-               OR (alternate.kind <> 'oidc' AND ac.kind = 'password'))
-      )
+      AND has_other_login($3, $2, c.id)
     RETURNING c.user_id, c.identity_id, c.id AS credential_id
 ), retired AS (
     UPDATE identities i SET state = 'Disabled', value = 'unlinked:' || i.id::text,

@@ -81,7 +81,19 @@ async fn second_factor_is_single_use_and_rotation_retains_amr() {
             .await
             .is_err()
     );
-    mfa::remove(&pool, &recovery.token, scope, "password123").await.expect("remove");
+    mfa::remove_with_proof(
+        &pool,
+        &recovery.token,
+        scope,
+        strongroom_core::auth::oidc::StepUp {
+            password: Some("password123"),
+            code: Some(codes.0[1].as_str()),
+            key: Some(&key),
+            passkey: None,
+        },
+    )
+    .await
+    .expect("remove");
     load_session(&pool, &recovery.token).await.expect("removal preserves session");
     issue(&pool).await;
     cleanup(&pool, &schema).await;

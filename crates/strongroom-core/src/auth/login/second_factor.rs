@@ -7,11 +7,15 @@ use super::{
     LoginPolicy, LoginRequest, LoginResult, MfaChallenge, PgPool, Postgres, SessionState,
     SessionToken, Transaction, Uuid,
 };
+use crate::auth::passkey::{self, Ceremony};
+use crate::auth::session::SessionScope;
 use crate::auth::{
     mfa::recovery_digest,
     totp::{TotpKey, matching_step},
 };
 use crate::config::SessionTtl;
+use serde_json::Value;
+use webauthn_rs::prelude::Webauthn;
 
 const ISSUE: &str = "\
 INSERT INTO tokens
@@ -172,29 +176,139 @@ pub async fn redeem_mfa(
     challenge: &str,
     code: &str,
 ) -> Result<LoginResult, Error> {
+    redeem_mfa_code(pool, scope, policy, Some(key), challenge, code).await
+}
+
+/// Redeems a text proof. A recovery code does not require a TOTP key.
+///
+/// # Errors
+///
+/// Refuses invalid challenges and codes, or returns a storage error.
+pub async fn redeem_mfa_code(
+    pool: &PgPool,
+    scope: Option<SessionScope>,
+    policy: LoginPolicy,
+    key: Option<&TotpKey>,
+    challenge: &str,
+    code: &str,
+) -> Result<LoginResult, Error> {
+    redeem(pool, scope, policy, challenge, Proof::Code(key, code)).await
+}
+
+enum Proof<'a> {
+    Code(Option<&'a TotpKey>, &'a str),
+    Passkey(&'a Webauthn, &'a str, &'a Value),
+}
+
+/// Consumes a passkey MFA ceremony and redeems its parent challenge.
+///
+/// # Errors
+///
+/// Refuses invalid challenges, ceremonies and assertions.
+pub async fn redeem_passkey_factor(
+    pool: &PgPool,
+    scope: SessionScope,
+    policy: LoginPolicy,
+    challenge: &str,
+    rp: &Webauthn,
+    ceremony: &str,
+    assertion: &Value,
+) -> Result<LoginResult, Error> {
+    redeem(pool, Some(scope), policy, challenge, Proof::Passkey(rp, ceremony, assertion)).await
+}
+
+async fn lookup(
+    pool: &PgPool,
+    scope: Option<SessionScope>,
+    challenge: &str,
+) -> Result<Challenge, Error> {
     if challenge.len() != 48 || !challenge.starts_with("srm1_") {
         return Err(AuthError::InvalidCredentials.into());
     }
-    let challenge: Challenge = sqlx::query_as(LOOKUP)
+    sqlx::query_as(LOOKUP)
         .bind(&digest(challenge)[..])
         .bind(scope.map(|s| s.org_id))
         .bind(scope.map(|s| s.app_id))
         .fetch_optional(pool)
         .await?
-        .ok_or(AuthError::InvalidCredentials)?;
+        .ok_or_else(|| AuthError::InvalidCredentials.into())
+}
+
+/// Starts passkey MFA for the challenge's exact user and namespace.
+///
+/// # Errors
+///
+/// Refuses invalid or blocked challenges or users without a usable passkey.
+pub async fn begin_passkey_factor(
+    pool: &PgPool,
+    scope: SessionScope,
+    policy: LoginPolicy,
+    challenge: &str,
+    rp: &Webauthn,
+) -> Result<Ceremony, Error> {
+    let challenge = lookup(pool, Some(scope), challenge).await?;
     let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
-    let verified = lock_binding(&mut tx, &challenge, policy).await?;
+    lock_binding(&mut tx, &challenge, policy).await?;
+    check_budget(&mut tx, &challenge).await?;
+    let options = passkey::begin_factor(
+        &mut tx,
+        scope,
+        rp,
+        challenge.user_id,
+        challenge.identity_id,
+        challenge.id,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(options)
+}
+
+async fn check_budget(
+    tx: &mut Transaction<'_, Postgres>,
+    challenge: &Challenge,
+) -> Result<(), Error> {
     let live = sqlx::query_scalar::<_, Uuid>(LIVE)
         .bind(challenge.id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .is_some();
     let throttled: bool =
-        sqlx::query_scalar(THROTTLED).bind(challenge.user_id).fetch_one(&mut *tx).await?;
+        sqlx::query_scalar(THROTTLED).bind(challenge.user_id).fetch_one(&mut **tx).await?;
     if !live || throttled {
         return Err(AuthError::InvalidCredentials.into());
     }
-    let Some(factor) = prove(&mut tx, challenge.user_id, key, code).await? else {
+    Ok(())
+}
+
+async fn redeem(
+    pool: &PgPool,
+    scope: Option<SessionScope>,
+    policy: LoginPolicy,
+    challenge: &str,
+    proof: Proof<'_>,
+) -> Result<LoginResult, Error> {
+    let challenge = lookup(pool, scope, challenge).await?;
+    let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
+    let verified = lock_binding(&mut tx, &challenge, policy).await?;
+    check_budget(&mut tx, &challenge).await?;
+    let factor = match proof {
+        Proof::Code(key, code) => prove_code(&mut tx, challenge.user_id, key, code).await?,
+        Proof::Passkey(rp, ceremony, assertion) => {
+            let scope = scope.ok_or(AuthError::InvalidCredentials)?;
+            passkey::prove_factor(
+                &mut tx,
+                scope,
+                rp,
+                challenge.user_id,
+                challenge.id,
+                ceremony,
+                assertion,
+            )
+            .await?
+            .then_some("hwk")
+        }
+    };
+    let Some(factor) = factor else {
         let locked: Option<(i32, jiff_sqlx::Timestamp)> = sqlx::query_as(FAILURE)
             .bind(challenge.id)
             .bind(None::<Uuid>)
@@ -268,20 +382,21 @@ const BURN: &str = "\
 UPDATE credentials SET state = 'Revoked', updated_at = clock_timestamp()
 WHERE user_id = $1 AND kind = 'recovery_code' AND state = 'Active' AND secret_hash = $2";
 
-pub(in crate::auth) async fn prove(
+pub(in crate::auth) async fn prove_code(
     tx: &mut Transaction<'_, Postgres>,
     user: Uuid,
-    key: &TotpKey,
+    key: Option<&TotpKey>,
     code: &str,
 ) -> Result<Option<&'static str>, Error> {
-    let current: Option<(Uuid, Vec<u8>, i64)> =
-        sqlx::query_as(FACTOR).bind(user).fetch_optional(&mut **tx).await?;
-    let Some((id, encrypted, now)) = current else { return Ok(None) };
     if code.len() == 27 {
         let burned =
             sqlx::query(BURN).bind(user).bind(recovery_digest(code)).execute(&mut **tx).await?;
         return Ok((burned.rows_affected() == 1).then_some("recovery"));
     }
+    let current: Option<(Uuid, Vec<u8>, i64)> =
+        sqlx::query_as(FACTOR).bind(user).fetch_optional(&mut **tx).await?;
+    let Some((id, encrypted, now)) = current else { return Ok(None) };
+    let key = key.ok_or(Error::MfaSecretUnreadable)?;
     // A key mismatch must surface as a fault, not as the user's bad code:
     // counting it would lock out every enrolled user after a key mistake.
     let seed = key.open(id, user, &encrypted).map_err(|_| Error::MfaSecretUnreadable)?;
@@ -308,7 +423,8 @@ async fn finish(
     if consumed.rows_affected() != 1 {
         return Err(AuthError::InvalidCredentials.into());
     }
-    log(tx, challenge.id, if factor == "otp" { "MfaVerified" } else { "MfaRecoveryUsed" }).await?;
+    log(tx, challenge.id, if factor == "recovery" { "MfaRecoveryUsed" } else { "MfaVerified" })
+        .await?;
     sqlx::query(CLEARED).bind(challenge.user_id).execute(&mut **tx).await?;
     let token = SessionToken::generate().map_err(|_| Error::SessionTokenGeneration)?;
     let (session_id, expires_at): (Uuid, jiff_sqlx::Timestamp) = sqlx::query_as(ISSUE_SESSION_SQL)

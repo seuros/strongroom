@@ -150,7 +150,9 @@ DELETE FROM sessions s USING due WHERE s.id = due.id";
 const DELETE_TOKENS_SQL: &str = "\
 WITH due AS (
     SELECT id FROM tokens
-    WHERE expires_at < clock_timestamp() - make_interval(days => $2)
+    WHERE expires_at < clock_timestamp() - CASE
+        WHEN kind IN ('webauthn_registration','webauthn_authentication') THEN interval '0'
+        ELSE make_interval(days => $2) END
     ORDER BY expires_at
     LIMIT $1 FOR UPDATE SKIP LOCKED
 )
