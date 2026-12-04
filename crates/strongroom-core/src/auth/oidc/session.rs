@@ -277,15 +277,7 @@ pub(in crate::auth) async fn lock_member(
         )
         .await?;
     }
-    let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
-    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
-        .bind(user)
-        .fetch_one(&mut *tx)
-        .await?;
-    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
-        .bind(session)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let mut tx = lock_step_up_rows(pool, user, session).await?;
     let current = lookup().fetch_optional(&mut *tx).await?;
     if !current.is_some_and(|(owner, id, fresh)| {
         owner == user && id == session && (snapshot.is_some() || fresh)
@@ -342,8 +334,36 @@ pub(in crate::auth) async fn lock_member(
             return Err(AuthError::InvalidCredentials.into());
         }
         sqlx::query(second_factor::CLEARED).bind(user).execute(&mut *tx).await?;
+        // Spend the proof even if the operation refuses or its database work fails.
+        // Release both locks before reacquiring them in the same order, then
+        // revalidate the session and password snapshot across the gap.
+        tx.commit().await?;
+        tx = lock_step_up_rows(pool, user, session).await?;
+        if !lookup().fetch_optional(&mut *tx).await?.is_some_and(|(owner, id, fresh)| {
+            owner == user && id == session && (snapshot.is_some() || fresh)
+        }) || password().fetch_optional(&mut *tx).await? != snapshot
+        {
+            return Err(AuthError::InvalidCredentials.into());
+        }
     }
     Ok((tx, user))
+}
+
+async fn lock_step_up_rows(
+    pool: &PgPool,
+    user: Uuid,
+    session: Uuid,
+) -> Result<Transaction<'static, Postgres>, Error> {
+    let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(session)
+        .fetch_optional(&mut *tx)
+        .await?;
+    Ok(tx)
 }
 
 const LINK: &str = "\

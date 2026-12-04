@@ -1170,7 +1170,7 @@ async fn the_last_primary_login_cannot_be_removed() {
         &pool,
         &session.token,
         &mut spare,
-        rp::StepUp { code: Some(&first.codes[1]), ..no_proof() },
+        rp::StepUp { code: Some(&first.codes[4]), ..no_proof() },
     )
     .await;
     let other_session =
@@ -1503,6 +1503,31 @@ async fn begin_with(
     proof: rp::StepUp<'_>,
 ) -> Result<passkey::Ceremony, Error> {
     passkey::begin_registration(pool, SCOPE, &relying_party(), token, proof).await
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn refused_credential_change_still_spends_each_step_up_proof() {
+    let (pool, schema) = seeded_database("pkburn").await;
+    let member = issue(&pool).await;
+    let key = TotpKey::new(&[7; 32]).expect("key");
+    let (seed, step, codes) = super::oidc::enroll_through_api(&pool, &member.token, &key).await;
+    let mut device = Device::new();
+    register(&pool, &member.token, &mut device, with_code(Some(&codes[0]), &key)).await;
+    let assertion = StepUpProof::new(&pool, &member.token, &mut device).await;
+    let code = super::mfa::totp(&seed, step + 1);
+    for (first, replay) in [
+        (with_code(Some(&codes[1]), &key), with_code(Some(&codes[1]), &key)),
+        (with_code(Some(&code), &key), with_code(Some(&code), &key)),
+        (assertion.with_password(), assertion.with_password()),
+    ] {
+        refused(passkey::remove(&pool, SCOPE, &member.token, Uuid::nil(), first).await);
+        refused(begin_with(&pool, &member.token, replay).await);
+    }
+    begin_with(&pool, &member.token, with_code(Some(&codes[2]), &key))
+        .await
+        .expect("fresh proof still works");
+    cleanup(&pool, &schema).await;
 }
 
 async fn credential_state(pool: &PgPool, id: Uuid) -> String {
