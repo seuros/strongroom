@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.6.0...strongroom-rails-v0.7.0) (2026-12-04)
+
+
+### Features
+
+* **strongroom-rails:** Strongroom::Delegation: OAuth 2.1 adapter, route-bound bearer guard, atomic consent stores, settings helpers ([13bb56a](https://github.com/seuros/strongroom/commit/13bb56a95623697d995e7b6459719ffed0f914c2))
+
 ## [0.6.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.5.1...strongroom-rails-v0.6.0) (2026-11-30)
 
 
