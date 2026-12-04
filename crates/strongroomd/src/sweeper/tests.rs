@@ -35,8 +35,16 @@ async fn sweep_when_free(
     guard: &WeakShutdownGuard,
 ) -> PruneReport {
     for _ in 0..250 {
-        if let Some(swept) =
-            sweep(pool, schema, RetentionConfig::default(), 2, guard).await.expect("sweep")
+        if let Some(swept) = sweep(
+            pool,
+            schema,
+            RetentionConfig::default(),
+            &DelegationRetention::default(),
+            2,
+            guard,
+        )
+        .await
+        .expect("sweep")
         {
             return swept;
         }
@@ -59,7 +67,15 @@ async fn a_sweep_drains_its_backlog_alone_and_stops_between_rounds_on_shutdown()
 
     // Another daemon is sweeping: this one skips the interval.
     let held = PruneLock::try_acquire(&pool, &schema).await.expect("lock").expect("free");
-    let skipped = sweep(&pool, &schema, RetentionConfig::default(), 2, &guard).await;
+    let skipped = sweep(
+        &pool,
+        &schema,
+        RetentionConfig::default(),
+        &DelegationRetention::default(),
+        2,
+        &guard,
+    )
+    .await;
     assert_eq!(skipped.expect("sweep"), None);
     drop(held);
     // Rounds of two until one comes in short: the whole backlog.

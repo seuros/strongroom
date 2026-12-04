@@ -67,9 +67,46 @@ fn admin_commands_are_explicit() {
         parse(&["prune", "--limit", "25"]).expect("bounded prune").command,
         AdminCommand::Prune(Prune { limit: 25 })
     );
+    let added = parse(&[
+        "delegation-client",
+        "add",
+        "--namespace",
+        "users",
+        "--name",
+        "Claude",
+        "--redirect-uri",
+        "https://claude.ai/api/mcp/auth_callback",
+        "--redirect-uri",
+        "http://127.0.0.1/callback",
+    ])
+    .expect("add a client");
+    assert_matches!(
+        added.command,
+        AdminCommand::DelegationClient(DelegationClient {
+            command: DelegationClientCommand::Add(DelegationClientAdd { namespace, name, redirect_uri })
+        }) if namespace == "users" && name == "Claude" && redirect_uri.len() == 2
+    );
+    assert_matches!(
+        parse(&["delegation-client", "list", "--namespace", "users"]).expect("list").command,
+        AdminCommand::DelegationClient(DelegationClient {
+            command: DelegationClientCommand::List(DelegationClientList { .. })
+        })
+    );
+    assert_matches!(
+        parse(&["delegation-client", "remove", "--namespace", "users", "0190-x"]).expect("remove").command,
+        AdminCommand::DelegationClient(DelegationClient {
+            command: DelegationClientCommand::Remove(DelegationClientRemove { client_id, .. })
+        }) if client_id == "0190-x"
+    );
     for argv in [
         &[][..],
         &["serve"],
+        &["delegation-client"],
+        &["delegation-client", "add", "--namespace", "users"],
+        &["delegation-client", "list"],
+        &["delegation-client", "remove", "--namespace", "users"],
+        &["delegation-client", "remove", "--namespace", "users", "a", "b"],
+        &["delegation-client", "retire", "--namespace", "users", "a"],
         &["migrate", "extra"],
         &["provision"],
         &["provision", "--apply"],

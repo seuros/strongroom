@@ -27,6 +27,7 @@ use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 
 pub mod cli;
+mod delegation_client;
 mod document;
 mod provision;
 mod replace_password;
@@ -158,6 +159,7 @@ pub async fn run_public(boot: Boot) -> anyhow::Result<()> {
             pool.clone(),
             config.database.schema.clone(),
             config.retention,
+            prune::DelegationRetention::from_accounts(&config.accounts),
             every,
             shutdown.guard_weak(),
         ));
@@ -207,13 +209,28 @@ async fn prune(config: &Config, limit: u32) -> anyhow::Result<()> {
     let pool = pool::connect_with(&config.database, Timeouts::MAINTENANCE)
         .await
         .context("connecting to the database for pruning")?;
-    let swept = prune::prune(&pool, config.retention, limit).await;
+    let delegation = prune::DelegationRetention::from_accounts(&config.accounts);
+    let swept = prune::prune(&pool, config.retention, &delegation, limit).await;
     pool.close().await;
     let swept = swept.context("pruning sessions and events")?;
     println!(
         "expired {} sessions, deleted {} sessions, {} verification and recovery links and {} \
          events (limit {limit} per class)",
         swept.expired, swept.sessions, swept.tokens, swept.events
+    );
+    println!(
+        "delegation: revoked {} grants and invalidated {} codes of retired clients; deleted {} \
+         codes, {} disconnect receipts, {} grants, {} personal tokens, {} spent refresh tokens \
+         and {} clients; {} left for a later run",
+        swept.retired_grants,
+        swept.retired_codes,
+        swept.codes,
+        swept.disconnects,
+        swept.grants,
+        swept.personal_tokens,
+        swept.refresh_tokens,
+        swept.clients,
+        swept.deferred,
     );
     Ok(())
 }
@@ -296,6 +313,9 @@ pub async fn run_admin(cli: cli::Admin) -> anyhow::Result<()> {
             replace_password::run(&command.document, command.apply, &config).await
         }
         cli::AdminCommand::Prune(command) => prune(&config, command.limit).await,
+        cli::AdminCommand::DelegationClient(command) => {
+            delegation_client::run(command.command, &config).await
+        }
     }
 }
 

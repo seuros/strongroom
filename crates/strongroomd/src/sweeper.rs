@@ -1,12 +1,13 @@
 //! The daemon's own retention sweeps, when `[retention]
 //! prune_interval_minutes` asks for them: a bounded `strongroom-admin prune`
 //! repeated until nothing is due, by one daemon of the database at a time.
+//! Each round runs the delegated-grant retirement sweep first.
 
 use std::time::Duration;
 
 use sqlx::PgPool;
 use strongroom_core::config::{RetentionConfig, SchemaName};
-use strongroom_core::db::prune::{PruneLock, PruneReport};
+use strongroom_core::db::prune::{DelegationRetention, PruneLock, PruneReport};
 use strongroom_http::{ServeError, WeakShutdownGuard};
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -28,6 +29,7 @@ pub async fn run(
     pool: PgPool,
     schema: SchemaName,
     retention: RetentionConfig,
+    delegation: DelegationRetention,
     every: Duration,
     guard: WeakShutdownGuard,
 ) -> Result<(), ServeError> {
@@ -41,12 +43,21 @@ pub async fn run(
         }
         // Shutdown waits for the round under way, never for the next tick.
         let _sweeping = guard.clone().upgrade();
-        match sweep(&pool, &schema, retention, batch, &guard).await {
+        match sweep(&pool, &schema, retention, &delegation, batch, &guard).await {
             Ok(Some(swept)) if !swept.is_empty() => tracing::info!(
                 expired = swept.expired,
                 sessions = swept.sessions,
                 tokens = swept.tokens,
                 events = swept.events,
+                retired_grants = swept.retired_grants,
+                retired_codes = swept.retired_codes,
+                codes = swept.codes,
+                disconnects = swept.disconnects,
+                grants = swept.grants,
+                personal_tokens = swept.personal_tokens,
+                refresh_tokens = swept.refresh_tokens,
+                clients = swept.clients,
+                deferred = swept.deferred,
                 "retention sweep",
             ),
             Ok(Some(_)) => tracing::debug!("retention sweep: nothing due"),
@@ -64,6 +75,7 @@ async fn sweep(
     pool: &PgPool,
     schema: &SchemaName,
     retention: RetentionConfig,
+    delegation: &DelegationRetention,
     batch: u32,
     guard: &WeakShutdownGuard,
 ) -> Result<Option<PruneReport>, sqlx::Error> {
@@ -74,7 +86,7 @@ async fn sweep(
     tokio::pin!(stopping);
     let mut total = PruneReport::default();
     for _ in 0..MAX_ROUNDS {
-        let round = lock.prune(retention, batch).await?;
+        let round = lock.prune(retention, delegation, batch).await?;
         total += round;
         if round.drained(batch) {
             break;

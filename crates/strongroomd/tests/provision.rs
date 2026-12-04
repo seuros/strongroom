@@ -230,3 +230,104 @@ async fn postgres_cli_provision_preview_apply_and_retry() {
 async fn postgres_cli_replace_password_preview_apply_retry_and_refusals() {
     in_disposable_schema("replace", exercise_replacement).await;
 }
+
+/// `strongroom-admin <args>` with `config`, like an operator types it.
+fn admin(config: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_strongroom-admin"))
+        .env("STRONGROOM_CONFIG", config)
+        .env("RUST_LOG", "off")
+        .args(args)
+        .output()
+        .expect("launch real CLI")
+}
+
+async fn exercise_delegation_clients(pool: PgPool, config_text: String) {
+    let delegating =
+        config_text.replacen("[server]\n", "[server]\nservice_listen = \"127.0.0.1:8082\"\n", 1)
+            + "\n[accounts.users]\ntable = \"users\"\n\
+         org_id = \"00000000-0000-7000-8000-000000000001\"\n\
+         app_id = \"00000000-0000-7000-8000-000000000002\"\n\
+         service_key_env = \"STRONGROOM_USERS_SERVICE_KEY\"\n\
+         [accounts.users.delegation]\nresources = [\"https://rog.usaid.com/mcp\"]\n";
+    let config_file = private_file(&delegating);
+    let config = config_file.path();
+    let listed = admin(config, &["delegation-client", "list", "--namespace", "users"]);
+    assert_eq!(stdout(&listed), "no clients");
+
+    let added = admin(
+        config,
+        &[
+            "delegation-client",
+            "add",
+            "--namespace",
+            "users",
+            "--name",
+            "Claude Code",
+            "--redirect-uri",
+            "http://127.0.0.1/callback",
+        ],
+    );
+    let receipt = stdout(&added).strip_prefix("registered ").expect("registered").to_owned();
+    let client_id = receipt
+        .split(' ')
+        .find_map(|token| token.strip_prefix("client_id="))
+        .expect("client id")
+        .to_owned();
+    assert!(receipt.contains("origin=preregistered"), "{receipt}");
+    let origin: String = sqlx::query_scalar("SELECT origin FROM delegated_clients")
+        .fetch_one(&pool)
+        .await
+        .expect("stored client");
+    assert_eq!(origin, "preregistered");
+
+    let listed = admin(config, &["delegation-client", "list", "--namespace", "users"]);
+    assert_eq!(
+        stdout(&listed),
+        format!("{client_id} preregistered active \"Claude Code\" http://127.0.0.1/callback")
+    );
+    let removed =
+        admin(config, &["delegation-client", "remove", "--namespace", "users", &client_id]);
+    assert!(stdout(&removed).starts_with(&format!("retired client_id={client_id}")));
+    assert!(stdout(&removed).contains("prune"));
+    let again = admin(config, &["delegation-client", "remove", "--namespace", "users", &client_id]);
+    assert!(stdout(&again).starts_with("unchanged:"));
+    let listed = admin(config, &["delegation-client", "list", "--namespace", "users"]);
+    assert!(stdout(&listed).contains(" retired "));
+
+    for (args, needle) in [
+        (
+            &[
+                "delegation-client",
+                "add",
+                "--namespace",
+                "users",
+                "--name",
+                "Bad",
+                "--redirect-uri",
+                "http://evil.test/cb",
+            ][..],
+            "invalid delegation request",
+        ),
+        (&["delegation-client", "remove", "--namespace", "users", "not-a-uuid"], "UUID"),
+        (
+            &[
+                "delegation-client",
+                "remove",
+                "--namespace",
+                "users",
+                "00000000-0000-7000-8000-00000000ffff",
+            ],
+            "no client",
+        ),
+        (&["delegation-client", "list", "--namespace", "nope"], "no namespace"),
+    ] {
+        let output = admin(config, args);
+        assert!(refused(&output).contains(needle), "{args:?}: {output:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_cli_delegation_clients_add_list_and_retire() {
+    in_disposable_schema("delegation", exercise_delegation_clients).await;
+}

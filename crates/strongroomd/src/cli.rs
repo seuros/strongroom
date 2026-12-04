@@ -48,6 +48,7 @@ pub enum AdminCommand {
     Provision(Provision),
     ReplacePassword(ReplacePassword),
     Prune(Prune),
+    DelegationClient(DelegationClient),
 }
 
 /// Create or upgrade the configured schema. Needs schema-owner credentials;
@@ -67,6 +68,65 @@ pub struct Prune {
     /// Maximum rows per class in one sweep
     #[usage(long, default = "10000", value_name = "ROWS")]
     pub limit: u32,
+}
+
+/// Manage a namespace's delegated-grant clients: preregistered ones (added by
+/// the operator, never through the service API) and retirement of any client.
+#[derive(Args, Debug)]
+pub struct DelegationClient {
+    #[usage(subcommand)]
+    pub command: DelegationClientCommand,
+}
+
+#[derive(Subcommands, Debug)]
+pub enum DelegationClientCommand {
+    Add(DelegationClientAdd),
+    List(DelegationClientList),
+    Remove(DelegationClientRemove),
+}
+
+/// Preregister a client in a namespace with `[accounts.<name>.delegation]`.
+///
+/// Its name is shown on the consent page as a verified one. Prints the new
+/// client ID, which the operator hands to the client's developer.
+#[derive(Args, Debug)]
+#[usage(effect = "write", args_override_self = false)]
+pub struct DelegationClientAdd {
+    /// Namespace (`[accounts.<name>]`)
+    #[usage(long, value_name = "NAME")]
+    pub namespace: String,
+    /// Client name, 1 to 80 characters
+    #[usage(long, value_name = "NAME")]
+    pub name: String,
+    /// Redirect URI, 1 to 5 of them: https, or http on a loopback host
+    #[usage(long = "redirect-uri", value_name = "URI")]
+    pub redirect_uri: Vec<String>,
+}
+
+/// List a namespace's clients, retired ones included until prune removes them.
+#[derive(Args, Debug)]
+#[usage(effect = "read", args_override_self = false)]
+pub struct DelegationClientList {
+    /// Namespace (`[accounts.<name>]`)
+    #[usage(long, value_name = "NAME")]
+    pub namespace: String,
+}
+
+/// Retire a client of any origin.
+///
+/// Its retirement is committed at once and every request of the client is
+/// denied from then on; its grants are revoked and its pending codes
+/// invalidated by the retirement sweep, which `prune` (and the daemon's own
+/// sweeper) run first. The row stays until prune can remove it.
+#[derive(Args, Debug)]
+#[usage(effect = "write", args_override_self = false)]
+pub struct DelegationClientRemove {
+    /// Namespace (`[accounts.<name>]`)
+    #[usage(long, value_name = "NAME")]
+    pub namespace: String,
+    /// The client ID to retire
+    #[usage(arg, value_name = "CLIENT_ID")]
+    pub client_id: String,
 }
 
 /// Import one pre-hashed account from an owner-only document. Previews and
