@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "name": "a concurrent double consume of one transaction: at most one wins",
+      "put": [
+        {
+          "id": "t1",
+          "browser_session": "b1",
+          "ttl_seconds": 600
+        }
+      ],
+      "steps": [
+        {
+          "consume": {
+            "id": "t1",
+            "browser_session": "b2"
+          },
+          "concurrent": 1,
+          "expect_winners": 0,
+          "note": "another browser gets nothing and leaves it in place"
+        },
+        {
+          "consume": {
+            "id": "t1",
+            "browser_session": "b1"
+          },
+          "concurrent": 16,
+          "expect_winners": 1
+        },
+        {
+          "consume": {
+            "id": "t1",
+            "browser_session": "b1"
+          },
+          "concurrent": 1,
+          "expect_winners": 0,
+          "note": "consumed means gone"
+        }
+      ]
+    },
+    {
+      "name": "an expired transaction is never handed out",
+      "put": [
+        {
+          "id": "t2",
+          "browser_session": "b1",
+          "ttl_seconds": 0
+        }
+      ],
+      "steps": [
+        {
+          "consume": {
+            "id": "t2",
+            "browser_session": "b1"
+          },
+          "concurrent": 1,
+          "expect_winners": 0
+        }
+      ]
+    },
+    {
+      "name": "an unknown transaction",
+      "put": [],
+      "steps": [
+        {
+          "consume": {
+            "id": "nope",
+            "browser_session": "b1"
+          },
+          "concurrent": 1,
+          "expect_winners": 0
+        }
+      ]
+    }
+  ]
+}

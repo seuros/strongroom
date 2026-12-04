@@ -3,16 +3,60 @@ name = "strongroom"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Strongroom authentication kernel as a library: re-exports strongroom-core"
+description = "Strongroom client SDK: the delegated-grant rules, a typed service-API client, a framework-neutral OAuth 2.1 adapter, offline audience-token verification and rama helpers"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords = ["authentication", "postgres", "session", "password", "login"]
-categories = ["authentication", "database"]
+keywords = ["authentication", "oauth", "pkce", "mcp", "session"]
+categories = ["authentication", "web-programming::http-client"]
+include = ["src/**/*", "conformance/**/*", "tests/**/*", "Cargo.toml", "LICENSE"]
+
+# Light on purpose: no database driver, no password hashing, never the kernel.
+# `strongroom-core` depends on this crate with `default-features = false` for
+# the shared rules alone; CI fails the build if the normal dependency tree
+# reaches sqlx, argon2, bcrypt, strongroom-core or strongroom-http.
+[features]
+default = ["client", "oauth"]
+# The typed service-API client over a pluggable transport, with a plain
+# HTTP/1.1 transport (rama) for the loopback service listener.
+client = [
+    "dep:jiff",
+    "dep:rama",
+    "dep:rama-http-backend",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:uuid",
+    "dep:getrandom",
+]
+# The framework-neutral OAuth 2.1 adapter: discovery, registration,
+# authorization and token parsing, transactions, error mapping, challenges.
+oauth = ["client"]
+# Offline verification of audience tokens (EdDSA) against a JWK set.
+jwt = ["dep:ring", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:jiff", "dep:uuid", "dep:tokio"]
+# rama routes for the OAuth endpoints and a bearer-introspection service.
+rama = ["oauth"]
 
 [dependencies]
-strongroom-core.workspace = true
+base64ct.workspace = true
+sha2.workspace = true
+url.workspace = true
+getrandom = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
+rama = { workspace = true, optional = true, features = ["net", "tcp"] }
+rama-http-backend = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["net", "sync", "time"] }
+uuid = { workspace = true, optional = true, features = ["serde"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
 
 [lints]
 workspace = true

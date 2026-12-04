@@ -12,6 +12,7 @@ homepage = "https://github.com/seuros/strongroom"
 readme = "README.md"
 
 [workspace.dependencies]
+strongroom = { path = "crates/strongroom", version = "0.8.0", default-features = false } # x-release-please-version
 strongroom-core = { path = "crates/strongroom-core", version = "0.8.0" } # x-release-please-version
 strongroom-http = { path = "crates/strongroom-http", version = "0.8.0" } # x-release-please-version
 anyhow = "1.0.104"

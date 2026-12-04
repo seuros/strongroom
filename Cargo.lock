@@ -2853,7 +2853,19 @@ dependencies = [
 name = "strongroom"
 version = "0.8.0"
 dependencies = [
- "strongroom-core",
+ "base64ct",
+ "getrandom 0.4.3",
+ "jiff",
+ "rama",
+ "rama-http-backend",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2873,6 +2885,7 @@ dependencies = [
  "sha2",
  "sqlx",
  "state-machines",
+ "strongroom",
  "subtle",
  "tempfile",
  "thiserror",
@@ -2902,12 +2915,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx",
+ "strongroom",
  "strongroom-core",
  "thiserror",
  "throttle-machines",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
@@ -2916,6 +2931,7 @@ name = "strongroomd"
 version = "0.8.0"
 dependencies = [
  "anyhow",
+ "jiff",
  "serde_json",
  "sqlx",
  "strongroom-core",
@@ -2925,6 +2941,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "usage-rs",
+ "uuid",
  "zeroize",
 ]
 

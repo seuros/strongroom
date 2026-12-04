@@ -1,0 +1,152 @@
+{
+  "version": 1,
+  "resource": "https://rog.usaid.com/mcp",
+  "cases": [
+    {
+      "name": "an active grant token",
+      "authorization": [
+        "Bearer srd1_x"
+      ],
+      "required_scope": "mcp",
+      "strongroom": {
+        "status": 200,
+        "body": {
+          "active": true,
+          "kind": "grant",
+          "grant_id": "0193a0b0-0000-7000-8000-000000000001",
+          "client_id": "0193a0b0-0000-7000-8000-000000000001",
+          "user_id": "00000000-0000-7000-8000-000000000003",
+          "scope": "mcp mcp:write",
+          "expires_at": "2026-12-04T15:00:00Z",
+          "identity_verified": true
+        }
+      },
+      "expect": {
+        "status": 200,
+        "principal": {
+          "kind": "grant",
+          "user_id": "00000000-0000-7000-8000-000000000003",
+          "scope": "mcp mcp:write"
+        }
+      }
+    },
+    {
+      "name": "an active personal token",
+      "authorization": [
+        "Bearer srp1_x"
+      ],
+      "required_scope": null,
+      "strongroom": {
+        "status": 200,
+        "body": {
+          "active": true,
+          "kind": "personal",
+          "token_id": "0193a0b0-0000-7000-8000-000000000001",
+          "user_id": "00000000-0000-7000-8000-000000000003",
+          "scope": "mcp",
+          "expires_at": "2026-12-04T15:00:00Z",
+          "identity_verified": false
+        }
+      },
+      "expect": {
+        "status": 200,
+        "principal": {
+          "kind": "personal",
+          "user_id": "00000000-0000-7000-8000-000000000003",
+          "scope": "mcp"
+        }
+      }
+    },
+    {
+      "name": "no token: a challenge without an error",
+      "authorization": [],
+      "required_scope": null,
+      "strongroom": null,
+      "expect": {
+        "status": 401,
+        "www_authenticate": "Bearer resource_metadata=\"https://rog.usaid.com/.well-known/oauth-protected-resource/mcp\""
+      }
+    },
+    {
+      "name": "another scheme",
+      "authorization": [
+        "Basic eDp5"
+      ],
+      "required_scope": null,
+      "strongroom": null,
+      "expect": {
+        "status": 401,
+        "www_authenticate": "Bearer error=\"invalid_token\", resource_metadata=\"https://rog.usaid.com/.well-known/oauth-protected-resource/mcp\""
+      }
+    },
+    {
+      "name": "two Authorization headers",
+      "authorization": [
+        "Bearer a",
+        "Bearer b"
+      ],
+      "required_scope": null,
+      "strongroom": null,
+      "expect": {
+        "status": 401,
+        "www_authenticate": "Bearer error=\"invalid_token\", resource_metadata=\"https://rog.usaid.com/.well-known/oauth-protected-resource/mcp\""
+      }
+    },
+    {
+      "name": "an inactive token",
+      "authorization": [
+        "Bearer srd1_x"
+      ],
+      "required_scope": null,
+      "strongroom": {
+        "status": 200,
+        "body": {
+          "active": false
+        }
+      },
+      "expect": {
+        "status": 401,
+        "www_authenticate": "Bearer error=\"invalid_token\", resource_metadata=\"https://rog.usaid.com/.well-known/oauth-protected-resource/mcp\""
+      }
+    },
+    {
+      "name": "a scope the token does not carry",
+      "authorization": [
+        "Bearer srp1_x"
+      ],
+      "required_scope": "mcp:write",
+      "strongroom": {
+        "status": 200,
+        "body": {
+          "active": true,
+          "kind": "personal",
+          "token_id": "0193a0b0-0000-7000-8000-000000000001",
+          "user_id": "00000000-0000-7000-8000-000000000003",
+          "scope": "mcp",
+          "expires_at": "2026-12-04T15:00:00Z",
+          "identity_verified": false
+        }
+      },
+      "expect": {
+        "status": 403,
+        "www_authenticate": "Bearer error=\"insufficient_scope\", scope=\"mcp:write\", resource_metadata=\"https://rog.usaid.com/.well-known/oauth-protected-resource/mcp\""
+      }
+    },
+    {
+      "name": "Strongroom unavailable: fail closed",
+      "authorization": [
+        "Bearer srd1_x"
+      ],
+      "required_scope": null,
+      "strongroom": {
+        "status": 503,
+        "body": {
+          "error": "server busy"
+        }
+      },
+      "expect": {
+        "status": 503
+      }
+    }
+  ]
+}
