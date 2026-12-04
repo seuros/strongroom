@@ -560,7 +560,7 @@ stated explicitly), RFC 7591 registration, one RFC 8707 resource per grant,
 opaque bearer tokens introspected on every request. Both adapters pass the
 same conformance vectors (`crates/strongroom/conformance`).
 
-### Wiring (CommonShare)
+### Wiring
 
 The delegation namespace is an ordinary account namespace with a service key;
 register it in `config.x.strongroom_accounts` as usual (consent and settings
@@ -570,7 +570,7 @@ read the member's session from its cookie), then add the adapter:
 # config/initializers/strongroom.rb
 Rails.application.config.to_prepare do
   client = Strongroom::Client.new(
-    endpoint: ENV.fetch("STRONGROOM_ENDPOINT"), issuer: "https://auth.commonshare.example", namespace: "users",
+    endpoint: ENV.fetch("STRONGROOM_ENDPOINT"), issuer: "https://auth.app.example", namespace: "users",
     org_id: ENV.fetch("STRONGROOM_USERS_ORG_ID"), app_id: ENV.fetch("STRONGROOM_USERS_APP_ID"),
     service_endpoint: ENV.fetch("STRONGROOM_SERVICE_ENDPOINT"),   # loopback, or a local TLS tunnel end
     service_key: ENV.fetch("STRONGROOM_USERS_SERVICE_KEY")
@@ -578,11 +578,11 @@ Rails.application.config.to_prepare do
   # ... Strongroom::Rails::Account / Registry for "users", as above ...
 
   config = Strongroom::Delegation::Config.new(
-    issuer: "https://commonshare.example",                 # never derived from a request
-    resources: ["https://commonshare.example/mcp"],        # the first is the default resource
+    issuer: "https://app.example",                 # never derived from a request
+    resources: ["https://app.example/mcp"],        # the first is the default resource
     scopes_supported: %w[mcp mcp:write],
-    resource_scopes: {"https://commonshare.example/mcp" => %w[mcp mcp:write]},   # a ceiling
-    resource_default_scopes: {"https://commonshare.example/mcp" => %w[mcp]}      # what an omitted scope means
+    resource_scopes: {"https://app.example/mcp" => %w[mcp mcp:write]},   # a ceiling
+    resource_default_scopes: {"https://app.example/mcp" => %w[mcp]}      # what an omitted scope means
   )
   Rails.application.config.x.strongroom_delegation = Strongroom::Delegation::Adapter.new(
     config: config, client: client,
@@ -595,7 +595,7 @@ end
 # Optional (config/application.rb): introspect /mcp requests before the router.
 # An optimization only; the boundary is strongroom_protect on the controller.
 config.middleware.use Strongroom::Delegation::BearerAuth,
-  resource: "https://commonshare.example/mcp", scope: "mcp", path: "/mcp"
+  resource: "https://app.example/mcp", scope: "mcp", path: "/mcp"
 ```
 
 ```ruby
@@ -743,7 +743,7 @@ action):
 ```ruby
 class McpController < ActionController::API
   include Strongroom::Delegation::Rails::Protected
-  strongroom_protect resource: "https://commonshare.example/mcp", scope: "mcp"   # only:/except: pass through
+  strongroom_protect resource: "https://app.example/mcp", scope: "mcp"   # only:/except: pass through
 
   def call_tool
     return unless strongroom_require_scope!("mcp:write")   # 403 with the challenge otherwise

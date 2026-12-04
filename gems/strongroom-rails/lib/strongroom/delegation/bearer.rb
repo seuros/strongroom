@@ -88,7 +88,7 @@ module Strongroom
     # (`strongroom_protect`), which requires a principal for the matched route.
     #
     #   config.middleware.use Strongroom::Delegation::BearerAuth,
-    #     resource: "https://commonshare.example/mcp", scope: "mcp", path: "/mcp"
+    #     resource: "https://app.example/mcp", scope: "mcp", path: "/mcp"
     class BearerAuth
       ENV_KEY = "strongroom.delegation.principal"
       RESOURCE_KEY = "strongroom.delegation.resource"

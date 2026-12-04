@@ -287,7 +287,7 @@ module Strongroom
       #
       #   class McpController < ActionController::API
       #     include Strongroom::Delegation::Rails::Protected
-      #     strongroom_protect resource: "https://commonshare.example/mcp", scope: "mcp"
+      #     strongroom_protect resource: "https://app.example/mcp", scope: "mcp"
       #
       #     def call_tool
       #       return unless strongroom_require_scope!("mcp:write")

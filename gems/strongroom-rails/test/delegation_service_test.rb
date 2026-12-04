@@ -10,7 +10,7 @@ class DelegationServiceTest < Minitest::Test
   CLIENT = "0193a0b0-0000-7000-8000-000000000001"
   GRANT = "0193a0b0-0000-7000-8000-000000000002"
   TOKEN_ID = "0193a0b0-0000-7000-8000-000000000003"
-  RESOURCE = "https://commonshare.example/mcp"
+  RESOURCE = "https://app.example/mcp"
   CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
   CURSOR = "AQAAAAAAAAAB_____________________w"
   def secret(prefix, byte = 9) = "#{prefix}#{Base64.urlsafe_encode64(byte.chr * 32, padding: false)}"
