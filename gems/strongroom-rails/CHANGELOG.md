@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.8.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.7.0...strongroom-rails-v0.8.0) (2026-12-04)
+
+
+### Features
+
+* **strongroom-core:** OpenID Connect relying party for Google, Entra and standard issuers ([a065f3d](https://github.com/seuros/strongroom/commit/a065f3da28bab7ae4161d1e2472ba304b6edaebd))
+* **strongroom-core:** TOTP second factor with recovery codes and escalating lockout ([3af58b2](https://github.com/seuros/strongroom/commit/3af58b2ec3d3ba3b0164bfdee1a42040ce0e631d))
+* **strongroom-core:** WebAuthn passkeys for passwordless login and as a second factor ([81f8e71](https://github.com/seuros/strongroom/commit/81f8e71cca51423a3285e48f9d60fbfb9cda5c61))
+
+
+### Bug Fixes
+
+* **strongroom-rails:** neutral example host in the delegation docs ([370110f](https://github.com/seuros/strongroom/commit/370110ffbe5d7912af29b094c47399fcfc8b9c91))
+
 ## [0.7.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.6.0...strongroom-rails-v0.7.0) (2026-12-04)
 
 
