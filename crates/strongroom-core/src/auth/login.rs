@@ -134,7 +134,7 @@ SELECT id FROM upgraded";
 ///
 /// The expiry is computed and returned by the database, so the caller reports
 /// exactly the stored microsecond value rather than an app-clock estimate.
-const ISSUE_SESSION_SQL: &str = "\
+pub(super) const ISSUE_SESSION_SQL: &str = "\
 WITH issued AS (
     INSERT INTO sessions
         (user_id, org_id, app_id, state, issued_at, expires_at, created_at, updated_at,
@@ -326,7 +326,10 @@ async fn attempt_login(
     })))
 }
 
-async fn has_active_totp(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<bool, Error> {
+pub(super) async fn has_active_totp(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+) -> Result<bool, Error> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM credentials
          WHERE user_id = $1 AND kind = 'totp' AND state = 'Active')",
@@ -414,7 +417,7 @@ impl fmt::Debug for LoginRequest<'_> {
     }
 }
 
-mod second_factor;
+pub(super) mod second_factor;
 #[cfg(test)]
 mod tests;
 pub use second_factor::redeem_mfa;

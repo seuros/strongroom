@@ -19,10 +19,11 @@ breaker-machines.workspace = true
 fair-machines.workspace = true
 jiff.workspace = true
 probabilistic-machines.workspace = true
-rama = { workspace = true, features = ["net", "tcp"] }
+rama = { workspace = true, features = ["net", "tcp", "dns", "rustls", "ring", "http-backend"] }
 rama-http-backend.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+url.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
@@ -35,7 +36,6 @@ uuid = { workspace = true, features = ["serde"] }
 # The SDK against the real listener (DB-backed tests). A dev-dependency only:
 # strongroom-core already depends on it without features.
 strongroom = { workspace = true, features = ["client", "oauth"] }
-url.workspace = true
 argon2.workspace = true
 base64ct.workspace = true
 bcrypt.workspace = true

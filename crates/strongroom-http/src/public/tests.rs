@@ -19,6 +19,7 @@ const CONFIG: &str = include_str!("../../tests/fixtures/config.toml");
 
 mod load;
 mod namespaced;
+mod oidc;
 mod token;
 
 /// `(method, uri, headers, body, expected status, expected body)`.
@@ -26,6 +27,13 @@ type Case<'a> = (Method, &'a str, Headers<'a>, &'a str, StatusCode, &'a str);
 
 fn state() -> PublicState {
     PublicState::new(closed_pool(), &CONFIG.parse().expect("test config")).expect("public state")
+}
+
+#[tokio::test]
+async fn oidc_route_is_absent_without_provider_binding() {
+    let app = service(router(state()));
+    let reply = send(&app, request(Method::POST, "/auth/oidc", &[], "{}")).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -600,9 +608,13 @@ fn application_name(config: &Config) -> String {
 }
 
 async fn prepared_database_with(mut config: Config) -> (Config, PgPool, String) {
+    // The clock alone collides between parallel tests (microsecond resolution
+    // on some platforms): add a process-wide sequence number.
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
     config.database.schema = strongroom_core::config::SchemaName::new(format!(
-        "strongroom_http_it_{}",
-        Timestamp::now().as_nanosecond()
+        "strongroom_http_it_{}_{}",
+        Timestamp::now().as_nanosecond(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ))
     .expect("schema");
     let url = std::env::var("STRONGROOM_TEST_DATABASE_URL").expect("disposable database URL");

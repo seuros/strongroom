@@ -25,7 +25,8 @@ const RECOVERY_SQL: &str = include_str!("../../migrations/011_recovery.sql");
 const ACCOUNT_CONTROL_SQL: &str = include_str!("../../migrations/012_account_control.sql");
 const DELEGATED_GRANTS_SQL: &str = include_str!("../../migrations/013_delegated_grants.sql");
 const MFA_SQL: &str = include_str!("../../migrations/014_mfa.sql");
-const UPGRADES: [(i64, &str); 13] = [
+const OIDC_SQL: &str = include_str!("../../migrations/015_oidc.sql");
+const UPGRADES: [(i64, &str); 14] = [
     (2, SESSION_ACCESS_SQL),
     (3, PASSWORD_CREDENTIALS_SQL),
     (4, SESSION_SECRETS_SQL),
@@ -39,6 +40,7 @@ const UPGRADES: [(i64, &str); 13] = [
     (12, ACCOUNT_CONTROL_SQL),
     (13, DELEGATED_GRANTS_SQL),
     (14, MFA_SQL),
+    (15, OIDC_SQL),
 ];
 const SCHEMA_PLACEHOLDER: &str = "{{schema}}";
 /// Longest wait for one table lock once the migration holds its advisory lock.

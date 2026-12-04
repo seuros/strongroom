@@ -28,7 +28,7 @@ async fn challenge(pool: &PgPool) -> MfaChallenge {
     challenge
 }
 
-fn totp(seed: &[u8], step: i64) -> String {
+pub fn totp(seed: &[u8], step: i64) -> String {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, seed);
     let tag = ring::hmac::sign(&key, &step.to_be_bytes());
     let bytes = tag.as_ref();

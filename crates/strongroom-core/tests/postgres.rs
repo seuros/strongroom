@@ -65,6 +65,8 @@ mod login_locks;
 mod mfa;
 #[path = "postgres/migrations.rs"]
 mod migration_tests;
+#[path = "postgres/oidc.rs"]
+mod oidc;
 #[path = "postgres/passwords.rs"]
 mod passwords;
 #[path = "postgres/personal_tokens.rs"]

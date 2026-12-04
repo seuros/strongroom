@@ -65,7 +65,13 @@ pub(super) async fn handle(
             Ok(json(StatusCode::OK, serde_json::json!({"recovery_codes": codes}), None))
         }
         Action::MfaRemove => {
+            state.password_change.admit()?;
             let body: Password = decode(req).await?;
+            let session = state
+                .db
+                .run(|db| strongroom_core::auth::session::load_session_in_scope(db, &token, scope))
+                .await?;
+            let _worker = state.password_change.work(session.user_id)?;
             state.db.run(|db| mfa::remove(db, &token, scope, &body.password)).await?;
             Ok((
                 StatusCode::NO_CONTENT,

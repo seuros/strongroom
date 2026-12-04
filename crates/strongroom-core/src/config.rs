@@ -17,6 +17,7 @@ mod browser;
 mod delegation;
 mod limits;
 mod network;
+mod oidc;
 mod passwords;
 mod tokens;
 pub use accounts::{
@@ -32,6 +33,7 @@ pub use limits::{
     VerifyLimits,
 };
 pub use network::TrustedProxy;
+pub use oidc::{OidcAlgorithm, OidcConfig, OidcProvider};
 pub use passwords::{PasswordPolicy, PasswordRefusal};
 pub use tokens::{AudienceConfig, TokenTtl, TokensConfig};
 
@@ -39,6 +41,8 @@ pub use tokens::{AudienceConfig, TokenTtl, TokensConfig};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub oidc: OidcConfig,
     pub server: ServerConfig,
     pub database: DatabaseConfig,
     pub sessions: SessionConfig,
@@ -567,6 +571,16 @@ impl Config {
     ///
     /// Returns [`ConfigError::Invalid`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.oidc.validate()?;
+        for (_, account) in self.accounts.iter() {
+            for name in &account.oidc_providers {
+                self.oidc
+                    .providers
+                    .iter()
+                    .any(|provider| provider.name == *name)
+                    .ok_or(invalid("accounts.oidc_providers", "references an unknown provider"))?;
+            }
+        }
         (self.mfa_key_file.is_some() == self.mfa_key.is_some())
             .ok_or(invalid("mfa_key_file", "must be loaded through Config::load or FromStr"))?;
         self.server.validate()?;

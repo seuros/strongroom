@@ -38,7 +38,7 @@ It is:
 
 It is not:
 
-- an identity provider: there is no social login, and Strongroom sends
+- an identity provider: federated login consumes ID tokens, and Strongroom sends
   no mail (the application mails the verification and recovery links
   Strongroom issues);
 - an OAuth2 or OpenID Connect server: Strongroom keeps OAuth grants for the
@@ -1497,6 +1497,50 @@ six SHA-1 digits, 30-second steps, and accepts one step of clock skew; used
 steps and used recovery codes cannot be replayed. Sessions record `pwd` plus
 `otp` or `recovery`; rotation preserves those factors.
 
+## Federated login (OIDC)
+
+The application owns the redirect, authorization-code exchange, and the
+one-time OAuth state and nonce. Keep the expected nonce server-side; never
+copy it from the ID token. Strongroom verifies the ID token and issues the
+session, or returns the same MFA challenge as password login.
+
+```toml
+[[oidc.providers]]
+name = "google"
+issuer = "https://accounts.google.com"
+audiences = ["YOUR_GOOGLE_CLIENT_ID"]
+algorithms = ["RS256"]
+clock_skew_seconds = 30
+allow_signup = false
+
+[[oidc.providers]]
+name = "entra"
+issuer_template = "https://login.microsoftonline.com/{tenantid}/v2.0"
+allowed_tenants = ["00000000-0000-0000-0000-000000000001"]
+audiences = ["YOUR_ENTRA_CLIENT_ID"]
+algorithms = ["RS256"]
+jwks_uri = "https://login.microsoftonline.com/common/discovery/v2.0/keys"
+```
+
+Set `oidc_providers = ["google", "entra"]` in each applicable account table.
+Use `jwks_file` instead of `jwks_uri` for offline keys. With an exact issuer
+and neither option set, Strongroom uses HTTPS discovery. Key retrieval is
+bounded to two seconds and 128 KiB. Cache lifetimes are 60–3600 seconds;
+unknown keys can trigger at most one refresh per minute per provider.
+
+Under `/accounts/<name>`, `POST /auth/oidc` accepts
+`{"provider","id_token","nonce"}`. Authenticated `POST /oidc/link` takes the
+same body and returns `identity_id`; `POST /oidc/unlink` takes that ID and
+refuses to remove the last usable credential. Unlink revokes sessions bound
+to that credential. Link and unlink require the current `password` when
+one exists; passwordless members must use a federated session family less
+than ten minutes old. If TOTP is enrolled, also send a fresh `code` (TOTP
+or recovery). Rotation does not reset the freshness window.
+
+Never link by email, even when the provider marks it verified. Entra email
+claims are not stable ownership proofs (nOAuth); Strongroom uses the tenant
+issuer and `tid|oid`. Other providers use the exact issuer and `sub`.
+
 ## Not implemented
 
 - Mail. Strongroom sends none: the application mails the verification and
@@ -1504,7 +1548,7 @@ steps and used recovery codes cannot be replayed. Sessions record `pwd` plus
   account's password can keep handing new hashes over with
   `strongroom-admin replace-password` or the service API.
 - Importing MFA enrollments. Imports with `mfa_required = true` are refused.
-- An OAuth2 server, OpenID Connect, SSO, and JWTs beyond
+- An OAuth2 or OpenID Connect server, and JWT issuance beyond
   [audience tokens](#audience-tokens). Strongroom keeps OAuth grants for the
   application ([delegated grants](#delegated-grants)); the application serves
   the protocol.

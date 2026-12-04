@@ -15,7 +15,7 @@ async fn version_fourteen_preserves_password_sessions_and_guards_pending_totp() 
     let token = preexisting_bound_session(&pool, USER, identity, credential).await;
     assert_eq!(
         migrations::run(&pool, &schema).await.expect("upgrade version 13"),
-        MigrationOutcome::Upgraded { from: 13, to: 14 }
+        MigrationOutcome::Upgraded { from: 13, to: migrations::LATEST_VERSION }
     );
     let amr: Vec<String> = sqlx::query_scalar("SELECT amr FROM sessions WHERE token_digest = $1")
         .bind(&token.digest().as_bytes()[..])

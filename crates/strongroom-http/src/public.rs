@@ -93,6 +93,8 @@ pub struct PublicState {
     /// Audience tokens and their key set; `None` serves neither route.
     tokens: Option<Tokens>,
     mfa_key: Option<strongroom_core::auth::totp::TotpKey>,
+    oidc_providers: Vec<oidc::Provider>,
+    oidc_admission: LoginAdmission,
     mfa_admission: LoginAdmission,
 }
 
@@ -122,6 +124,14 @@ impl PublicState {
             identity_tags: IdentityTags::default(),
             tokens: None,
             mfa_key: config.mfa_key().cloned(),
+            oidc_providers: config
+                .oidc
+                .providers
+                .iter()
+                .cloned()
+                .map(oidc::Provider::new)
+                .collect(),
+            oidc_admission: LoginAdmission::new(config.login_limits),
             mfa_admission: LoginAdmission::new(config.login_limits),
         })
     }
@@ -163,6 +173,9 @@ fn shared_router(state: &Arc<PublicState>) -> Router {
             Action::Verify => routes.registers,
             Action::Recover => routes.recovers,
             Action::ChangePassword => routes.scope.is_some(),
+            Action::Oidc | Action::OidcLink | Action::OidcUnlink => {
+                !routes.oidc_providers.is_empty()
+            }
             Action::Mfa | Action::MfaBegin | Action::MfaConfirm | Action::MfaRemove => {
                 state.mfa_key.is_some() && (routes.scope.is_some() || matches!(action, Action::Mfa))
             }
@@ -185,6 +198,9 @@ fn shared_router(state: &Arc<PublicState>) -> Router {
                 | Action::MfaBegin
                 | Action::MfaConfirm
                 | Action::MfaRemove
+                | Action::Oidc
+                | Action::OidcLink
+                | Action::OidcUnlink
                 | Action::Token => router.with_post(&path, endpoint.clone()),
                 Action::Logout => router.with_delete(&path, endpoint.clone()),
                 Action::Me => router.with_get(&path, endpoint.clone()),
@@ -216,10 +232,13 @@ enum Action {
     MfaBegin,
     MfaConfirm,
     MfaRemove,
+    Oidc,
+    OidcLink,
+    OidcUnlink,
 }
 
 impl Action {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 15] = [
         Self::Login,
         Self::Logout,
         Self::Rotate,
@@ -232,6 +251,9 @@ impl Action {
         Self::MfaBegin,
         Self::MfaConfirm,
         Self::MfaRemove,
+        Self::Oidc,
+        Self::OidcLink,
+        Self::OidcUnlink,
     ];
 
     const fn path(self) -> &'static str {
@@ -249,6 +271,9 @@ impl Action {
             Self::MfaBegin => "/auth/mfa/begin",
             Self::MfaConfirm => "/auth/mfa/confirm",
             Self::MfaRemove => "/auth/mfa/remove",
+            Self::Oidc => "/auth/oidc",
+            Self::OidcLink => "/oidc/link",
+            Self::OidcUnlink => "/oidc/unlink",
         }
     }
 
@@ -263,6 +288,9 @@ impl Action {
             | Self::MfaBegin
             | Self::MfaConfirm
             | Self::MfaRemove
+            | Self::Oidc
+            | Self::OidcLink
+            | Self::OidcUnlink
             | Self::Token => "POST",
             Self::Logout => "DELETE",
             Self::Me => "GET",
@@ -350,7 +378,10 @@ impl Endpoint {
             | Action::Mfa
             | Action::MfaBegin
             | Action::MfaConfirm
-            | Action::MfaRemove => {
+            | Action::MfaRemove
+            | Action::Oidc
+            | Action::OidcLink
+            | Action::OidcUnlink => {
                 if let Ok(slot) = state.session_slots.try_acquire() {
                     Some(slot)
                 } else {
@@ -368,6 +399,9 @@ impl Endpoint {
             Action::Recover => recovery::complete(state, account, audit.client(), req).await,
             Action::ChangePassword => password::change(state, account, audit.client(), req).await,
             Action::Token => token::mint(state, account, req).await,
+            action @ (Action::Oidc | Action::OidcLink | Action::OidcUnlink) => {
+                oidc::handle(state, account, audit.client(), action, req).await
+            }
             action @ (Action::Mfa | Action::MfaBegin | Action::MfaConfirm | Action::MfaRemove) => {
                 mfa::handle(state, account, audit.client(), action, req).await
             }
@@ -480,6 +514,7 @@ async fn complete_login(
 }
 
 mod mfa;
+mod oidc;
 
 async fn logout(
     state: &PublicState,

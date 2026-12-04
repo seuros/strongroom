@@ -59,6 +59,17 @@ module Strongroom
         strongroom_resolver.forget(namespace)
       end
 
+      def strongroom_federated_login(namespace:, provider:, id_token:, nonce:)
+        strongroom_verify_mutation!(:post)
+        strongroom_forget_delegation_binding
+        account = strongroom_registry.fetch(namespace)
+        issued = account.client.federated_login(provider: provider, id_token: id_token, nonce: nonce)
+        return issued if issued.is_a?(Client::MfaRequired)
+        strongroom_publish(account, issued)
+      ensure
+        strongroom_resolver.forget(namespace)
+      end
+
       def strongroom_current_account(namespace:)
         strongroom_resolver.account(namespace)
       end

@@ -784,3 +784,75 @@ fn environment_supplies_the_legacy_hmac_pepper() {
         assert_matches!(refused, Err(ConfigError::File { path, .. }) if path == shared);
     }
 }
+
+#[test]
+fn oidc_providers_need_https_key_sources_and_a_bounded_policy() {
+    let provider = |body: &str| format!("{VALID}\n[[oidc.providers]]\n{body}\n");
+    let base = r#"name = "corp"
+audiences = ["client"]
+algorithms = ["ES256"]"#;
+    let with = |extra: &str| provider(&format!("{base}\n{extra}"));
+    let ok =
+        with("issuer = \"https://id.example.test\"\njwks_uri = \"https://id.example.test/keys\"");
+    let config: Config = ok.parse().expect("https issuer and JWKS");
+    assert_eq!(config.oidc.providers.len(), 1);
+    with("issuer = \"https://id.example.test\"").parse::<Config>().expect("discovery only");
+    for (extra, case) in [
+        (
+            "issuer = \"https://id.example.test\"\njwks_uri = \"http://id.example.test/keys\"",
+            "http jwks_uri",
+        ),
+        (
+            "issuer = \"https://id.example.test\"\njwks_uri = \"HTTP://id.example.test/keys\"",
+            "upper-case http",
+        ),
+        ("issuer = \"http://id.example.test\"", "http issuer"),
+        (
+            "issuer = \"https://id.example.test\"\njwks_uri = \"https://u:p@id.example.test/keys\"",
+            "userinfo",
+        ),
+        (
+            "issuer = \"https://id.example.test\"\njwks_uri = \"https://id.example.test/keys?x=1\"",
+            "query",
+        ),
+        (
+            "issuer = \"https://id.example.test\"\njwks_uri = \"https://id.example.test/keys#k\"",
+            "fragment",
+        ),
+        (
+            "issuer = \"https://id.example.test\"\njwks_uri = \"file:///etc/keys.json\"",
+            "file scheme",
+        ),
+        ("issuer = \"https://id.example.test|x\"", "separator in issuer"),
+        (
+            "issuer = \"https://id.example.test\"\njwks_uri = \"https://id.example.test/k\"\njwks_file = \"/k.json\"",
+            "two key sources",
+        ),
+        ("issuer = \"https://id.example.test\"\nclock_skew_seconds = 121", "clock skew"),
+        (
+            "issuer_template = \"https://evil.example/{tenantid}/v2.0\"\njwks_uri = \"https://k.example/keys\"",
+            "foreign template",
+        ),
+        (
+            "issuer_template = \"https://login.microsoftonline.com/{tenantid}/v2.0\"",
+            "template without keys",
+        ),
+        (
+            "issuer = \"https://id.example.test\"\nallowed_tenants = [\"12345678-1234-1234-1234-123456789012\"]",
+            "tenants without a template",
+        ),
+    ] {
+        let error = with(extra).parse::<Config>().expect_err(case);
+        assert!(error.to_string().contains("oidc.providers"), "{case}: {error}");
+    }
+    let duplicate = format!(
+        "{}\n[[oidc.providers]]\n{base}\nissuer = \"https://other.example.test\"\n",
+        with("issuer = \"https://id.example.test\"")
+    );
+    assert!(duplicate.parse::<Config>().is_err(), "duplicate provider name");
+    let tenants = with(
+        "issuer_template = \"https://login.microsoftonline.com/{tenantid}/v2.0\"\n\
+         jwks_uri = \"https://login.microsoftonline.com/common/discovery/v2.0/keys\"",
+    );
+    tenants.parse::<Config>().expect("Entra template with a pinned key source");
+}

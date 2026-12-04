@@ -6,6 +6,7 @@ pub mod delegation;
 pub mod events;
 pub mod login;
 pub mod mfa;
+pub mod oidc;
 pub mod password;
 pub mod password_change;
 pub mod personal_token;

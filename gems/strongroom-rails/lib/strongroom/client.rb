@@ -68,7 +68,42 @@ module Strongroom
       end
       body = JSON.generate(identity_kind: identity_kind, identity: identity, password: password)
       raise InvalidRequest, "login request too large" if body.bytesize > 16_384
-      response = request(:post, "auth/login", body: body, status: [200, 202])
+      login_answer(request(:post, "auth/login", body: body, status: [200, 202]))
+    rescue JSON::GeneratorError
+      raise InvalidRequest, "invalid login payload", cause: nil
+    end
+
+    def federated_login(provider:, id_token:, nonce:)
+      body = oidc_body(provider, id_token, nonce)
+      login_answer(request(:post, "auth/oidc", body: body, status: [200, 202]))
+    end
+
+    def link_oidc(token:, provider:, id_token:, nonce:, password: nil, code: nil)
+      body = oidc_body(provider, id_token, nonce, password: password, code: code)
+      response = request(:post, "oidc/link", token: Token.coerce(token), body: body, status: 201)
+      object(response, {"identity_id" => :uuid}).fetch("identity_id")
+    end
+
+    def unlink_oidc(token:, identity_id:, password: nil, code: nil)
+      raise InvalidRequest, "invalid identity ID" unless canonical_uuid?(identity_id)
+      request(:post, "oidc/unlink", token: Token.coerce(token),
+        body: JSON.generate({identity_id: identity_id, password: password, code: code}.compact), status: 204)
+      nil
+    end
+
+    def oidc_body(provider, id_token, nonce, **proof)
+      unless [provider, id_token, nonce].all? { |value| value.is_a?(String) && !value.empty? }
+        raise InvalidRequest, "invalid OIDC assertion"
+      end
+      body = JSON.generate({provider: provider, id_token: id_token, nonce: nonce}.merge(proof.compact))
+      raise InvalidRequest, "OIDC payload too large" if body.bytesize > 16_384
+      body
+    rescue JSON::GeneratorError
+      raise InvalidRequest, "invalid OIDC payload", cause: nil
+    end
+    private :oidc_body
+
+    def login_answer(response)
       if response.status == 202
         values = object(response, {"mfa_required" => :boolean, "challenge" => :string})
         unless values["mfa_required"] && /\Asrm1_[A-Za-z0-9_-]{43}\z/.match?(values["challenge"])
@@ -77,9 +112,8 @@ module Strongroom
         return MfaRequired.new(values["challenge"])
       end
       authenticated(response)
-    rescue JSON::GeneratorError
-      raise InvalidRequest, "invalid login payload", cause: nil
     end
+    private :login_answer
 
     class MfaRequired
       attr_reader :challenge

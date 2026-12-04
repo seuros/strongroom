@@ -15,7 +15,7 @@ use crate::config::SessionTtl;
 
 const ISSUE: &str = "\
 INSERT INTO tokens
-    (user_id, org_id, app_id, identity_id, mfa_password_id, kind, state, token_digest, expires_at)
+    (user_id, org_id, app_id, identity_id, mfa_credential_id, kind, state, token_digest, expires_at)
 VALUES ($1, $2, $3, $4, $5, 'mfa_challenge', 'Issued', $6,
         clock_timestamp() + interval '5 minutes')
 RETURNING id";
@@ -39,6 +39,25 @@ pub(super) async fn issue(
     request: LoginRequest<'_>,
     context: LoginContext<'_>,
 ) -> Result<MfaChallenge, Error> {
+    issue_bound(
+        tx,
+        request.org_id,
+        request.app_id,
+        context.user_id,
+        context.identity_id,
+        context.credential_id,
+    )
+    .await
+}
+
+pub(in crate::auth) async fn issue_bound(
+    tx: &mut Transaction<'_, Postgres>,
+    org: Uuid,
+    app: Uuid,
+    user: Uuid,
+    identity: Uuid,
+    credential: Uuid,
+) -> Result<MfaChallenge, Error> {
     let bytes = zeroize::Zeroizing::new(
         rand::generate::<[u8; 32]>(&rand::SystemRandom::new())
             .map_err(|_| Error::SessionTokenGeneration)?
@@ -49,11 +68,11 @@ pub(super) async fn issue(
         Base64UrlUnpadded::encode_string(&bytes[..])
     )));
     let id: Uuid = sqlx::query_scalar(ISSUE)
-        .bind(context.user_id)
-        .bind(request.org_id)
-        .bind(request.app_id)
-        .bind(context.identity_id)
-        .bind(context.credential_id)
+        .bind(user)
+        .bind(org)
+        .bind(app)
+        .bind(identity)
+        .bind(credential)
         .bind(&digest(secret.expose())[..])
         .fetch_one(&mut **tx)
         .await?;
@@ -80,7 +99,7 @@ struct Challenge {
 
 const LOOKUP: &str = "\
 SELECT t.id, t.user_id, t.org_id, t.app_id, t.identity_id,
-       t.mfa_password_id AS credential_id, i.kind, i.value
+       t.mfa_credential_id AS credential_id, i.kind, i.value
 FROM tokens t JOIN identities i ON i.id = t.identity_id
 WHERE t.token_digest = $1 AND t.kind = 'mfa_challenge' AND t.state = 'Issued'
   AND t.expires_at > clock_timestamp()
@@ -90,7 +109,7 @@ const LIVE: &str = "\
 SELECT id FROM tokens WHERE id = $1 AND state = 'Issued' AND expires_at > clock_timestamp()
 FOR UPDATE";
 
-const THROTTLED: &str = "\
+pub(in crate::auth) const THROTTLED: &str = "\
 SELECT EXISTS (SELECT 1 FROM mfa_login_locks
 WHERE user_id = $1 AND failures >= 10 AND expires_at > clock_timestamp())";
 
@@ -99,7 +118,7 @@ WHERE user_id = $1 AND failures >= 10 AND expires_at > clock_timestamp())";
 /// a strike; strikes are forgiven once the last window ended 24 h ago.
 /// `excluded.expires_at - 5 min` is this statement's single clock reading.
 /// Returns the lock's end when this failure engaged a lock.
-const FAILURE: &str = "\
+pub(in crate::auth) const FAILURE: &str = "\
 WITH failed AS (
     UPDATE tokens SET mfa_failures = mfa_failures + 1,
         state = CASE WHEN mfa_failures = 4 THEN 'Revoked' ELSE 'Issued' END,
@@ -107,7 +126,8 @@ WITH failed AS (
     WHERE id = $1 RETURNING user_id
 ), counted AS (
     INSERT INTO mfa_login_locks AS l (user_id, failures, expires_at, strikes)
-    SELECT user_id, 1, clock_timestamp() + interval '5 minutes', 0 FROM failed
+    SELECT user_id, 1, clock_timestamp() + interval '5 minutes', 0
+    FROM (SELECT user_id FROM failed UNION ALL SELECT $2::uuid WHERE $1 IS NULL) target
     ON CONFLICT (user_id) DO UPDATE
     SET failures = CASE WHEN l.expires_at <= excluded.expires_at - interval '5 minutes'
                         THEN 1 ELSE l.failures + 1 END,
@@ -137,7 +157,7 @@ SELECT org_id, app_id, 'system', NULL, 'user', user_id, 'MfaLocked', clock_times
        user_id, identity_id, jsonb_build_object('strikes', $2::int, 'until', $3::timestamptz)
 FROM tokens WHERE id = $1";
 
-const CLEARED: &str = "DELETE FROM mfa_login_locks WHERE user_id = $1";
+pub(in crate::auth) const CLEARED: &str = "DELETE FROM mfa_login_locks WHERE user_id = $1";
 
 /// Redeems one challenge, in its original scope and only while the binding is live.
 ///
@@ -175,8 +195,11 @@ pub async fn redeem_mfa(
         return Err(AuthError::InvalidCredentials.into());
     }
     let Some(factor) = prove(&mut tx, challenge.user_id, key, code).await? else {
-        let locked: Option<(i32, jiff_sqlx::Timestamp)> =
-            sqlx::query_as(FAILURE).bind(challenge.id).fetch_optional(&mut *tx).await?;
+        let locked: Option<(i32, jiff_sqlx::Timestamp)> = sqlx::query_as(FAILURE)
+            .bind(challenge.id)
+            .bind(None::<Uuid>)
+            .fetch_optional(&mut *tx)
+            .await?;
         log(&mut tx, challenge.id, "MfaFailed").await?;
         if let Some((strikes, until)) = locked {
             sqlx::query(LOCKED)
@@ -199,6 +222,22 @@ async fn lock_binding(
     challenge: &Challenge,
     policy: LoginPolicy,
 ) -> Result<bool, Error> {
+    if challenge.kind == "oidc" {
+        let binding = crate::auth::oidc::session::lock_identity(
+            tx,
+            challenge.org_id,
+            challenge.app_id,
+            &challenge.value,
+        )
+        .await?
+        .ok_or(AuthError::InvalidCredentials)?;
+        if (binding.user_id, binding.identity_id, binding.credential_id)
+            != (challenge.user_id, challenge.identity_id, challenge.credential_id)
+        {
+            return Err(AuthError::InvalidCredentials.into());
+        }
+        return Ok(true);
+    }
     let row = sqlx::query(LOGIN_CONTEXT_SQL)
         .bind(challenge.org_id)
         .bind(challenge.app_id)
@@ -229,7 +268,7 @@ const BURN: &str = "\
 UPDATE credentials SET state = 'Revoked', updated_at = clock_timestamp()
 WHERE user_id = $1 AND kind = 'recovery_code' AND state = 'Active' AND secret_hash = $2";
 
-async fn prove(
+pub(in crate::auth) async fn prove(
     tx: &mut Transaction<'_, Postgres>,
     user: Uuid,
     key: &TotpKey,
@@ -281,7 +320,7 @@ async fn finish(
         .bind(&token.digest().as_bytes()[..])
         .bind(challenge.credential_id)
         .bind(challenge.identity_id)
-        .bind(["pwd", factor])
+        .bind([if challenge.kind == "oidc" { "fed" } else { "pwd" }, factor])
         .fetch_one(&mut **tx)
         .await?;
     Ok(LoginResult {

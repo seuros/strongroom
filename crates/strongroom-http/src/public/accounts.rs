@@ -26,6 +26,7 @@ pub(super) struct Account {
     /// Serves `POST {prefix}/recovery`: the namespace has a service key, so
     /// its application can issue recovery links.
     pub recovers: bool,
+    pub oidc_providers: Vec<String>,
 }
 
 impl Account {
@@ -54,6 +55,7 @@ pub(super) fn configure(config: &Config) -> Result<Box<[Account]>, InvalidHeader
             cookie,
             registers: false,
             recovers: false,
+            oidc_providers: Vec::new(),
         }]));
     }
     config
@@ -69,6 +71,7 @@ pub(super) fn configure(config: &Config) -> Result<Box<[Account]>, InvalidHeader
                 cookie: SessionCookie::new(&cookies)?,
                 registers: account.register,
                 recovers: account.service_key_env.is_some(),
+                oidc_providers: account.oidc_providers.clone(),
             })
         })
         .collect()

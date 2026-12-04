@@ -7,6 +7,18 @@ class ClientTest < Minitest::Test
 
   def issued_headers = {"set-cookie" => "__Host-strongroom_session_users=#{wire}; Path=/; Secure; HttpOnly"}
 
+  def test_federated_login_handles_mfa_without_publishing_a_session
+    transport = QueueTransport.new(
+      response(status: 202, data: {"mfa_required" => true, "challenge" => "srm1_#{"A" * 43}"})
+    )
+    answer = client(transport).federated_login(provider: "google", id_token: "test.jwt.value", nonce: "expected")
+    assert answer.mfa_required?
+    assert_equal 1, transport.requests.size
+    assert_equal "/accounts/users/auth/oidc", transport.requests.first[:path]
+    assert_equal({"provider" => "google", "id_token" => "test.jwt.value", "nonce" => "expected"},
+      JSON.parse(transport.requests.first[:body]))
+  end
+
   def test_login_requires_mfa_before_publishing_a_session
     challenge = "srm1_#{"A" * 43}"
     transport = QueueTransport.new(

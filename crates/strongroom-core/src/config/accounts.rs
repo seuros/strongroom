@@ -21,6 +21,9 @@ pub struct AccountsConfig(BTreeMap<String, AccountConfig>);
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountConfig {
+    /// Names of OIDC providers trusted for this namespace.
+    #[serde(default)]
+    pub oidc_providers: Vec<String>,
     /// Allowlisted application-adapter table; Strongroom never queries it.
     pub table: AdapterTable,
     /// Self-service registration and verification links on the service
