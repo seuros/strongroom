@@ -3,7 +3,7 @@ name = "strongroom-http"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "HTTP/1.1 adapter for the Strongroom authentication kernel: password login, session rotation and logout, password change, /me, verification and recovery links, the service API (registration, recovery, event feed) and health endpoints"
+description = "HTTP/1.1 adapter for the Strongroom authentication kernel: password login, session rotation and logout, password change, /me, verification and recovery links, the service API (registration, recovery, event feed, delegated grants) and health endpoints"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -30,6 +30,10 @@ tracing.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+# The SDK against the real listener (DB-backed tests). A dev-dependency only:
+# strongroom-core already depends on it without features.
+strongroom = { workspace = true, features = ["client", "oauth"] }
+url.workspace = true
 argon2.workspace = true
 base64ct.workspace = true
 bcrypt.workspace = true

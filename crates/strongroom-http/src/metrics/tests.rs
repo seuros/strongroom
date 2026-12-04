@@ -44,10 +44,14 @@ fn service_verify_recovery_and_change_outcomes_have_their_own_families() {
     metrics.password_change(PasswordChangeOutcome::Refused);
     metrics.account_control(AccountControlOutcome::Suspended);
     metrics.import(ImportOutcome::Replaced);
+    metrics.delegation(DelegationOutcome::Answered);
     let text = metrics.render();
     for line in [
         "# TYPE strongroom_registration_total counter",
         "strongroom_registration_total{outcome=\"created\"} 1",
+        "# TYPE strongroom_delegation_total counter",
+        "strongroom_delegation_total{outcome=\"answered\"} 1",
+        "strongroom_delegation_total{outcome=\"busy\"} 0",
         "strongroom_registration_total{outcome=\"replayed\"} 2",
         "strongroom_registration_total{outcome=\"busy\"} 0",
         "strongroom_verification_issue_total{outcome=\"throttled\"} 1",

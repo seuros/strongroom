@@ -16,8 +16,9 @@
 //! session is known, the user's budget and a work slot. A rotation takes the
 //! client's budget, the router-wide one and the presented token's, all before
 //! the database. Cancellations, event feed reads, account control
-//! (suspensions, reinstatements and session revocations) and imports (with
-//! imported password replacements) take a router-wide budget of their own.
+//! (suspensions, reinstatements and session revocations), imports (with
+//! imported password replacements), dynamic client registrations and the other
+//! delegated-grant requests take a router-wide budget of their own.
 //!
 //! No step queues. Budgets are per process, reset on restart and not shared
 //! between instances.
@@ -64,6 +65,8 @@ pub enum Limiter {
     FeedGlobal,
     AccountControlGlobal,
     ImportGlobal,
+    DelegationClientGlobal,
+    DelegationGlobal,
     RotationClient,
     RotationGlobal,
     RotationSession,
@@ -86,6 +89,8 @@ impl Limiter {
             Self::FeedGlobal => "event feed rate limited",
             Self::AccountControlGlobal => "account control rate limited",
             Self::ImportGlobal => "import rate limited",
+            Self::DelegationClientGlobal => "client registration rate limited",
+            Self::DelegationGlobal => "delegation rate limited",
             Self::RotationClient | Self::RotationGlobal | Self::RotationSession => {
                 "rotation rate limited"
             }

@@ -1,8 +1,9 @@
 //! The service API, for the application's server only.
 //!
 //! Registration and its cancellation, verification and recovery links,
-//! account control (suspension, reinstatement, session revocation), imports
-//! and the event feed of each namespace with a service key.
+//! account control (suspension, reinstatement, session revocation), imports,
+//! the event feed, and delegated grants (see [`delegation`]) of each namespace
+//! with a service key.
 //!
 //! It is served on its own listener (`server.service_listen`), never on the
 //! public one. Every request carries the namespace's key in
@@ -43,8 +44,8 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 use crate::metrics::{
-    AccountControlOutcome, CancelOutcome, ImportOutcome, IssueOutcome, Metrics, Outcome,
-    RecoveryIssueOutcome, RegistrationOutcome,
+    AccountControlOutcome, CancelOutcome, DelegationOutcome, ImportOutcome, IssueOutcome, Metrics,
+    Outcome, RecoveryIssueOutcome, RegistrationOutcome,
 };
 use crate::public::admission::{
     IssueAdmission, Limiter, RecoveryIssueAdmission, RegistrationAdmission, RouteBudget,
@@ -85,6 +86,8 @@ struct ServiceAccount {
     feed: RouteBudget,
     control: RouteBudget,
     imports: RouteBudget,
+    /// `[accounts.<name>.delegation]`: the delegation routes and their budgets.
+    delegation: Option<delegation::Delegation>,
 }
 
 /// A namespace configures `service_key_env`, but no key was supplied for it.
@@ -136,6 +139,10 @@ impl ServiceState {
                         config.account_control_limits.global(),
                     ),
                     imports: RouteBudget::new(Limiter::ImportGlobal, config.import_limits.global()),
+                    delegation: account
+                        .delegation
+                        .as_ref()
+                        .map(|policy| delegation::Delegation::new(policy, config)),
                 })
             })
             .collect::<Result<_, _>>()?;
@@ -177,6 +184,17 @@ pub fn router(state: ServiceState) -> Router {
             .with_post(format!("{}/reinstatements", routes.prefix), endpoint(Action::Reinstate))
             .with_post(format!("{}/revocations", routes.prefix), endpoint(Action::Revoke))
             .with_get(format!("{}/events", routes.prefix), endpoint(Action::Events));
+        if routes.delegation.is_some() {
+            for (get, path, route) in delegation::Route::ALL {
+                let path = format!("{}/delegation{path}", routes.prefix);
+                let endpoint = endpoint(Action::Delegation(route));
+                router = if get {
+                    router.with_get(path, endpoint)
+                } else {
+                    router.with_post(path, endpoint)
+                };
+            }
+        }
     }
     router
 }
@@ -208,6 +226,7 @@ enum Action {
     Revoke,
     Import,
     ReplacePassword,
+    Delegation(delegation::Route),
 }
 
 /// One routed endpoint. Its namespace and action never come from the path.
@@ -274,6 +293,9 @@ impl Service<Request> for Endpoint {
             Action::ReplacePassword => {
                 let result = after(authorized, replacement(state, account, req)).await;
                 record(state, account, "password_replacement", result)
+            }
+            Action::Delegation(route) => {
+                delegation::serve(state, account, route, authorized, req).await
             }
         };
         Ok(response)
@@ -778,6 +800,10 @@ service_outcomes! {
         UNAUTHORIZED = Unauthorized, REFUSED = Refused, ERROR = Error, THROTTLED = Throttled,
         BUSY = Busy
     }
+    DelegationOutcome => delegation {
+        UNAUTHORIZED = Unauthorized, REFUSED = Refused, ERROR = Error, THROTTLED = Throttled,
+        BUSY = Busy
+    }
 }
 
 /// Counts and logs a service decision, then answers it.
@@ -833,13 +859,15 @@ fn refusal(error: &ApiError) -> Refusal {
         ApiError::Rejected(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => {
             Refusal::Unauthorized
         }
-        ApiError::Throttled(..) => Refusal::Throttled,
+        ApiError::Throttled(..) | ApiError::RetryLater(..) => Refusal::Throttled,
         ApiError::Busy | ApiError::Saturated | ApiError::Overloaded(_) | ApiError::DbDown(_) => {
             Refusal::Busy
         }
-        ApiError::Rejected(..) | ApiError::Conflict(_) | ApiError::InvalidPassword(_) => {
-            Refusal::Refused
-        }
+        ApiError::Rejected(..)
+        | ApiError::Reasoned(..)
+        | ApiError::Redirectable(..)
+        | ApiError::Conflict(_)
+        | ApiError::InvalidPassword(_) => Refusal::Refused,
         _ => Refusal::Error,
     }
 }
@@ -848,12 +876,15 @@ fn refusal(error: &ApiError) -> Refusal {
 const fn reason(refused: Option<&ApiError>) -> &'static str {
     match refused {
         Some(ApiError::Rejected(_, message)) => message,
-        Some(ApiError::Conflict(code)) => code,
+        Some(ApiError::Conflict(code) | ApiError::RetryLater(code, _)) => code,
         Some(ApiError::InvalidPassword(reason)) => reason.code(),
         Some(ApiError::Throttled(limiter, _)) => limiter.message(),
+        Some(ApiError::Reasoned(_, _, reason) | ApiError::Redirectable(_, reason, _)) => reason,
         _ => "-",
     }
 }
+
+mod delegation;
 
 #[cfg(test)]
 mod tests;

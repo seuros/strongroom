@@ -6,7 +6,9 @@ use strongroom_core::auth::service_key::ServiceKeyDigest;
 
 use crate::test_support::{Captured, Headers, PendingBody, Reply, closed_pool, send};
 
+mod delegation;
 mod postgres;
+mod sdk;
 
 const BASE: &str = include_str!("../../tests/fixtures/config.toml");
 const ACCOUNTS: &str = include_str!("../../tests/fixtures/accounts.toml");

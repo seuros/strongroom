@@ -227,6 +227,25 @@ outcomes! {
     }
 }
 
+outcomes! {
+    /// How one delegated-grant service request ended (registration,
+    /// authorization check, code, exchange, refresh, introspection, list,
+    /// disconnect or personal token).
+    DelegationOutcome: "strongroom_delegation_total", "Delegated-grant service requests, by outcome." {
+        /// Answered with what was asked: issued, refreshed, listed, an active
+        /// or inactive introspection, a disconnect.
+        Answered => "answered",
+        /// `invalid_grant`, `invalid_target`, `invalid_scope`, `invalid_request`,
+        /// `invalid_client`, a quota, a conflict or an unknown token.
+        Refused => "refused",
+        Unauthorized => "unauthorized",
+        Throttled => "throttled",
+        /// A lock wait past two seconds or a database wait deadline: retry.
+        Busy => "busy",
+        Error => "error",
+    }
+}
+
 /// Counters for one [`Outcome`] family, indexed by declaration order.
 #[derive(Debug)]
 struct Counters<const N: usize>([AtomicU64; N]);
@@ -268,6 +287,7 @@ pub struct Metrics {
     password_changes: Counters<{ PasswordChangeOutcome::ALL.len() }>,
     account_controls: Counters<{ AccountControlOutcome::ALL.len() }>,
     imports: Counters<{ ImportOutcome::ALL.len() }>,
+    delegations: Counters<{ DelegationOutcome::ALL.len() }>,
     sessions_busy: AtomicU64,
     rotations_throttled: AtomicU64,
     rotations_rate_limited: AtomicU64,
@@ -326,6 +346,10 @@ impl Metrics {
         self.imports.add(outcome);
     }
 
+    pub fn delegation(&self, outcome: DelegationOutcome) {
+        self.delegations.add(outcome);
+    }
+
     pub fn session_busy(&self) {
         self.sessions_busy.fetch_add(1, Ordering::Relaxed);
     }
@@ -372,6 +396,7 @@ impl Metrics {
         self.password_changes.render::<PasswordChangeOutcome>(&mut out);
         self.account_controls.render::<AccountControlOutcome>(&mut out);
         self.imports.render::<ImportOutcome>(&mut out);
+        self.delegations.render::<DelegationOutcome>(&mut out);
         for (name, help, counter) in [
             (
                 "strongroom_session_busy_total",

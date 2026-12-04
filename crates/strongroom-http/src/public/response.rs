@@ -10,6 +10,7 @@ use rama::http::service::web::response::{IntoResponse, Json};
 use rama::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use strongroom_core::auth::account_control::AccountControlError;
+use strongroom_core::auth::delegation::DelegationError;
 use strongroom_core::auth::events::FeedError;
 use strongroom_core::auth::password_change::PasswordChangeError;
 use strongroom_core::auth::provision::ProvisionError;
@@ -41,6 +42,15 @@ pub enum ApiError {
     /// The session rotated too recently for the configured minimum interval.
     /// Unlike a denial this keeps the presented session usable.
     RotationThrottled(Duration),
+    /// A refusal that may succeed later: `429` with `Retry-After` and this code.
+    RetryLater(&'static str, Duration),
+    /// A `400`-family refusal with a code the caller maps and the fixed reason
+    /// it acts on: `{"error": <code>, "reason": <why>}`.
+    Reasoned(StatusCode, &'static str, &'static str),
+    /// A `400` authorization refusal the application may send back to the
+    /// client: `{"error", "reason", "redirect_uri"}`, with the concrete URI
+    /// Strongroom matched against the client's registration.
+    Redirectable(&'static str, &'static str, Box<str>),
     /// All in-flight login slots are occupied; never queue another request.
     Busy,
     /// Every session-endpoint slot is occupied; never queue another request.
@@ -49,7 +59,9 @@ pub enum ApiError {
     Auth(AuthError),
     /// Server-side failure: logged, answered with a generic 500.
     Core(Error),
-    /// A database wait hit its deadline (pool, lock or statement): retryable 503.
+    /// The database is unreachable (connection, TLS, pool) or a wait hit its
+    /// deadline (pool, lock or statement): retryable 503, the same answer the
+    /// open circuit gives. Unexpected SQL errors stay [`Self::Core`] (500).
     Overloaded(Error),
     /// The database circuit is open: refused before any database work.
     DbDown(Duration),
@@ -88,6 +100,19 @@ impl From<AccountControlError> for ApiError {
             AccountControlError::NotFound => Self::NOT_FOUND,
             AccountControlError::AccountDisabled => Self::Conflict("account_disabled"),
             AccountControlError::Core(core) => core.into(),
+        }
+    }
+}
+
+impl From<DelegationError> for ApiError {
+    fn from(err: DelegationError) -> Self {
+        match err {
+            DelegationError::InvalidRequest => {
+                Self::Rejected(StatusCode::BAD_REQUEST, "invalid_request")
+            }
+            // A lock wait past two seconds, or a link that changed twice.
+            DelegationError::Busy => Self::Saturated,
+            DelegationError::Core(core) => core.into(),
         }
     }
 }
@@ -174,7 +199,7 @@ impl From<Error> for ApiError {
         match err {
             Error::Auth(AuthError::SessionNotFound) => Self::INVALID_SESSION,
             Error::Auth(auth) => Self::Auth(auth),
-            Error::Db(ref db) if overloaded(db) => Self::Overloaded(err),
+            Error::Db(ref db) if overloaded(db) || unreachable(db) => Self::Overloaded(err),
             other => Self::Core(other),
         }
     }
@@ -244,6 +269,13 @@ impl IntoResponse for ApiError {
             Self::RotationThrottled(delay) => {
                 retryable(StatusCode::TOO_MANY_REQUESTS, "rotation rate limited", delay)
             }
+            Self::RetryLater(code, delay) => retryable(StatusCode::TOO_MANY_REQUESTS, code, delay),
+            Self::Reasoned(status, error, reason) => json(status, Reasoned { error, reason }, None),
+            Self::Redirectable(error, reason, redirect_uri) => json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": error, "reason": reason, "redirect_uri": redirect_uri }),
+                None,
+            ),
             Self::Busy => {
                 retryable(StatusCode::SERVICE_UNAVAILABLE, "login busy", Duration::from_secs(1))
             }
@@ -255,7 +287,7 @@ impl IntoResponse for ApiError {
             Self::Overloaded(err) => {
                 tracing::warn!(
                     error = &err as &(dyn StdError + 'static),
-                    "database wait timed out"
+                    "database unavailable or wait timed out"
                 );
                 retryable(StatusCode::SERVICE_UNAVAILABLE, "server busy", Duration::from_secs(1))
             }

@@ -78,6 +78,9 @@ fn classify(result: &Result<Response, ApiError>) -> (LoginOutcome, Option<String
         // Rotation throttling and the other routes' refusals never reach
         // here: only logins are audited.
         ApiError::RotationThrottled(_)
+        | ApiError::RetryLater(..)
+        | ApiError::Reasoned(..)
+        | ApiError::Redirectable(..)
         | ApiError::Throttled(
             Limiter::RegistrationGlobal
             | Limiter::RegistrationIdentity
@@ -95,6 +98,8 @@ fn classify(result: &Result<Response, ApiError>) -> (LoginOutcome, Option<String
             | Limiter::FeedGlobal
             | Limiter::AccountControlGlobal
             | Limiter::ImportGlobal
+            | Limiter::DelegationClientGlobal
+            | Limiter::DelegationGlobal
             | Limiter::RotationClient
             | Limiter::RotationGlobal
             | Limiter::RotationSession,

@@ -11,10 +11,14 @@ use crate::test_support::request;
 const SEED: &str = include_str!("../../../tests/fixtures/account_principals.sql");
 
 /// A disposable schema at the latest version, seeded with both namespaces.
-async fn prepared(config: &mut Config) -> PgPool {
+/// Disambiguates schemas: the clock alone can repeat between parallel tests.
+static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(super) async fn prepared(config: &mut Config) -> PgPool {
     config.database.url = std::env::var("STRONGROOM_TEST_DATABASE_URL").expect("disposable URL");
+    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     config.database.schema = strongroom_core::config::SchemaName::new(format!(
-        "strongroom_service_{}",
+        "strongroom_service_{}_{serial}",
         Timestamp::now().as_nanosecond(),
     ))
     .expect("schema");
@@ -32,7 +36,7 @@ async fn prepared(config: &mut Config) -> PgPool {
     pool
 }
 
-async fn drop_schema(pool: PgPool, config: &Config) {
+pub(super) async fn drop_schema(pool: PgPool, config: &Config) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {} CASCADE", config.database.schema)))
         .execute(&pool)
         .await
@@ -40,12 +44,12 @@ async fn drop_schema(pool: PgPool, config: &Config) {
     pool.close().await;
 }
 
-struct Apps<P, S> {
-    public: P,
-    service: S,
+pub(super) struct Apps<P, S> {
+    pub(super) public: P,
+    pub(super) service: S,
 }
 
-fn apps(
+pub(super) fn apps(
     pool: &PgPool,
     config: &Config,
 ) -> Apps<
@@ -66,12 +70,12 @@ fn registration(external_id: &str, identity: &str, password: &str) -> String {
     .to_string()
 }
 
-fn body(reply: &Reply) -> serde_json::Value {
+pub(super) fn body(reply: &Reply) -> serde_json::Value {
     assert_eq!(reply.headers[header::CACHE_CONTROL], "no-store", "{}", reply.text());
     serde_json::from_str(reply.text()).expect("JSON body")
 }
 
-fn login(identity: &str, password: &str) -> Request {
+pub(super) fn login(identity: &str, password: &str) -> Request {
     let body = json!({ "identity_kind": "email", "identity": identity, "password": password });
     request(Method::POST, "/accounts/users/auth/login", &[], body.to_string())
 }
@@ -82,7 +86,7 @@ fn confirm(token: &str) -> Request {
     request(Method::POST, "/accounts/users/verify", &[("origin", "https://app.example.test")], body)
 }
 
-fn bearer(reply: &Reply) -> String {
+pub(super) fn bearer(reply: &Reply) -> String {
     let cookie = reply.headers[header::SET_COOKIE].to_str().expect("cookie");
     let pair = cookie.split(';').next().expect("pair");
     format!("Bearer {}", pair.split_once('=').expect("token").1)
