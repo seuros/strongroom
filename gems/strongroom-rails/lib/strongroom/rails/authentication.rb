@@ -9,6 +9,11 @@ module Strongroom
       extend ActiveSupport::Concern
 
       INTENT_HEADER = "HTTP_X_STRONGROOM_REQUEST"
+      # The Rails-session key of the browser nonce pending OAuth consents are
+      # bound to (Strongroom::Delegation::Rails::Authorization). Login and
+      # logout drop it, so a consent page left open across a member switch is
+      # dead; rotation and password change keep it (the same member).
+      DELEGATION_BINDING_KEY = "strongroom.delegation.browser"
       # Rails main deprecates InvalidAuthenticityToken (no longer defined, only proxied) for InvalidCrossOriginRequest.
       MUTATION_REFUSED = if ::ActionController.const_defined?(:InvalidAuthenticityToken, false)
         ::ActionController::InvalidAuthenticityToken
@@ -36,6 +41,7 @@ module Strongroom
 
       def strongroom_login(namespace:, identity:, password:, identity_kind: "email")
         strongroom_verify_mutation!(:post)
+        strongroom_forget_delegation_binding
         account = strongroom_registry.fetch(namespace)
         issued = account.client.login(identity: identity, password: password, identity_kind: identity_kind)
         strongroom_publish(account, issued)
@@ -74,6 +80,7 @@ module Strongroom
 
       def strongroom_logout(namespace:)
         strongroom_verify_mutation!(:delete)
+        strongroom_forget_delegation_binding
         account = strongroom_registry.fetch(namespace)
         resolver = strongroom_resolver
         presented, cookie = resolver.credential(namespace), resolver.cookie_credential(namespace)
@@ -95,6 +102,11 @@ module Strongroom
       end
 
       def strongroom_registry = Registry.current
+
+      def strongroom_forget_delegation_binding
+        session = request.session
+        session.delete(DELEGATION_BINDING_KEY) if session.respond_to?(:delete)
+      end
       def strongroom_resolver = Resolver.new(request)
 
       def strongroom_verify_mutation!(verb)

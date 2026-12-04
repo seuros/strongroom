@@ -36,9 +36,13 @@ Requires Ruby **4.0+** and Rails **8.1+** (currently Rails 8.x).
   [Registration](#registration)). Sessions report `identity_verified`.
 - [x] Self-service password change and password recovery links (see
   [Password change and recovery](#password-change-and-recovery)).
+- [x] `Strongroom::Delegation`: OAuth 2.1 for MCP connectors and personal access
+  tokens, with Strongroom keeping the grants (see
+  [Delegated grants](#delegated-grants-oauth-for-mcp)).
 
 It never finds users by email, creates local accounts, dynamically constantizes
-table names, overrides `current_user`, installs routes or falls back to legacy
+table names, overrides `current_user`, installs routes on its own (the
+delegation routes helper is an explicit call) or falls back to legacy
 authentication after a denial/timeout.
 
 ## Wiring an application
@@ -538,6 +542,285 @@ render json: {token: minted.reveal, expires_at: minted.expires_at}
 - `Strongroom::AudienceToken` is redacted in `inspect`, YAML and JSON; only
   `reveal` returns the bearer value.
 
+## Delegated grants (OAuth for MCP)
+
+For an application that serves OAuth 2.1 to MCP clients (Claude.ai and Claude
+Desktop as custom connectors) and personal access tokens to static clients
+(Claude Code, CI). The application is the authorization server on the wire;
+Strongroom keeps the clients, codes, tokens and grants (digests only), checks
+PKCE, rotates refresh tokens, detects replay and reuse, and answers
+introspection. See the kernel README's
+[Delegated grants](https://github.com/seuros/strongroom#delegated-grants) for
+the `[accounts.<name>.delegation]` configuration (it needs a loopback service
+listener) and the private RPC.
+
+The profile is the Rust SDK's (`crates/strongroom`): authorization code with
+PKCE `S256` only, public clients only (`token_endpoint_auth_method: "none"`,
+stated explicitly), RFC 7591 registration, one RFC 8707 resource per grant,
+opaque bearer tokens introspected on every request. Both adapters pass the
+same conformance vectors (`crates/strongroom/conformance`).
+
+### Wiring (CommonShare)
+
+The delegation namespace is an ordinary account namespace with a service key;
+register it in `config.x.strongroom_accounts` as usual (consent and settings
+read the member's session from its cookie), then add the adapter:
+
+```ruby
+# config/initializers/strongroom.rb
+Rails.application.config.to_prepare do
+  client = Strongroom::Client.new(
+    endpoint: ENV.fetch("STRONGROOM_ENDPOINT"), issuer: "https://auth.commonshare.example", namespace: "users",
+    org_id: ENV.fetch("STRONGROOM_USERS_ORG_ID"), app_id: ENV.fetch("STRONGROOM_USERS_APP_ID"),
+    service_endpoint: ENV.fetch("STRONGROOM_SERVICE_ENDPOINT"),   # loopback, or a local TLS tunnel end
+    service_key: ENV.fetch("STRONGROOM_USERS_SERVICE_KEY")
+  )
+  # ... Strongroom::Rails::Account / Registry for "users", as above ...
+
+  config = Strongroom::Delegation::Config.new(
+    issuer: "https://commonshare.example",                 # never derived from a request
+    resources: ["https://commonshare.example/mcp"],        # the first is the default resource
+    scopes_supported: %w[mcp mcp:write],
+    resource_scopes: {"https://commonshare.example/mcp" => %w[mcp mcp:write]},   # a ceiling
+    resource_default_scopes: {"https://commonshare.example/mcp" => %w[mcp]}      # what an omitted scope means
+  )
+  Rails.application.config.x.strongroom_delegation = Strongroom::Delegation::Adapter.new(
+    config: config, client: client,
+    # Server-side, shared by every process, atomic: see "Transaction stores"
+    # (Rails.cache on Solid Cache is refused unless wrapped).
+    store: Strongroom::Delegation::RedisStore.new(Redis.new(url: ENV.fetch("REDIS_URL")))
+  )
+end
+
+# Optional (config/application.rb): introspect /mcp requests before the router.
+# An optimization only; the boundary is strongroom_protect on the controller.
+config.middleware.use Strongroom::Delegation::BearerAuth,
+  resource: "https://commonshare.example/mcp", scope: "mcp", path: "/mcp"
+```
+
+```ruby
+# config/routes.rb
+strongroom_delegation controller: "oauth_authorizations"
+```
+
+That mounts, as Rack endpoints answering `Cache-Control: no-store`:
+
+| Route | Answers |
+| --- | --- |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata (`S256`, `none`, both grant types, `code`, `authorization_response_iss_parameter_supported`) |
+| `GET /.well-known/oauth-protected-resource/<resource path>` | RFC 9728 metadata: `resource`, `authorization_servers`, `scopes_supported`, `bearer_methods_supported`; when several resources share the path, the one whose origin (scheme, host and port) is the request's, else `404` |
+| `POST /oauth/register` | RFC 7591 validation (explicit `none`, grant and response type subsets, 1 to 5 redirect URIs under the shared rules), then a dynamic client in Strongroom |
+| `POST /oauth/token` | `application/x-www-form-urlencoded` only (optional `charset=utf-8`); `invalid_request`, `invalid_client`, `invalid_grant`, `invalid_target`, `invalid_scope`, `unsupported_grant_type` kept distinct; Strongroom's `429`/`503` become `503 temporarily_unavailable` with `Retry-After`; nothing reveals account state |
+| `GET`, `POST /oauth/authorize` | your controller's `new` and `create` |
+
+### The consent page
+
+```ruby
+class OauthAuthorizationsController < ApplicationController
+  include Strongroom::Delegation::Rails::Authorization
+
+  def new = strongroom_authorize
+  def create = strongroom_decide
+
+  private
+
+  def strongroom_consent(transaction)
+    @transaction = transaction   # transaction.request: client_name, redirect_host, resource, scope, preregistered?
+    render :consent
+  end
+
+  def strongroom_authorization_error(code)   # optional; never a redirect
+    render :oauth_error, status: (code == "temporarily_unavailable") ? 503 : 400, locals: {code: code}
+  end
+
+  def strongroom_login_required   # a valid request, nobody logged in: log in, then come back
+    redirect_to login_path(return_to: request.fullpath)
+  end
+end
+```
+
+```erb
+<%# client_name is an unverified label unless the client is preregistered: escape it, show the host %>
+<p><%= @transaction.request.client_name %> (<%= @transaction.request.redirect_host %>)
+   <%= "(unverified)" unless @transaction.request.preregistered? %> asks for <%= @transaction.request.scope %>.</p>
+<%= form_with url: "/oauth/authorize", method: :post do %>
+  <%= hidden_field_tag :transaction, @transaction.id %>
+  <button name="decision" value="approve">Allow</button>
+  <button name="decision" value="deny">Deny</button>
+<% end %>
+```
+
+- `strongroom_authorize` refuses repeated parameters, requires
+  `response_type=code`, explicit `S256` with a 43-character challenge and at
+  most one `resource` (an omitted one is the first configured), applies the
+  resource's scope ceiling and default, and asks Strongroom's
+  `/authorizations/check` before anything is shown. It redirects only to a URI
+  Strongroom validated (the approval's, or a refusal carrying `redirect_uri`),
+  never to the submitted one; anything else is your error page
+  (`missing_client`, `missing_redirect_uri`, `unknown_client`,
+  `redirect_mismatch`, `invalid_request`, `temporarily_unavailable`,
+  `no_browser_session`, `transaction_invalid`, `login_required`). Every
+  redirect carries `iss` (the configured issuer) and `state` only when the
+  client sent exactly one. No CORS headers are added.
+- The validated request is an authorization transaction in the adapter's
+  store, server-side; the Rails session holds only an opaque browser nonce.
+  The transaction is bound to that nonce **and** to the logged-in member's
+  Strongroom user ID, both checked when it is consumed. `strongroom_login` and
+  `strongroom_logout` drop the nonce, so a consent page left open while the
+  browser switches from member A to member B can never issue a code for B;
+  rotating the session (the same member) keeps it. If your application logs
+  members in or out another way, delete
+  `session[Strongroom::Rails::Authentication::DELEGATION_BINDING_KEY]` there too.
+- `strongroom_decide` reads only `transaction` and `decision` (each once) from
+  a form body, needs Rails CSRF (it refuses with forgery protection off), the
+  transaction's own browser and member, consumes the transaction, and calls
+  `/codes` with the member's own session token and the transaction's fields,
+  never the POST's. The `302` is written without `redirect_to`, so Rails does
+  not log the code-bearing `Location`; the Railtie also filters a parameter
+  named exactly `code`.
+
+### Transaction stores
+
+A store keeps `put(transaction)` and an **atomic** `consume(id, binding)`: of
+any number of concurrent consumers, in every process, at most one gets the
+transaction; another binding gets nothing and leaves it in place. It declares
+so with `atomic_consume?` answering `true`, and `Adapter` refuses a store that
+does not. Every process serving `/oauth/authorize` must share it (not a
+per-process memory store in a multi-process server).
+
+| Store | Atomic because |
+| --- | --- |
+| `RedisStore.new(redis)` | **recommended** for multi-process apps: its own Redis client or ConnectionPool; `SET NX EX`, then `GETDEL` hands the entry to exactly one caller and is final when it answers (Redis 6.2+ or Valkey) |
+| `CacheStore.new(Rails.cache)` | read, check the binding, then delete; only the caller whose delete answered exactly `true` (or `1`) wins, never Ruby truthiness. Accepted only for backends whose delete was verified (activesupport 8.1.4 source) to report this caller's removal and to be final when it answers, by exact class: `ActiveSupport::Cache::MemoryStore` (one process), `FileStore` (`File.delete`; the loser gets `ENOENT`), `RedisCacheStore` (`UNLINK == 1`) |
+| `CacheStore.new(cache, atomic_delete: ->(name) { ... })` | any other cache, when your callable answers `true` or `1` only for the caller that durably removed `name` |
+| `MemoryStore.new` | a mutex; one process only (tests, single-process apps) |
+
+**Solid Cache** is refused by default: it runs on ActiveRecord and joins any
+database transaction open around the request, so its delete can answer `true`,
+a code be issued, the transaction roll back and the consent come back to be
+consumed again. Use `RedisStore`, or wrap its delete so it refuses inside any
+transaction (`Strongroom::Delegation::TransactionOpen`, nothing deleted; the
+consent page answers `temporarily_unavailable` and the consent stays pending):
+
+```ruby
+cache = Rails.cache   # SolidCache::Store
+Strongroom::Delegation::CacheStore.new(cache,
+  atomic_delete: Strongroom::Delegation::CacheStore.outside_transactions(->(name) { cache.delete(name) }))
+```
+
+**Memcached** (`MemCacheStore`) is refused by default too: its answer is
+Dalli's `delete`, not verified here. Pass `atomic_delete:` only if you have
+checked your client.
+
+Anything else (an ActiveRecord table consumed with `DELETE ... RETURNING`, or
+`delete_all` counting exactly 1) implements the three methods itself.
+
+`Strongroom::Delegation::StoreCheck` replays the shared transaction scenarios
+(`crates/strongroom/conformance/transactions.json`: 16 concurrent consumers of
+one transaction, another browser, expiry) against any store, so check the real
+backend before relying on it, e.g. in a console on a staging host:
+
+```ruby
+vectors = JSON.parse(File.read("transactions.json"))
+Strongroom::Delegation::StoreCheck.run(vectors) { Strongroom::Delegation::CacheStore.new(Rails.cache) }
+# => [] when every scenario held; otherwise one line per failed step
+```
+
+The gem's suite runs it against the memory, file and explicit-`atomic_delete`
+cache stores and a Redis with real `SET NX`/`GETDEL` semantics; with
+`STRONGROOM_TEST_REDIS_URL=redis://127.0.0.1:6379/15` and the `redis` gem
+available it also runs against that server, for `RedisStore` and
+`RedisCacheStore`.
+
+### The protected resource
+
+**The boundary is the routed action.** Guard every protected controller with
+`strongroom_protect`: a `before_action` that requires a live bearer token for
+the action the router actually matched, whatever spelling of the path got
+there (`//mcp`, `/mcp/`, `/%6Dcp`, `/x/../mcp`, another route to the same
+action):
+
+```ruby
+class McpController < ActionController::API
+  include Strongroom::Delegation::Rails::Protected
+  strongroom_protect resource: "https://commonshare.example/mcp", scope: "mcp"   # only:/except: pass through
+
+  def call_tool
+    return unless strongroom_require_scope!("mcp:write")   # 403 with the challenge otherwise
+    member = strongroom_principal.user_id
+    # ...
+  end
+end
+```
+
+It reads one `Authorization: Bearer` header, introspects it with the
+**configured** resource (never the request's host), and keeps a
+`Strongroom::Delegation::Principal` (`kind` `:grant` or `:personal`,
+`user_id`, `grant_id` and `client_id` or `token_id`, `scope`, `expires_at`,
+`identity_verified`) in `env["strongroom.delegation.principal"]`
+(`strongroom_principal`). No token: `401` with
+`WWW-Authenticate: Bearer resource_metadata="…"`; a refused one: `401` with
+`error="invalid_token"`; without `scope:`, `403 insufficient_scope` with the
+needed `scope`; Strongroom unavailable: `503`, never a pass. Under Warden or
+Devise the `401` stays this challenge (it marks the failure custom, so their
+failure app does not replace it).
+
+`BearerAuth`, the Rack middleware, does the same before the router and is an
+optimization (it rejects early, and the guard reuses its principal instead of
+introspecting twice). With `path:` it matches the prefix after normalizing the
+path at least as far as Rails' router does (duplicate and trailing slashes,
+percent-encoding, dot segments), but a prefix is not a route: never rely on it
+alone.
+
+Close open MCP streams of a grant on its `DelegationRevoke` event, and of a
+personal token on `PersonalTokenRevoke`, from the [event feed](#registration);
+register a stream before its final introspection and re-introspect it at
+least every 60 seconds.
+
+### Connected apps and personal tokens
+
+```ruby
+class ConnectionsController < ApplicationController
+  include Strongroom::Delegation::Rails::Settings
+
+  def index = @page = strongroom_connected_apps(limit: 20, cursor: params[:cursor])
+  def destroy = strongroom_disconnect_app(client_id: params.require(:client_id))
+end
+```
+
+| Helper | Does |
+| --- | --- |
+| `strongroom_connected_apps(limit:, cursor:)` | one page of the member's live grants (`GrantPage`, `next_cursor` for the next) |
+| `strongroom_disconnect_app(client_id:)` | ends the member's grants for that client; mints one UUIDv7 `operation_id` per call and retries a lost or busy answer with the same one |
+| `strongroom_personal_tokens(limit:, cursor:)` | one page of the member's tokens (never their secrets) |
+| `strongroom_create_personal_token(name:, scope: "", resource: nil)` | a token for `resource` (default: the first configured) within its scope ceiling; `token.reveal` once |
+| `strongroom_renew_personal_token(token_id:)` | the new expiry; the secret and ID stay |
+| `strongroom_rotate_personal_token(token_id:)` | a replacement with a new ID; the old secret stops at once |
+| `strongroom_revoke_personal_token(token_id:)` | idempotent |
+
+The member is always the request's own Strongroom session (never a user ID
+from params); mutations need a POST, PATCH or DELETE and the same verified
+intent as the login helpers.
+
+### The service client
+
+Every delegation and personal-token route is also a `Strongroom::Client`
+method, for jobs and custom endpoints: `register_client`, `delegation_client`,
+`check_authorization`, `issue_code`, `exchange`, `refresh`, `introspect`,
+`grants`, `disconnect`, `create_personal_token`, `personal_tokens`,
+`renew_personal_token`, `rotate_personal_token`, `revoke_personal_token`.
+`resource:` takes a string or an array (sent as the wire's string for one).
+Answers are checked field for field; codes and tokens come back as
+`Strongroom::Delegation::Secret`, redacted in `inspect`, YAML and JSON, never
+Marshal. Refusals raise by their documented code: `InvalidGrant`,
+`InvalidTarget` (with `reason`), `InvalidScope`, `InvalidRequest` (with
+`reason`), `InvalidClient`, `InvalidSession`, `RegistrationClosed`, `NotFound`,
+`OperationConflict`, `PersonalTokenLimit`, `ClientQuotaExceeded` and
+`RefreshTooSoon` (with `retry_after`), `RateLimited`, `Busy`; a refused service
+key or an undocumented answer is `ProtocolError`. Never retry an `exchange` or
+a `refresh` whose answer was lost: a second one is a replay or a reuse and ends
+the grant. Clients must serialize their refreshes.
+
 ## Running the daemon
 
 This gem is only the client: it ships no binary and needs none to install. The
@@ -598,6 +881,9 @@ bundle exec ruby -Ilib:test -S padded_cell -j 2 --timeout 30 --seed 1981
 ```
 
 The Rake task uses two workers, fork-per-test isolation and a 30-second timeout.
+`test/conformance_test.rb` reads the shared delegation vectors from
+`../../crates/strongroom/conformance` (override with
+`STRONGROOM_CONFORMANCE_DIR`) and refuses any `version` but 1.
 Timing data under `tmp/padded_cell/` is ignored by Git.
 
 Tests use a mock upstream protocol and real in-memory Rails/Rack requests with

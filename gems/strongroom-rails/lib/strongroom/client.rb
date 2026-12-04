@@ -403,14 +403,15 @@ module Strongroom
 
     # The namespace's service API: a server-to-server call with the service
     # key, never a browser's. Kernel refusals become typed errors.
-    def service_request(method, suffix, statuses:, body: nil)
+    # `refuse` names the method that turns a refusal into a typed error.
+    def service_request(method, suffix, statuses:, body: nil, refuse: :refused!)
       raise ConfigurationError, "no service_endpoint: or service_key: configured for #{namespace}" unless service?
       headers = {"Accept" => "application/json", "Accept-Encoding" => "identity",
                  "Cache-Control" => "no-store", SERVICE_KEY_HEADER => @service_key.reveal}
       headers["Content-Type"] = "application/json" if body
       response = @service_transport.call(method, "/accounts/#{namespace}/service/#{suffix}", headers: headers, body: body)
       bounded!(response)
-      refused!(response) unless statuses.include?(response.status)
+      send(refuse, response) unless statuses.include?(response.status)
       expected!(response, statuses)
       response
     end

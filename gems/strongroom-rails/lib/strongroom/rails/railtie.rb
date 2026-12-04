@@ -19,6 +19,16 @@ module Strongroom
         "Strongroom::CursorAhead" => :conflict,
         "Strongroom::IdentityUnverified" => :conflict,
         "Strongroom::CredentialChanged" => :conflict,
+        "Strongroom::InvalidGrant" => :bad_request,
+        "Strongroom::InvalidTarget" => :bad_request,
+        "Strongroom::InvalidScope" => :bad_request,
+        "Strongroom::InvalidClient" => :unauthorized,
+        "Strongroom::InvalidSession" => :unauthorized,
+        "Strongroom::RegistrationClosed" => :forbidden,
+        "Strongroom::OperationConflict" => :conflict,
+        "Strongroom::PersonalTokenLimit" => :conflict,
+        "Strongroom::ClientQuotaExceeded" => :too_many_requests,
+        "Strongroom::RefreshTooSoon" => :too_many_requests,
         "Strongroom::RateLimited" => :too_many_requests,
         "Strongroom::Busy" => :service_unavailable,
         "Strongroom::ProtocolError" => :service_unavailable,
@@ -27,7 +37,11 @@ module Strongroom
 
       initializer "strongroom.filter_credentials" do |app|
         app.config.filter_parameters |= %i[password password_confirmation identity authorization cookie strongroom_token
-          service_key verification_token recovery_token]
+          service_key verification_token recovery_token session_token access_token refresh_token code_verifier
+          client_secret]
+        # An authorization code arrives as `code`: filter exactly that name,
+        # not every parameter containing it (postcode, country_code).
+        app.config.filter_parameters |= [/\Acode\z/]
       end
 
       config.after_initialize do |app|

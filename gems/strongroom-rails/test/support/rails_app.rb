@@ -47,6 +47,8 @@ class AdapterTestApp < Rails::Application
         resolve: ->(_) {}, eligible: ->(_) { false })
     )
   end
+  config.middleware.use Strongroom::Delegation::BearerAuth, resource: "https://www.example.com/mcp", scope: "mcp",
+    path: "/mcp"
   config.middleware.use Warden::Manager do |manager|
     manager.default_scope = :user
     manager.failure_app = ->(_env) { [401, {"content-type" => "application/json"}, ['{"error":"authentication failed"}']] }
@@ -179,8 +181,106 @@ class AdapterApiController < ActionController::API
   end
 end
 
+# The /oauth/authorize controller of a delegating application.
+class OauthAuthorizationsController < ActionController::Base
+  include Strongroom::Delegation::Rails::Authorization
+  protect_from_forgery with: :exception
+
+  def new = strongroom_authorize
+  def create = strongroom_decide
+
+  private
+
+  def strongroom_consent(transaction)
+    request = transaction.request
+    render json: {transaction: transaction.id, client_name: request.client_name, host: request.redirect_host,
+                  verified: request.preregistered?, scope: request.scope, resource: request.resource}
+  end
+
+  def strongroom_authorization_error(code)
+    render json: {error: code}, status: (code == "temporarily_unavailable") ? 503 : 400
+  end
+end
+
+class DelegationSettingsController < ActionController::Base
+  include Strongroom::Delegation::Rails::Settings
+  protect_from_forgery with: :exception
+
+  rescue_from Strongroom::Unauthorized do
+    render json: {error: "authentication failed"}, status: :unauthorized
+  end
+
+  def apps
+    page = strongroom_connected_apps(limit: params[:limit]&.to_i, cursor: params[:cursor])
+    render json: {apps: page.grants.map { {client_id: it.client_id, name: it.client_name} }, next: page.next_cursor}
+  end
+
+  def disconnect = render(json: {revoked: strongroom_disconnect_app(client_id: params.fetch(:client_id))})
+
+  def tokens
+    render json: {tokens: strongroom_personal_tokens.personal_tokens.map { {id: it.token_id, name: it.name} }}
+  end
+
+  def create_token
+    issued = strongroom_create_personal_token(name: params.fetch(:name), scope: params.fetch(:scope, ""))
+    render json: {id: issued.token_id, token: issued.token.reveal}
+  end
+
+  def renew_token = render(json: {expires_at: strongroom_renew_personal_token(token_id: params.fetch(:id)).iso8601})
+  def rotate_token = render(json: {id: strongroom_rotate_personal_token(token_id: params.fetch(:id)).token_id})
+
+  def revoke_token
+    strongroom_revoke_personal_token(token_id: params.fetch(:id))
+    head :no_content
+  end
+end
+
+# The protected resource behind Strongroom::Delegation::BearerAuth.
+class McpController < ActionController::API
+  include Strongroom::Delegation::Rails::Protected
+  strongroom_protect resource: "https://www.example.com/mcp", scope: "mcp"
+
+  class << self
+    attr_accessor :served
+  end
+  self.served = 0
+
+  def show
+    self.class.served += 1
+    principal = strongroom_principal
+    render json: {kind: principal.kind, user_id: principal.user_id, scope: principal.scope}
+  end
+
+  def write
+    return unless strongroom_require_scope!("mcp:write")
+    head :no_content
+  end
+end
+
+# An action configured for another adapter (another namespace) that shares
+# the resource URI, under the path BearerAuth guards with the default adapter.
+class McpPartnerController < ActionController::API
+  include Strongroom::Delegation::Rails::Protected
+  strongroom_protect resource: "https://www.example.com/mcp", scope: "mcp",
+    adapter: -> { Rails.application.config.x.strongroom_partner_delegation }
+
+  def show = render(json: {user_id: strongroom_principal.user_id})
+end
+
 AdapterTestApp.initialize!
 AdapterTestApp.routes.draw do
+  strongroom_delegation controller: "oauth_authorizations"
+  get "/settings/apps", to: "delegation_settings#apps"
+  post "/settings/apps/disconnect", to: "delegation_settings#disconnect"
+  get "/settings/tokens", to: "delegation_settings#tokens"
+  post "/settings/tokens", to: "delegation_settings#create_token"
+  post "/settings/tokens/:id/renew", to: "delegation_settings#renew_token"
+  post "/settings/tokens/:id/rotate", to: "delegation_settings#rotate_token"
+  delete "/settings/tokens/:id", to: "delegation_settings#revoke_token"
+  get "/mcp", to: "mcp#show"
+  get "/tools", to: "mcp#show"
+  get "/mcp/partner", to: "mcp_partner#show"   # the same action on a path BearerAuth does not cover
+  post "/mcp/write", to: "mcp#write"
   get "/csrf", to: "adapter_test#csrf"
   post "/login", to: "adapter_test#login"
   post "/admin/login", to: "adapter_test#admin_login"

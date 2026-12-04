@@ -12,6 +12,12 @@ class QueueTransport
     @requests << {method: method, path: path, headers: headers, body: body}
     @responses.shift or raise "unexpected mock request"
   end
+
+  # Scripts the next answers.
+  def push(*responses)
+    @responses.concat(responses)
+    self
+  end
 end
 
 class StatefulTransport
