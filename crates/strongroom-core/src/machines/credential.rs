@@ -6,8 +6,14 @@ persisted_machine! {
     event: CredentialEvent,
     dynamic: DynamicCredential,
     initial: Active,
-    states: [Active, Revoked],
+    states: [Active, Pending, Revoked],
     events {
+        confirm {
+            transition: { from: Pending, to: Active }
+        }
+        cancel {
+            transition: { from: Pending, to: Revoked }
+        }
         revoke {
             transition: { from: Active, to: Revoked }
         }

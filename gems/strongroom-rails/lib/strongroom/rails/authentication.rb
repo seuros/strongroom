@@ -44,7 +44,17 @@ module Strongroom
         strongroom_forget_delegation_binding
         account = strongroom_registry.fetch(namespace)
         issued = account.client.login(identity: identity, password: password, identity_kind: identity_kind)
+        return issued if issued.is_a?(Client::MfaRequired)
         strongroom_publish(account, issued)
+      ensure
+        strongroom_resolver.forget(namespace)
+      end
+
+      def strongroom_submit_mfa(namespace:, challenge:, code:)
+        strongroom_verify_mutation!(:post)
+        strongroom_forget_delegation_binding
+        account = strongroom_registry.fetch(namespace)
+        strongroom_publish(account, account.client.submit_mfa(challenge: challenge, code: code))
       ensure
         strongroom_resolver.forget(namespace)
       end

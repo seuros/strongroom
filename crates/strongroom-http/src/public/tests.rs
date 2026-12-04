@@ -28,6 +28,20 @@ fn state() -> PublicState {
     PublicState::new(closed_pool(), &CONFIG.parse().expect("test config")).expect("public state")
 }
 
+#[tokio::test]
+async fn mfa_route_requires_configured_key_and_strict_json() {
+    let app = service(router(state()));
+    let path = "/auth/mfa";
+    let reply = send(&app, request(Method::POST, path, &[], "{")).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+
+    let mut enabled = state();
+    enabled.mfa_key = Some(strongroom_core::auth::totp::TotpKey::new(&[7; 32]).expect("key"));
+    let app = service(router(enabled));
+    let reply = send(&app, request(Method::POST, path, &[], "{")).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+}
+
 fn state_with(edit: impl FnOnce(&mut Config)) -> PublicState {
     let mut config: Config = CONFIG.parse().expect("test config");
     edit(&mut config);

@@ -178,7 +178,10 @@ impl ProvisionRequest {
             || !text(&self.identity, 1024)
             || self.account_state.parse::<AccountState>().is_err()
             || self.grant_state.parse::<AppGrantState>().is_err()
-            || self.credential_state.parse::<CredentialState>().is_err()
+            || !matches!(
+                self.credential_state.parse::<CredentialState>(),
+                Ok(CredentialState::Active | CredentialState::Revoked)
+            )
             || self.identity_state.parse::<IdentityState>().is_err()
             || validate_import_hash(&self.password_hash).is_err()
             || !self.identity_is_canonical()

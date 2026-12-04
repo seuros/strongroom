@@ -61,6 +61,8 @@ mod delegation;
 mod events;
 #[path = "postgres/login_locks.rs"]
 mod login_locks;
+#[path = "postgres/mfa.rs"]
+mod mfa;
 #[path = "postgres/migrations.rs"]
 mod migration_tests;
 #[path = "postgres/passwords.rs"]

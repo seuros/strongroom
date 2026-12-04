@@ -5,6 +5,21 @@ use std::net::SocketAddr;
 
 const VALID: &str = include_str!("../../tests/fixtures/config.toml");
 
+#[test]
+fn mfa_key_is_file_only_and_redacted() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let key = "0123456789abcdef0123456789abcdef";
+    let path = file(&dir, "mfa.key", key, 0o600);
+    let input = format!("mfa_key_file = {:?}\n{VALID}", path.display().to_string());
+    let config: Config = input.parse().expect("valid file key");
+    assert!(config.mfa_key().is_some());
+    assert!(!format!("{config:?}").contains(key));
+    fs::write(path, "short").expect("replace key");
+    let error = input.parse::<Config>().expect_err("short key");
+    assert!(error.to_string().contains("mfa_key_file"));
+    assert!(format!("mfa_key = {key:?}\n{VALID}").parse::<Config>().is_err());
+}
+
 /// `VALID` with each `(from, to)` replacement applied once.
 fn edited(edits: &[(&str, &str)]) -> String {
     edits.iter().fold(VALID.to_owned(), |doc, (from, to)| {

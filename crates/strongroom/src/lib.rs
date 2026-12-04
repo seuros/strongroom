@@ -36,6 +36,8 @@
 pub mod client;
 #[cfg(feature = "jwt")]
 pub mod jwt;
+#[cfg(feature = "client")]
+pub mod login;
 #[cfg(feature = "oauth")]
 pub mod oauth;
 pub mod pkce;

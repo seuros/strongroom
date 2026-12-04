@@ -1,6 +1,43 @@
 use super::*;
 use strongroom_core::auth::session::SessionToken;
 
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn version_fourteen_preserves_password_sessions_and_guards_pending_totp() {
+    const INSERT_TOTP: &str =
+        "INSERT INTO credentials (user_id, kind, state, secret_hash, encrypted_secret)
+         VALUES ($1, 'totp', $2, '', $3)";
+    let (pool, schema) = database("v14mfa").await;
+    genuine_version(&pool, &schema, 13).await;
+    seed(&pool).await;
+    // Today's login statements write `amr`, which version 13 lacks.
+    let (credential, identity) = seeded_binding(&pool).await;
+    let token = preexisting_bound_session(&pool, USER, identity, credential).await;
+    assert_eq!(
+        migrations::run(&pool, &schema).await.expect("upgrade version 13"),
+        MigrationOutcome::Upgraded { from: 13, to: 14 }
+    );
+    let amr: Vec<String> = sqlx::query_scalar("SELECT amr FROM sessions WHERE token_digest = $1")
+        .bind(&token.digest().as_bytes()[..])
+        .fetch_one(&pool)
+        .await
+        .expect("session factors");
+    assert_eq!(amr, ["pwd"]);
+    load_session(&pool, &token).await.expect("password session survives");
+
+    for (state, secret, accepted) in [
+        ("Active", vec![0_u8; 48], false),
+        ("Pending", vec![0_u8; 47], false),
+        ("Pending", vec![0_u8; 48], true),
+        ("Pending", vec![0_u8; 48], false),
+    ] {
+        let result =
+            sqlx::query(INSERT_TOTP).bind(USER).bind(state).bind(secret).execute(&pool).await;
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+    }
+    cleanup(&pool, &schema).await;
+}
+
 const STAGED_SESSION_SECRETS_SQL: &str = include_str!("../../migrations/004_session_secrets.sql");
 const INSERT_SECRET_SESSION_SQL: &str =
     "INSERT INTO sessions (user_id, org_id, app_id, state, token_digest, expires_at)

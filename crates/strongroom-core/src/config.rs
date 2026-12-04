@@ -87,6 +87,11 @@ pub struct Config {
     /// [`LEGACY_HMAC_PEPPER_ENV`] or [`LEGACY_HMAC_PEPPER_FILE_ENV`] only.
     #[serde(skip)]
     pub legacy_hmac_pepper: Option<LegacyPepper>,
+    /// Path to a file containing exactly 32 raw key bytes, without a newline.
+    #[serde(default)]
+    mfa_key_file: Option<PathBuf>,
+    #[serde(skip)]
+    mfa_key: Option<crate::auth::totp::TotpKey>,
 }
 
 /// A legacy HMAC pepper. `Debug` redacts it; the bytes zeroize on drop.
@@ -468,6 +473,7 @@ impl Config {
         let mut warnings = Vec::new();
         let (input, mode) = read_bounded(path)?;
         let mut config = Self::parse_toml(&input)?;
+        config.load_mfa_key(&mut warnings)?;
         check_mode(path, mode, !config.database.url.is_empty(), &mut warnings)?;
         let url = env(DATABASE_URL_ENV);
         if let Some(file) = env(DATABASE_URL_FILE_ENV) {
@@ -523,12 +529,46 @@ impl Config {
         Ok(config)
     }
 
+    fn load_mfa_key(&mut self, warnings: &mut Vec<ConfigWarning>) -> Result<(), ConfigError> {
+        if let Some(path) = &self.mfa_key_file {
+            let read_error = |source| ConfigError::Read { path: path.clone(), source };
+            let metadata = fs::metadata(path).map_err(read_error)?;
+            if !metadata.is_file() || metadata.len() != 32 {
+                return Err(invalid("mfa_key_file", "must be a regular file of 32 raw bytes"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                check_mode(path, metadata.permissions().mode(), true, warnings)?;
+            }
+            let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(33));
+            File::open(path)
+                .map_err(read_error)?
+                .take(33)
+                .read_to_end(&mut bytes)
+                .map_err(read_error)?;
+            self.mfa_key = Some(
+                crate::auth::totp::TotpKey::new(&bytes)
+                    .map_err(|_| invalid("mfa_key_file", "must contain exactly 32 raw bytes"))?,
+            );
+        }
+        Ok(())
+    }
+
+    /// The validated at-rest encryption key, if MFA is configured.
+    #[must_use]
+    pub const fn mfa_key(&self) -> Option<&crate::auth::totp::TotpKey> {
+        self.mfa_key.as_ref()
+    }
+
     /// Checks the cross-field rules serde cannot express.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError::Invalid`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        (self.mfa_key_file.is_some() == self.mfa_key.is_some())
+            .ok_or(invalid("mfa_key_file", "must be loaded through Config::load or FromStr"))?;
         self.server.validate()?;
         self.login_limits.validate_slots()?;
         self.login_limits.validate()?;
@@ -571,7 +611,8 @@ impl FromStr for Config {
 
     /// Parses and validates a TOML document, without environment overrides.
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let config = Self::parse_toml(input)?;
+        let mut config = Self::parse_toml(input)?;
+        config.load_mfa_key(&mut Vec::new())?;
         config.validate()?;
         Ok(config)
     }

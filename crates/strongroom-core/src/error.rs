@@ -33,6 +33,10 @@ pub enum Error {
     /// refresh token, or a personal access token.
     #[error("delegation token generation failed")]
     DelegationTokenGeneration,
+    /// A stored TOTP secret did not open under the configured MFA key: the key
+    /// file is wrong or was rotated. A server fault, never the user's failure.
+    #[error("stored MFA secret could not be decrypted")]
+    MfaSecretUnreadable,
 }
 
 /// Internal reason an authentication attempt or session lookup was refused.

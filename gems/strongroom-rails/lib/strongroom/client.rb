@@ -68,7 +68,42 @@ module Strongroom
       end
       body = JSON.generate(identity_kind: identity_kind, identity: identity, password: password)
       raise InvalidRequest, "login request too large" if body.bytesize > 16_384
-      response = request(:post, "auth/login", body: body)
+      response = request(:post, "auth/login", body: body, status: [200, 202])
+      if response.status == 202
+        values = object(response, {"mfa_required" => :boolean, "challenge" => :string})
+        unless values["mfa_required"] && /\Asrm1_[A-Za-z0-9_-]{43}\z/.match?(values["challenge"])
+          raise ProtocolError, "invalid MFA challenge response"
+        end
+        return MfaRequired.new(values["challenge"])
+      end
+      authenticated(response)
+    rescue JSON::GeneratorError
+      raise InvalidRequest, "invalid login payload", cause: nil
+    end
+
+    class MfaRequired
+      attr_reader :challenge
+      def initialize(challenge) = (@challenge = challenge.freeze)
+      def mfa_required? = true
+      def inspect = "#<Strongroom::Client::MfaRequired challenge=[redacted]>"
+      def pretty_print(printer) = printer.text(inspect)
+      def encode_with(coder) = (coder.scalar = "[FILTERED]")
+      def marshal_dump = raise(TypeError, "MFA challenges must not be serialized")
+    end
+
+    def submit_mfa(challenge:, code:)
+      challenge = challenge.challenge if challenge.is_a?(MfaRequired)
+      unless challenge.is_a?(String) && /\Asrm1_[A-Za-z0-9_-]{43}\z/.match?(challenge) &&
+          code.is_a?(String) && code.bytesize <= 27
+        raise InvalidRequest, "invalid MFA proof"
+      end
+      body = JSON.generate(challenge: challenge, code: code)
+      authenticated(request(:post, "auth/mfa", body: body))
+    rescue JSON::GeneratorError
+      raise InvalidRequest, "invalid MFA payload", cause: nil
+    end
+
+    def authenticated(response)
       issue(response) do |token|
         declared = object(response, LOGIN)
         current = session(token: token)
@@ -78,6 +113,7 @@ module Strongroom
     rescue JSON::GeneratorError
       raise InvalidRequest, "invalid login payload", cause: nil
     end
+    private :authenticated
 
     def session(token:)
       metadata(request(:get, "me", token: Token.coerce(token)))
@@ -396,7 +432,7 @@ module Strongroom
       when 503 then raise Busy.new(retry_after: retry_after(response))
       when 500..599 then raise Unavailable, "authentication service unavailable"
       end
-      expected!(response, [status])
+      expected!(response, Array(status))
       raise ProtocolError, "unexpected logout body" if status == 204 && !response.body.empty?
       response
     end

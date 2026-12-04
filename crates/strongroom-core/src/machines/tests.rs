@@ -58,7 +58,10 @@ fn assert_persisted<S: PersistedState>(sql: &'static str, table: &str) {
 fn states_match_schema_check_constraints() {
     assert_persisted::<AccountState>(INIT_SCHEMA_SQL, "accounts");
     assert_persisted::<AppGrantState>(INIT_SCHEMA_SQL, "app_grants");
-    assert_persisted::<CredentialState>(INIT_SCHEMA_SQL, "credentials");
+    assert_persisted::<CredentialState>(
+        include_str!("../../migrations/014_mfa.sql"),
+        "credentials",
+    );
     assert_persisted::<IdentityState>(INIT_SCHEMA_SQL, "identities");
     assert_persisted::<SessionState>(INIT_SCHEMA_SQL, "sessions");
     assert_persisted::<TokenState>(REGISTRATION_SQL, "tokens");
@@ -100,9 +103,15 @@ fn app_grant_transitions() {
 
 #[test]
 fn credential_transitions() {
-    use CredentialEvent::Revoke;
-    use CredentialState::{Active, Revoked};
-    assert_transitions([(Active, Revoke, Some(Revoked)), (Revoked, Revoke, None)]);
+    use CredentialEvent::{Cancel, Confirm, Revoke};
+    use CredentialState::{Active, Pending, Revoked};
+    assert_transitions([
+        (Active, Revoke, Some(Revoked)),
+        (Revoked, Revoke, None),
+        (Pending, Confirm, Some(Active)),
+        (Pending, Cancel, Some(Revoked)),
+        (Revoked, Confirm, None),
+    ]);
 }
 
 #[test]

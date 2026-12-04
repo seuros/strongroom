@@ -1747,7 +1747,6 @@ async fn delegation_upgrade_from_012_keeps_sessions_resolving() {
         migrations::run(&pool, &schema).await.expect("upgrade"),
         MigrationOutcome::Upgraded { from: 12, to: migrations::LATEST_VERSION }
     );
-    assert_eq!(migrations::LATEST_VERSION, 13);
     let digest = token.digest();
     let digest = &digest.as_bytes()[..];
     let context: (Uuid, Uuid) =

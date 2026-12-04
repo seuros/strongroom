@@ -38,7 +38,7 @@ It is:
 
 It is not:
 
-- an identity provider: there is no MFA or social login, and Strongroom sends
+- an identity provider: there is no social login, and Strongroom sends
   no mail (the application mails the verification and recovery links
   Strongroom issues);
 - an OAuth2 or OpenID Connect server: Strongroom keeps OAuth grants for the
@@ -1469,13 +1469,41 @@ and decisions, token parsing and error mapping, introspection outcomes,
 redirect URI rules, and a concurrent double consume of one transaction. The
 SDK's tests run them, and so will `strongroom-rails`.
 
+## Multi-factor authentication
+
+Set the top-level `mfa_key_file` to a protected regular file containing
+exactly 32 random raw bytes (no newline). Use the same key on every daemon.
+Back it up separately from PostgreSQL: without it, enrolled TOTP seeds cannot
+be decrypted. Do not remove the configuration while members are enrolled.
+
+Under `/accounts/<name>/auth`, authenticated members can `POST /mfa/begin`
+to get `secret` (base32) and `otpauth_uri`. `POST /mfa/confirm` with `{"code"}`
+activates the seed and returns ten `recovery_codes` once. `POST /mfa/remove`
+with `{"password"}` revokes the seed and its recovery codes. Removal does not
+end existing sessions: they remain bound to the password credential and
+identity that authenticated them. Use sign-out everywhere to end them.
+
+An enrolled member's password login returns `202` with
+`{"mfa_required":true,"challenge":"…"}` and no new session cookie. Submit
+`{"challenge","code"}` to `POST /auth/mfa` under the same account prefix.
+Success returns the ordinary login response and cookie. Challenges expire
+after five minutes, are single-use, and die after five bad codes. A separate
+per-user budget allows ten failed proofs per five-minute window; the tenth
+locks the member out of second factors, for 5 minutes the first time and
+doubling with each repeat up to 24 hours. Each lock writes an `MfaLocked`
+event (`strikes`, `until`) to the feed, so the application can warn the
+member. Repeats are forgiven after a quiet day or a successful proof. TOTP uses
+six SHA-1 digits, 30-second steps, and accepts one step of clock skew; used
+steps and used recovery codes cannot be replayed. Sessions record `pwd` plus
+`otp` or `recovery`; rotation preserves those factors.
+
 ## Not implemented
 
 - Mail. Strongroom sends none: the application mails the verification and
   recovery links it issues. An application that still owns an imported
   account's password can keep handing new hashes over with
   `strongroom-admin replace-password` or the service API.
-- MFA. Imports with `mfa_required = true` are refused.
+- Importing MFA enrollments. Imports with `mfa_required = true` are refused.
 - An OAuth2 server, OpenID Connect, SSO, and JWTs beyond
   [audience tokens](#audience-tokens). Strongroom keeps OAuth grants for the
   application ([delegated grants](#delegated-grants)); the application serves

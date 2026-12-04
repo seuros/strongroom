@@ -51,6 +51,25 @@ pub struct LoginResult {
     pub identity_verified: bool,
 }
 
+/// Result of proving the password, not necessarily a completed login.
+#[derive(Debug)]
+pub enum PasswordLogin {
+    Session(LoginResult),
+    MfaRequired(MfaChallenge),
+}
+
+/// Single-use proof of password verification.
+pub struct MfaChallenge(zeroize::Zeroizing<String>);
+
+crate::redacted::redacted_debug!(MfaChallenge);
+
+impl MfaChallenge {
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Everything a login decision needs, as read by `login_snapshot`/`login_context`.
 #[derive(Clone, Copy, FromRow)]
 struct LoginContext<'r> {
@@ -119,10 +138,10 @@ const ISSUE_SESSION_SQL: &str = "\
 WITH issued AS (
     INSERT INTO sessions
         (user_id, org_id, app_id, state, issued_at, expires_at, created_at, updated_at,
-         token_digest, credential_id, identity_id)
+         token_digest, credential_id, identity_id, amr)
     VALUES ($1, $2, $3, $4, clock_timestamp(),
             clock_timestamp() + ($5::bigint * interval '1 second'),
-            clock_timestamp(), clock_timestamp(), $6, $7, $8)
+            clock_timestamp(), clock_timestamp(), $6, $7, $8, $9)
     RETURNING id, org_id, app_id, user_id, expires_at
 ), logged AS (
     INSERT INTO events
@@ -161,6 +180,22 @@ pub async fn login_with_password(
     request: LoginRequest<'_>,
     policy: impl Into<LoginPolicy>,
 ) -> Result<LoginResult, Error> {
+    match start_login(pool, request, policy).await? {
+        PasswordLogin::Session(result) => Ok(result),
+        PasswordLogin::MfaRequired(_) => Err(AuthError::InvalidCredentials.into()),
+    }
+}
+
+/// Checks the password and issues either a session or an MFA challenge.
+///
+/// # Errors
+///
+/// Returns an authentication, randomness or database error.
+pub async fn start_login(
+    pool: &PgPool,
+    request: LoginRequest<'_>,
+    policy: impl Into<LoginPolicy>,
+) -> Result<PasswordLogin, Error> {
     let policy = policy.into();
     if let Some(result) = attempt_login(pool, request, policy).await? {
         return Ok(result);
@@ -177,7 +212,7 @@ async fn attempt_login(
     pool: &PgPool,
     request: LoginRequest<'_>,
     policy: LoginPolicy,
-) -> Result<Option<LoginResult>, Error> {
+) -> Result<Option<PasswordLogin>, Error> {
     let grace = policy.unverified_grace.as_secs();
     // Stored values are canonical, so a submitted address must be too; an
     // uncanonicalizable value is simply an identity that cannot exist.
@@ -259,6 +294,12 @@ async fn attempt_login(
         upgraded.ok_or(AuthError::InvalidCredentials)?;
     }
 
+    if has_active_totp(&mut tx, locked.user_id).await? {
+        let challenge = second_factor::issue(&mut tx, request, locked).await?;
+        tx.commit().await?;
+        return Ok(Some(PasswordLogin::MfaRequired(challenge)));
+    }
+
     let token = SessionToken::generate().map_err(|_| Error::SessionTokenGeneration)?;
     let digest = token.digest();
     let (session_id, expires_at): (Uuid, jiff_sqlx::Timestamp) = sqlx::query_as(ISSUE_SESSION_SQL)
@@ -270,18 +311,29 @@ async fn attempt_login(
         .bind(&digest.as_bytes()[..])
         .bind(locked.credential_id)
         .bind(locked.identity_id)
+        .bind(["pwd"])
         .fetch_one(&mut *tx)
         .await?;
 
     tx.commit().await?;
 
-    Ok(Some(LoginResult {
+    Ok(Some(PasswordLogin::Session(LoginResult {
         session_id,
         user_id: locked.user_id,
         expires_at: expires_at.to_jiff(),
         token,
         identity_verified: locked.identity_state == IdentityState::Verified,
-    }))
+    })))
+}
+
+async fn has_active_totp(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM credentials
+         WHERE user_id = $1 AND kind = 'totp' AND state = 'Active')",
+    )
+    .bind(user_id)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 /// Refuses before any verification ran, paying bounded dummy work instead.
@@ -362,5 +414,7 @@ impl fmt::Debug for LoginRequest<'_> {
     }
 }
 
+mod second_factor;
 #[cfg(test)]
 mod tests;
+pub use second_factor::redeem_mfa;

@@ -21,7 +21,9 @@ use rama::http::service::web::response::IntoResponse;
 use rama::http::{HeaderValue, Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use strongroom_core::auth::audience_token::TokenKeys;
-use strongroom_core::auth::login::{LoginPolicy, LoginRequest, LoginResult, login_with_password};
+use strongroom_core::auth::login::{
+    LoginPolicy, LoginRequest, LoginResult, PasswordLogin, start_login,
+};
 use strongroom_core::auth::session::{
     Rotation, SessionInfo, load_session, revoke_session, rotate_session,
 };
@@ -90,6 +92,8 @@ pub struct PublicState {
     metrics: Arc<Metrics>,
     /// Audience tokens and their key set; `None` serves neither route.
     tokens: Option<Tokens>,
+    mfa_key: Option<strongroom_core::auth::totp::TotpKey>,
+    mfa_admission: LoginAdmission,
 }
 
 impl PublicState {
@@ -117,6 +121,8 @@ impl PublicState {
             accounts: accounts::configure(config)?,
             identity_tags: IdentityTags::default(),
             tokens: None,
+            mfa_key: config.mfa_key().cloned(),
+            mfa_admission: LoginAdmission::new(config.login_limits),
         })
     }
 
@@ -157,6 +163,9 @@ fn shared_router(state: &Arc<PublicState>) -> Router {
             Action::Verify => routes.registers,
             Action::Recover => routes.recovers,
             Action::ChangePassword => routes.scope.is_some(),
+            Action::Mfa | Action::MfaBegin | Action::MfaConfirm | Action::MfaRemove => {
+                state.mfa_key.is_some() && (routes.scope.is_some() || matches!(action, Action::Mfa))
+            }
             Action::Token => {
                 routes.scope.is_some()
                     && state.tokens.as_ref().is_some_and(|tokens| tokens.mints_for(routes.name()))
@@ -172,6 +181,10 @@ fn shared_router(state: &Arc<PublicState>) -> Router {
                 | Action::Verify
                 | Action::Recover
                 | Action::ChangePassword
+                | Action::Mfa
+                | Action::MfaBegin
+                | Action::MfaConfirm
+                | Action::MfaRemove
                 | Action::Token => router.with_post(&path, endpoint.clone()),
                 Action::Logout => router.with_delete(&path, endpoint.clone()),
                 Action::Me => router.with_get(&path, endpoint.clone()),
@@ -199,10 +212,14 @@ enum Action {
     ChangePassword,
     /// Only on named namespaces an audience accepts.
     Token,
+    Mfa,
+    MfaBegin,
+    MfaConfirm,
+    MfaRemove,
 }
 
 impl Action {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 12] = [
         Self::Login,
         Self::Logout,
         Self::Rotate,
@@ -211,6 +228,10 @@ impl Action {
         Self::Recover,
         Self::ChangePassword,
         Self::Token,
+        Self::Mfa,
+        Self::MfaBegin,
+        Self::MfaConfirm,
+        Self::MfaRemove,
     ];
 
     const fn path(self) -> &'static str {
@@ -224,6 +245,10 @@ impl Action {
             Self::Recover => "/recovery",
             Self::ChangePassword => "/auth/password",
             Self::Token => "/token",
+            Self::Mfa => "/auth/mfa",
+            Self::MfaBegin => "/auth/mfa/begin",
+            Self::MfaConfirm => "/auth/mfa/confirm",
+            Self::MfaRemove => "/auth/mfa/remove",
         }
     }
 
@@ -234,6 +259,10 @@ impl Action {
             | Self::Verify
             | Self::Recover
             | Self::ChangePassword
+            | Self::Mfa
+            | Self::MfaBegin
+            | Self::MfaConfirm
+            | Self::MfaRemove
             | Self::Token => "POST",
             Self::Logout => "DELETE",
             Self::Me => "GET",
@@ -314,7 +343,14 @@ impl Endpoint {
         // session endpoints share one bound.
         let session_slot = match self.action {
             Action::Login | Action::Verify | Action::Recover | Action::ChangePassword => None,
-            Action::Rotate | Action::Logout | Action::Me | Action::Token => {
+            Action::Rotate
+            | Action::Logout
+            | Action::Me
+            | Action::Token
+            | Action::Mfa
+            | Action::MfaBegin
+            | Action::MfaConfirm
+            | Action::MfaRemove => {
                 if let Ok(slot) = state.session_slots.try_acquire() {
                     Some(slot)
                 } else {
@@ -332,6 +368,9 @@ impl Endpoint {
             Action::Recover => recovery::complete(state, account, audit.client(), req).await,
             Action::ChangePassword => password::change(state, account, audit.client(), req).await,
             Action::Token => token::mint(state, account, req).await,
+            action @ (Action::Mfa | Action::MfaBegin | Action::MfaConfirm | Action::MfaRemove) => {
+                mfa::handle(state, account, audit.client(), action, req).await
+            }
         };
         drop(session_slot);
         (Some(permit), result)
@@ -408,7 +447,29 @@ async fn login(
     // by the core's cancellation-safe four-worker semaphore.
     let _worker = state.login.work(&body)?;
     let policy = LoginPolicy { ttl: state.sessions.ttl, unverified_grace: account.grace() };
-    let login = state.db.run(|db| login_with_password(db, body.request(), policy)).await?;
+    let login = match state.db.run(|db| start_login(db, body.request(), policy)).await? {
+        PasswordLogin::Session(login) => login,
+        PasswordLogin::MfaRequired(challenge) => {
+            state
+                .mfa_key
+                .as_ref()
+                .ok_or(ApiError::Auth(strongroom_core::AuthError::InvalidCredentials))?;
+            return Ok(json(
+                StatusCode::ACCEPTED,
+                serde_json::json!({"mfa_required": true, "challenge": challenge.expose()}),
+                None,
+            ));
+        }
+    };
+    complete_login(state, account, login, replaced).await
+}
+
+async fn complete_login(
+    state: &PublicState,
+    account: &Account,
+    login: LoginResult,
+    replaced: Option<strongroom_core::auth::session::SessionToken>,
+) -> Result<Response, ApiError> {
     let cookie = account.cookie.issue(&login.token, login.expires_at)?;
     // Only a successful login retires it: a wrong password must never end the
     // session of whoever's cookie was presented.
@@ -417,6 +478,8 @@ async fn login(
     }
     Ok(json(StatusCode::OK, LoginResponse::from(&login), Some(cookie)))
 }
+
+mod mfa;
 
 async fn logout(
     state: &PublicState,

@@ -5,6 +5,7 @@ pub mod audience_token;
 pub mod delegation;
 pub mod events;
 pub mod login;
+pub mod mfa;
 pub mod password;
 pub mod password_change;
 pub mod personal_token;
@@ -15,6 +16,7 @@ pub mod replacement;
 mod secret;
 pub mod service_key;
 pub mod session;
+pub mod totp;
 pub mod verification;
 
 use sha2::{Digest, Sha256};

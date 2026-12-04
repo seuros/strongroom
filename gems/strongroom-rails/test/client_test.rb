@@ -7,6 +7,24 @@ class ClientTest < Minitest::Test
 
   def issued_headers = {"set-cookie" => "__Host-strongroom_session_users=#{wire}; Path=/; Secure; HttpOnly"}
 
+  def test_login_requires_mfa_before_publishing_a_session
+    challenge = "srm1_#{"A" * 43}"
+    transport = QueueTransport.new(
+      response(status: 202, data: {"mfa_required" => true, "challenge" => challenge}),
+      response(data: fixture("login"), headers: issued_headers),
+      response(data: fixture("session"))
+    )
+    auth = client(transport)
+    pending = auth.login(identity: "synthetic@example.test", password: "test-password")
+    assert pending.mfa_required?
+    refute_includes pending.inspect, challenge
+    assert_equal 1, transport.requests.size
+    issued = auth.submit_mfa(challenge: pending, code: "123456")
+    assert_equal wire, issued.token.reveal
+    assert_equal "/accounts/users/auth/mfa", transport.requests[1][:path]
+    assert_equal({"challenge" => challenge, "code" => "123456"}, JSON.parse(transport.requests[1][:body]))
+  end
+
   def test_login_confirms_audience_and_never_returns_credentials_as_metadata
     transport = QueueTransport.new(
       response(data: fixture("login"), headers: issued_headers),
