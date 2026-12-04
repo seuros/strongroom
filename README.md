@@ -20,10 +20,18 @@ It is:
   session lookup and self-service password change over HTTP, plus
   self-service registration, email verification links, password recovery links,
   account suspension and session revocation, imports of pre-hashed accounts
-  and an account event feed for the application's server, and short-lived
-  audience tokens that let other services verify a live session offline;
+  and an account event feed for the application's server, short-lived
+  audience tokens that let other services verify a live session offline, and
+  [delegated grants](#delegated-grants): custody of the OAuth clients, codes,
+  grants and personal access tokens of an application that serves OAuth 2.1
+  (for MCP connectors, say);
 - `strongroom-admin`, a local operator CLI for schema migrations, retention, importing
-  pre-hashed accounts and replacing their password hashes;
+  pre-hashed accounts, replacing their password hashes and managing delegated-grant
+  clients;
+- `strongroom`, the light Rust SDK (no database driver, no password hashing):
+  the rules Strongroom and an application's OAuth adapter share, a typed
+  service-API client, a framework-neutral OAuth 2.1 adapter, offline
+  audience-token verification and rama helpers ([the SDK](#the-strongroom-crate-sdk));
 - two gems: `strongroomd`, whose platform gems bundle both binaries, and
   `strongroom-rails`, a pure-Ruby Rails adapter (login/logout helpers, a request
   resolver, an optional Warden strategy).
@@ -33,9 +41,11 @@ It is not:
 - an identity provider: there is no MFA or social login, and Strongroom sends
   no mail (the application mails the verification and recovery links
   Strongroom issues);
-- an OAuth2 or OpenID Connect server: its only JWTs are
-  [audience tokens](#audience-tokens), minutes-long assertions of a live
-  session, never ID, access-delegation or refresh tokens;
+- an OAuth2 or OpenID Connect server: Strongroom keeps OAuth grants for the
+  application ([delegated grants](#delegated-grants)); the application serves
+  the protocol (discovery, registration, consent, the token endpoint). Its only
+  JWTs are [audience tokens](#audience-tokens), minutes-long assertions of a
+  live session; delegated access and refresh tokens are opaque;
 - an authorization system: roles and permissions stay in your application;
 - a UI.
 
@@ -181,7 +191,7 @@ on your PATH. The steps below use a throwaway password.
 
    curl -s http://127.0.0.1:8080/me -H 'Authorization: Bearer sr1_...'
    curl -s http://127.0.0.1:8081/admin/ready
-   # {"schema_version":11,"status":"ready"}
+   # {"schema_version":13,"status":"ready"}
    ```
 
 7. Sweep retired sessions and old audit events periodically (cron, systemd
@@ -190,6 +200,7 @@ on your PATH. The steps below use a throwaway password.
    ```sh
    strongroom-admin prune
    # expired 0 sessions, deleted 0 sessions, 0 verification and recovery links and 0 events (limit 10000 per class)
+   # delegation: revoked 0 grants and invalidated 0 codes of retired clients; deleted 0 codes, 0 disconnect receipts, 0 grants, 0 personal tokens, 0 spent refresh tokens and 0 clients; 0 left for a later run
    ```
 
 ## Imported accounts
@@ -323,7 +334,8 @@ an unlisted proxy shares the proxy's login budget. Only the rightmost
 Five unreachable-database failures (pool timeout, closed pool, I/O or TLS)
 within 10 seconds open a circuit: every request then answers `503` with
 `Retry-After` at once, without touching the pool, until a probe 5 seconds later
-succeeds.
+succeeds. Each of those failures already answers the same `503 {"error": "server
+busy"}` with `Retry-After`; only unexpected database errors answer `500`.
 
 Each bound must be at least one second: zero is Postgres' "no limit". Schema
 migrations use their own maintenance bounds instead (unbounded statements, a
@@ -364,6 +376,16 @@ window. A consumed verification link is kept until then so a second click still
 lands on the success page; a consumed recovery link answers `invalid_token`. Each statement is bounded by the
 limit and skips locked rows, so a sweep never blocks serving traffic. Run it on
 a schedule and repeat while it still reports work.
+
+Delegated grants are swept in the same run, with each namespace's own
+`revoked_retention_days`, `refresh_ttl_days`, `provisional_idle_hours` and
+`client_idle_days` (the defaults for an app whose delegation was removed):
+first the retirement sweep of [retired clients](#retiring-a-client), then codes,
+disconnect receipts, grants, personal access tokens, old spent refresh tokens
+and clients nothing references any more, children before parents. Each stage
+locks rows `FOR UPDATE SKIP LOCKED` and checks eligibility again after the lock;
+a row another transaction holds is left for a later run and counted in
+"left for a later run", so a sweep that skipped something is not drained.
 
 With `prune_interval_minutes`, `strongroomd` sweeps by itself instead: a minute
 after it starts (or one interval, if shorter), then every interval, rounds of
@@ -454,6 +476,8 @@ public routes' per process.
 | `event_feed_limits` | `global_attempts` / `global_period_seconds` / `global_burst` | `20` / `1` / `40` | Feed reads, charged before the query is read |
 | `account_control_limits` | `global_attempts` / `global_period_seconds` / `global_burst` | `5` / `1` / `50` | Suspensions, reinstatements and session revocations together, charged before the body |
 | `import_limits` | `global_attempts` / `global_period_seconds` / `global_burst` | `20` / `1` / `100` | Imports and imported password replacements together, charged before the body; neither hashes anything |
+| `delegation_client_limits` | `global_attempts` / `global_period_seconds` / `global_burst` | `2` / `1` / `20` | Dynamic client registrations (`POST .../delegation/clients`), charged before the body |
+| `delegation_limits` | `global_attempts` / `global_period_seconds` / `global_burst` | `500` / `1` / `2000` | Every other delegated-grant request together (introspection runs on every protected request), charged before the body |
 | `passwords` | `min_length` | `12` | Unicode scalar values, at least 8 |
 | | `max_bytes` | `1024` | UTF-8 bytes, at most 4096; a NUL character is refused too |
 
@@ -486,6 +510,7 @@ routes.
 | `recovery_ttl_minutes` | `30` | Lifetime of a recovery link, 5 to 1440 |
 | `unverified_grace_hours` | `0` | How long after its creation an unverified identity may log in, 0 to 8760 |
 | `notify_events` | `false` | `NOTIFY strongroom_events` for the namespace's feed events; see [the event feed](#get-accountsnameserviceeventsaftercursorlimit1500) |
+| `delegation` | none | A `[accounts.<name>.delegation]` table: [delegated grants](#delegated-grants); needs `service_key_env` and a loopback `service_listen` |
 
 Names match `[a-z][a-z0-9_]*`, at most 32 bytes. Orgs, apps, tables and service
 key variables must all be distinct across namespaces.
@@ -581,7 +606,8 @@ suffix.
 - Errors are `{"error": "<message>"}`: `400` malformed input, `401` invalid
   credentials or session, `403` origin or intent refused, `413` body over
   16 KiB, `422` a new password the policy refuses (with a `reason`), `429`
-  rate limited, `503` busy or timed out, `500` internal error.
+  rate limited, `503` busy, timed out or the database unreachable, `500`
+  internal error.
   API responses carry `Cache-Control: no-store`.
 
 Each login decision is logged once at `info` under the `strongroom::login` target,
@@ -603,6 +629,7 @@ completions under `strongroom::recovery`, with no identity, password or token.
 | `POST` | `/accounts/<name>/service/imports` | Imports an account with a pre-hashed password (importing namespaces) |
 | `POST` | `/accounts/<name>/service/imports/password` | Replaces an imported account's password, if it still holds the expected hash (importing namespaces) |
 | `GET` | `/accounts/<name>/service/events` | Reads the namespace's event feed |
+| | `/accounts/<name>/service/delegation/...` | [Delegated grants](#delegated-grants) (namespaces with `[accounts.<name>.delegation]`) |
 
 All need the namespace's `X-Strongroom-Service-Key`; see [Registration](#registration).
 Errors use the public listener's `{"error": ...}` shape, with `409` and `422`
@@ -618,7 +645,7 @@ passwords, keys or tokens.
 | --- | --- | --- |
 | `GET` | `/admin/live` | `200` while the process serves |
 | `GET` | `/admin/ready`, `/admin/health` | `200` when the database answers at the expected schema version, else `503` |
-| `GET` | `/admin/metrics` | Prometheus text: `strongroom_login_total{outcome}`, `strongroom_registration_total{outcome}`, `strongroom_verification_issue_total{outcome}`, `strongroom_registration_cancel_total{outcome}`, `strongroom_verify_total{outcome}`, `strongroom_recovery_issue_total{outcome}`, `strongroom_recovery_total{outcome}`, `strongroom_password_change_total{outcome}`, `strongroom_account_control_total{outcome}`, `strongroom_import_total{outcome}`, `strongroom_session_busy_total`, `strongroom_rotations_rate_limited_total`, `strongroom_rotations_throttled_total`, `strongroom_connections_refused_total`, `strongroom_request_timeouts_total`, `strongroom_db_breaker_refusals_total`, `strongroom_db_breaker_open` |
+| `GET` | `/admin/metrics` | Prometheus text: `strongroom_login_total{outcome}`, `strongroom_registration_total{outcome}`, `strongroom_verification_issue_total{outcome}`, `strongroom_registration_cancel_total{outcome}`, `strongroom_verify_total{outcome}`, `strongroom_recovery_issue_total{outcome}`, `strongroom_recovery_total{outcome}`, `strongroom_password_change_total{outcome}`, `strongroom_account_control_total{outcome}`, `strongroom_import_total{outcome}`, `strongroom_delegation_total{outcome}`, `strongroom_session_busy_total`, `strongroom_rotations_rate_limited_total`, `strongroom_rotations_throttled_total`, `strongroom_connections_refused_total`, `strongroom_request_timeouts_total`, `strongroom_db_breaker_refusals_total`, `strongroom_db_breaker_open` |
 
 ## Registration
 
@@ -672,7 +699,24 @@ export STRONGROOM_USERS_SERVICE_KEY="srk1_$(head -c 32 /dev/urandom | base64 | t
 - The SQL functions behind registration, cancellation, links, recovery,
   password change and account control are not executable by `PUBLIC`, like the
   import functions: a serving role that does not own the schema needs
-  `GRANT EXECUTE` on them.
+  `GRANT EXECUTE` on them. Strongroom's migrations grant nothing to any role.
+  Since schema version 13 that includes the [delegated-grant](#delegated-grants)
+  functions, and in particular `revoke_user_delegated_grants`, which
+  suspension, sign-out everywhere, recovery, password change and password
+  replacement now call: a serving role without it can no longer run those.
+  Such a role also needs `SELECT, INSERT, UPDATE, DELETE` on the new tables
+  `delegated_clients`, `delegated_codes`, `delegated_grants`,
+  `delegated_refresh_tokens`, `delegated_disconnects` and
+  `personal_access_tokens` (prune deletes from all six), for example:
+
+  ```sql
+  GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA strongroom TO strongroom_serving;
+  GRANT SELECT, INSERT, UPDATE, DELETE ON
+      strongroom.delegated_clients, strongroom.delegated_codes,
+      strongroom.delegated_grants, strongroom.delegated_refresh_tokens,
+      strongroom.delegated_disconnects, strongroom.personal_access_tokens
+      TO strongroom_serving;
+  ```
 
 ### `POST /accounts/<name>/service/registrations`
 
@@ -1123,6 +1167,307 @@ says nothing about the stored one.
 | `404 {"error": "not found"}` | No import is bound to `source` and `external_id` in the namespace |
 | `400 {"error": "invalid import request"}` | A malformed field or hash, or an unknown key |
 
+## Delegated grants
+
+For applications that serve OAuth 2.1 (an MCP server that Claude.ai or Claude
+Desktop connects to as a custom connector, say). Strongroom keeps OAuth grants
+for the application; the application serves the protocol.
+
+- **The application is the authorization server on the wire**: the discovery
+  documents (RFC 9728, RFC 8414), `/oauth/register`, the `/oauth/authorize`
+  consent page, `/oauth/token`, redirects, error bodies and CORS.
+- **Strongroom is the grant custodian**: registered clients, authorization
+  codes, access and refresh tokens and personal access tokens (digests only),
+  the binding of each to the member's account, credential, identity, client
+  and resource, PKCE verification, refresh-token rotation, code-replay and
+  refresh-reuse detection, expiry and terminal revocation, and a private RPC
+  answering "is this access token live, for this resource, and for whom?".
+
+The profile: authorization code with PKCE `S256` only, public clients only
+(`token_endpoint_auth_method: "none"`), RFC 7591 dynamic registration (open,
+budgeted) and operator preregistration, one RFC 8707 resource per grant, and
+opaque bearer tokens checked by introspection on every request. Client ID
+Metadata Documents are not supported.
+
+| Secret | Prefix | Lifetime (default) |
+| --- | --- | --- |
+| Authorization code | `sra1_` | 5 minutes, one redemption |
+| Access token | `srd1_` | 1 hour |
+| Refresh token | `srf1_` | 30 days, renewed and replaced on each use |
+| Personal access token | `srp1_` | 30 days, renewable by the member |
+
+### `[accounts.<name>.delegation]`
+
+```toml
+[accounts.users.delegation]
+resources = ["https://rog.usaid.com/mcp"]
+dynamic_registration = true
+access_ttl_seconds = 3600
+refresh_ttl_days = 30            # sliding: each refresh renews it; spent tokens kept this long
+min_refresh_interval_seconds = 60
+# max_lifetime_days = 365        # optional absolute cap; unset = none
+personal_token_days = 30
+max_personal_tokens = 10         # per member
+code_ttl_seconds = 300
+max_provisional_clients = 200
+provisional_idle_hours = 24
+max_dynamic_clients = 1000
+client_idle_days = 30
+revoked_retention_days = 30
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `resources` | required | 1 to 16 canonical resource URIs a grant or personal token may name: absolute `https`, lower-case scheme and host, no default port, no userinfo, query or fragment, no trailing slash after the host |
+| `dynamic_registration` | `true` | Open RFC 7591 registration through the service API; `false` leaves preregistration only |
+| `access_ttl_seconds` | `3600` | Access token lifetime, 60 to 86400 |
+| `refresh_ttl_days` | `30` | Refresh window, 1 to 400; each refresh renews it, and spent refresh tokens are kept this long for reuse detection |
+| `min_refresh_interval_seconds` | `60` | Shortest interval between two refreshes of one grant, 1 to 3600; a faster one answers `429` |
+| `max_lifetime_days` | none | Absolute cap from consent, 1 to 3650; unset, a grant lives while it is refreshed |
+| `personal_token_days` | `30` | Personal access token lifetime, 1 to 365 |
+| `max_personal_tokens` | `10` | Active personal tokens per member in the namespace, 1 to 100 |
+| `code_ttl_seconds` | `300` | Authorization code lifetime, 30 to 600 |
+| `max_provisional_clients` | `200` | Dynamic clients no grant references yet |
+| `provisional_idle_hours` | `24` | Idle hours before prune removes a client nothing references |
+| `max_dynamic_clients` | `1000` | All dynamic clients until pruned, at least `max_provisional_clients` |
+| `client_idle_days` | `30` | Idle days before prune removes a used client nothing references any more |
+| `revoked_retention_days` | `30` | Days revoked or lapsed rows and disconnect receipts are kept, at least 1 |
+
+Startup refuses delegation:
+
+- on a `server.service_listen` that is not a loopback address, whatever
+  `service_allow_remote` says: Strongroom has no TLS of its own, and these
+  routes carry bearer secrets. A remote application reaches a TLS proxy in
+  front of the loopback listener;
+- without the namespace's `service_key_env`;
+- when `floor(refresh_ttl_days × 86400 / min_refresh_interval_seconds) + 1`,
+  the most spent refresh rows one grant can keep, exceeds 100,000 (30 days at
+  one second is refused; the defaults keep 43,201).
+
+### The private RPC
+
+Every route is under `/accounts/<name>/service/delegation`, on the service
+listener, with the namespace's `X-Strongroom-Service-Key` (a browser request
+is refused with `403` before the key is read), and exists only for a namespace
+with `[accounts.<name>.delegation]` (`404` otherwise). Bodies are JSON;
+unknown fields are refused except on `POST /clients`. Answers carry
+`Cache-Control: no-store`. This is private JSON, not an RFC wire format: the
+application maps it to the public OAuth errors and fails closed on `429` and
+`503`.
+
+| Method | Path | Body | Answer |
+| --- | --- | --- | --- |
+| `POST` | `/clients` | `{name, redirect_uris}` | `201 {client_id, name, redirect_uris}`, always a dynamic client |
+| `GET` | `/clients/<client_id>` | | `{client_id, name, redirect_uris, origin}`; `404` when unknown or retired |
+| `POST` | `/authorizations/check` | `{client_id, response_type, redirect_uri, resource, code_challenge, code_challenge_method, scope}` | `{redirect_uri, client_name, client_origin}` (the concrete URI), or `400 {"error", "reason", "redirect_uri"?}`; see below |
+| `POST` | `/codes` | `{session_token, client_id, redirect_uri, resource, code_challenge, approved_scope}` | `201 {code, expires_at}` |
+| `POST` | `/exchanges` | `{client_id, code, code_verifier, redirect_uri?, resource?}` | `{grant_id, access_token, access_expires_at, refresh_token, refresh_expires_at, resource, scope}` |
+| `POST` | `/refreshes` | `{client_id, refresh_token, scope?, resource?}` | as `/exchanges`; `scope` is the access token's |
+| `POST` | `/introspections` | `{access_token, resource}` | `{active: true, kind: "grant", grant_id, client_id, user_id, scope, expires_at, identity_verified}`, `{active: true, kind: "personal", token_id, user_id, scope, expires_at, identity_verified}`, or `{active: false}` |
+| `GET` | `/grants?user_id=<uuid>[&limit=<1..200>][&cursor=<cursor>]` | | `{grants: [{grant_id, client_id, client_name, client_origin, resource, approved_scope, created_at, last_used_at}], next_cursor}` |
+| `POST` | `/revocations` | `{operation_id, user_id, client_id}` | `200 {revoked_grants}` |
+| `POST` | `/personal-tokens` | `{session_token, name, resource, scope}` | `201 {token_id, token, expires_at}` |
+| `GET` | `/personal-tokens?user_id=<uuid>[&limit=<1..200>][&cursor=<cursor>]` | | `{personal_tokens: [{token_id, name, resource, scope, created_at, expires_at, last_used_at}], next_cursor}` |
+| `POST` | `/personal-tokens/renewals` | `{session_token, token_id}` | `{expires_at}` |
+| `POST` | `/personal-tokens/rotations` | `{session_token, token_id}` | `{token_id, token, expires_at}`: the replacement's new ID and secret |
+| `POST` | `/personal-tokens/revocations` | `{session_token, token_id}` | `204`, idempotent |
+
+Every `resource` field is a string or an array of strings, whichever form the
+application collected; an array of one is the same as the string. The routes
+that need exactly one (`/authorizations/check`, `/codes`, `/introspections`,
+`/personal-tokens`) answer `invalid_request` for none (absent, `null` or `[]`)
+and `invalid_target` for several; `/exchanges` and `/refreshes` take none as
+"the grant's own resource" and refuse several with `invalid_target`.
+`/authorizations/check` says which with a `reason`: `missing_resource`,
+`several_resources` or `unlisted_resource`.
+
+`/authorizations/check` validates the client and its redirect URI before
+anything else, whatever else the request gets wrong. An unknown, foreign or
+retired client (`reason: unknown_client`) or a redirect URI the client did not
+register (`redirect_mismatch`) answers without a `redirect_uri`: show an error
+page, never redirect. Every other refusal carries `redirect_uri`, the concrete
+URI Strongroom matched, and that URI is the only place the application may
+send the error back to (with `iss` and the client's `state`).
+
+The two lists are paged, oldest first: at most `limit` rows (default 50, at
+most 200), and `next_cursor`, an opaque string, while more remain (`null` on
+the last page). Pass it back as `cursor` for the next page; the list is a
+keyset over each row's creation time and ID, so rows created in between never
+shift a page. Any other query parameter, a repeated one, a non-canonical
+`limit` or a cursor this build did not write answers
+`400 {"error": "invalid query"}`. `session_token` is the member's own Strongroom session
+token (`sr1_...`): the application never supplies a user ID for a consent or a
+personal token.
+
+| Status | Body `error` | When |
+| --- | --- | --- |
+| `400` | `invalid_grant` | An unknown, used, expired, invalidated, foreign or currently denied code or refresh token, a failed PKCE proof or another redirect URI |
+| `400` | `invalid_target` | Another resource, several, or one the namespace does not list |
+| `400` | `invalid_scope` | A refresh asking for more than the approved scope |
+| `400` | `invalid_request` | A malformed body, no `resource` where one is needed, or a disconnect `operation_id` that is not a UUIDv7 within the last 60 minutes |
+| `401` | `invalid_client` | A malformed, unknown or retired client, or a redirect URI it did not register (`/codes`) |
+| `401` | `invalid_session` | A session token that is malformed, not live in the namespace, or whose access is gone |
+| `403` | `registration_closed` | `POST /clients` with `dynamic_registration = false` |
+| `404` | `not_found` | An unknown client, or a personal token that is not the member's active, unexpired one (renewal, rotation) |
+| `409` | `operation_conflict` | A disconnect `operation_id` already recorded for another member or client |
+| `409` | `personal_token_limit` | The member holds `max_personal_tokens` already |
+| `429` | `client_quota_exceeded`, `refresh_too_soon`, or a rate limit | The provisional or total client budget is full; a refresh inside the minimum interval; an exhausted admission budget. All with `Retry-After` |
+| `503` | `server busy` | A lock wait past two seconds, or the database unavailable |
+
+No error carries a token, a secret or whether an account exists. Each decision
+is logged once at `info` under the `strongroom::service` target and counted in
+`strongroom_delegation_total{outcome}`.
+
+**Codes.** A code is redeemable once, while its binding holds (credential
+active, account active, identity admitted, app active and granted, client not
+retired, resource still listed); the consenting session may rotate or end in
+between. Five failed proofs invalidate it. A second, otherwise valid
+redemption of a used code is a replay: the grant it issued is revoked.
+
+**Refreshes.** Each refresh spends the token, issues a successor and a new
+access token, and slides the refresh window. Presenting any spent token still
+in the history (spent within `refresh_ttl_days`) revokes the whole grant:
+clients must serialize their refreshes. The refresh itself deletes its grant's
+older history, so the bound holds without the sweeper.
+
+**Disconnect** (`/revocations`) ends every grant of one member for one client
+of the namespace, and its pending codes. `operation_id` is a UUIDv7 the
+application mints per member click and reuses only for retries of that click:
+a retry returns the recorded result and revokes nothing, so it can never end a
+connection made in between.
+
+### Personal access tokens
+
+For clients that take a static bearer token instead of OAuth (Claude Code, CI,
+scripts). The member creates one from the application's settings with their
+own session; it is bound to the same principal, one listed resource and a
+scope, and is shown once. Renewal keeps the secret and the ID; rotation, the
+answer to a suspected leak, revokes the token at once and issues a replacement
+with a new ID. Revocation ends any active token of the member, even one whose
+resource is currently removed. Introspection accepts `srp1_` tokens on the
+same route.
+
+### What ends a grant
+
+Revocation is terminal: reinstating an account later revives nothing.
+
+| Action | Ends | Reason on the event |
+| --- | --- | --- |
+| Sign out everywhere (`/service/revocations`) | every grant, pending code and personal token of the member in the org | `sign_out_all` |
+| Suspension | the same | `suspension` |
+| Completed password recovery | the same | `recovery` |
+| Self-service password change | the same | `password_change` |
+| Password replacement (CLI and service API) | the same | `password_replace` |
+| Disconnect | the member's grants for one client | `member` |
+| Refresh-token reuse, code replay | one grant | `refresh_reuse`, `code_replay` |
+| Retiring the client | every grant of the client | `client_retired` |
+
+Each revocation writes one `DelegationRevoke` (or `PersonalTokenRevoke`) event
+attributed to that grant's own app, so the [event feed](#get-accountsnameserviceeventsaftercursorlimit1500)
+of the app that holds a connection sees it: close the member's open streams on
+it, and re-introspect them at least every minute. The other new event types
+are `DelegationClientRegister`, `DelegationIssue`, `DelegationRefresh`,
+`DelegationClientRetire`, `PersonalTokenIssue`, `PersonalTokenRenew` and
+`PersonalTokenRotate`.
+
+Logging out, or the consenting session expiring, ends nothing: a connector is
+offline access by design. Disabling an identity, account, app or credential in
+SQL, or removing a resource from `resources`, denies access while it lasts;
+undoing it restores access. To end access for good, retire the clients or
+revoke the grants.
+
+### `strongroom-admin delegation-client`
+
+```sh
+strongroom-admin delegation-client add --namespace users --name "Claude Code" \
+    --redirect-uri http://127.0.0.1/callback
+# registered client_id=0193... origin=preregistered name="Claude Code"
+strongroom-admin delegation-client list --namespace users
+strongroom-admin delegation-client remove --namespace users 0193...
+```
+
+`add` preregisters a client (the consent page may show its name as verified;
+the service API only ever registers dynamic clients). `list` shows every client
+still retained, with its origin and whether it is retired.
+
+#### Retiring a client
+
+`remove` retires a client of any origin: the retirement commits at once and
+denies every request of the client from then on. Its grants are revoked and
+its pending codes invalidated by the retirement sweep, which
+`strongroom-admin prune` and the daemon's own sweeper run first on every pass,
+resuming after any interruption. The row stays until prune can remove it.
+
+## The `strongroom` crate (SDK)
+
+The Rust SDK an application depends on. It never links the kernel, a database
+driver or password hashing (CI checks its dependency tree);
+`strongroom-core` depends on it, without features, for the shared rules, so
+Strongroom and every adapter apply the same code.
+
+| Feature | Default | Gives |
+| --- | --- | --- |
+| (none) | always | `redirect`, `pkce`, `resource`, `scope`, `secret`: the shared rules |
+| `client` | yes | `client::ServiceClient`: every service route, typed (accounts, the event feed, delegated grants, personal tokens), over a pluggable `Transport`; `HttpTransport` speaks plain HTTP/1.1 to the loopback service listener |
+| `oauth` | yes | `oauth`: discovery documents, RFC 7591 registration, the authorization endpoint (parse, check, decide), authorization transactions with an atomic `consume`, the token endpoint, bearer protection and its challenges |
+| `jwt` | no | `jwt::AudienceVerifier`: offline verification of [audience tokens](#audience-tokens) against `/.well-known/jwks.json`, with a cached key set refreshed (one fetch at a time, at most every 30 seconds, the last good set kept on failure) on an unknown `kid`. The built-in `HttpKeySource` fetches plain HTTP from a loopback host only; for a remote Strongroom supply your own `KeySource` over authenticated HTTPS, or pin the keys |
+| `rama` | no | `routes::oauth_router` (the OAuth endpoints, with the consent page left to your `ConsentApp`) and `routes::BearerAuth` (introspection before your handler, which finds a `Principal`) |
+
+```toml
+[dependencies]
+strongroom = { version = "0.8", features = ["rama"] }
+```
+
+The client takes the namespace and its service key; secrets it hands back
+(codes, tokens, links) are `Secret` values that never print:
+
+```rust
+use strongroom::client::{ServiceClient, ServiceKey, PersonalTokenRequest, Resources};
+
+let key = ServiceKey::new(std::env::var("STRONGROOM_USERS_SERVICE_KEY")?)?;
+let client = ServiceClient::new("http://127.0.0.1:8082", "users", key)?;
+let issued = client
+    .create_personal_token(&PersonalTokenRequest {
+        session_token: &member_session,
+        name: "Claude Code",
+        resource: Resources(&["https://rog.usaid.com/mcp"]),
+        scope: "mcp",
+    })
+    .await?;
+show_once(issued.token.expose());
+```
+
+The OAuth adapter is framework-neutral: each endpoint is a function that
+answers an `HttpAnswer` (status, headers, body; its `Debug` shows neither the
+body nor a `Location`), and the authorization endpoint decides between
+showing consent, a **local** error page (an unknown client, an unmatched
+redirect URI, or any refusal without a validated URI: never a redirect), and
+a redirect back with `iss` and `state` to the URI Strongroom validated. Each
+resource allows the configured scopes unless `with_resource_scopes` narrows
+it (a ceiling, not a default); a request for another resource's scope is
+sent back as `invalid_scope`. An omitted or empty scope gets the resource's
+default (`with_resource_default_scopes`, or its one allowed scope when it has
+exactly one) and is otherwise refused with `invalid_scope`. The approved set is what the transaction keeps and `/codes` receives. The
+token endpoint reads `application/x-www-form-urlencoded` bodies only. The
+authorization decision:
+
+```rust
+use strongroom::oauth::{OAuthConfig, authorize::{self, Decision}};
+
+let config = OAuthConfig::new("https://rog.usaid.com", ["https://rog.usaid.com/mcp".into()], ["mcp".into()])?;
+match authorize::authorize(&client, &config, query).await {
+    Decision::Consent(request) => { /* keep it in a server-side transaction, render consent */ }
+    Decision::Local(error) => { /* render an error page with error.code() */ }
+    Decision::Redirect(location) => { /* 302 to location */ }
+}
+```
+
+Shared conformance vectors (`crates/strongroom/conformance/`, format in its
+README) pin the adapter's wire behavior: registration, authorization parsing
+and decisions, token parsing and error mapping, introspection outcomes,
+redirect URI rules, and a concurrent double consume of one transaction. The
+SDK's tests run them, and so will `strongroom-rails`.
+
 ## Not implemented
 
 - Mail. Strongroom sends none: the application mails the verification and
@@ -1130,7 +1475,10 @@ says nothing about the stored one.
   account's password can keep handing new hashes over with
   `strongroom-admin replace-password` or the service API.
 - MFA. Imports with `mfa_required = true` are refused.
-- OAuth2, OpenID Connect, SSO, and JWTs beyond [audience tokens](#audience-tokens).
+- An OAuth2 server, OpenID Connect, SSO, and JWTs beyond
+  [audience tokens](#audience-tokens). Strongroom keeps OAuth grants for the
+  application ([delegated grants](#delegated-grants)); the application serves
+  the protocol.
 - A remote admin API. Orgs and apps are created with SQL; the service API
   imports, registers, suspends and signs out a namespace's accounts, but
   disabling an account or identity for good is done in SQL (which ends its

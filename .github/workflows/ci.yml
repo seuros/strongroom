@@ -45,7 +45,28 @@ jobs:
           cache-generation: strongroom-ci-${{ hashFiles('Cargo.lock') }}
 
       - run: mbx clippy --workspace --all-targets --all-features --locked
+      # The SDK's feature sets each build alone: the rules only, and every one.
+      - run: mbx clippy -p strongroom --all-targets --no-default-features --locked
       - run: mbx test --workspace --locked
+      # jwt and rama are off by default; their tests run here.
+      - run: mbx test -p strongroom --all-features --locked
+
+      # The client SDK must build for applications without the kernel, the
+      # database driver or password hashing.
+      - name: The strongroom SDK stays light
+        run: |
+          tree="$(cargo tree -p strongroom -e normal --locked --prefix none)"
+          echo "$tree"
+          if echo "$tree" | grep -E '^(sqlx|sqlx-[a-z-]+|argon2|bcrypt|strongroom-core|strongroom-http) '; then
+            echo "::error::the strongroom crate depends on the kernel, sqlx or a password hash"
+            exit 1
+          fi
+
+      # Packages every crate as crates.io would see it, from the registry view
+      # rather than the checkout, and builds each package. Unpublished
+      # workspace dependencies (strongroom before strongroom-core, and so on)
+      # resolve through cargo's temporary local registry, in dependency order.
+      - run: cargo package --workspace --locked
       - if: always()
         run: df -h /
 
