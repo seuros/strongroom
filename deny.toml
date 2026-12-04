@@ -21,10 +21,23 @@ allow = [
     "Zlib",
 ]
 
+# Passkeys: webauthn-rs and its RustCrypto glue are MPL-2.0 (file-level
+# copyleft; unmodified use as a dependency). Scoped to these crates only.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "crypto-glue" },
+    { allow = ["MPL-2.0"], crate = "webauthn-attestation-ca" },
+    { allow = ["MPL-2.0"], crate = "webauthn-rs" },
+    { allow = ["MPL-2.0"], crate = "webauthn-rs-core" },
+    { allow = ["MPL-2.0"], crate = "webauthn-rs-proto" },
+]
+
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
-deny = [{ crate = "async-trait", reason = "native async fn in traits only" }]
+deny = [
+    # Only the test-only software authenticator may pull it in.
+    { crate = "async-trait", reason = "native async fn in traits only", wrappers = ["webauthn-authenticator-rs"] },
+]
 
 [sources]
 unknown-registry = "deny"

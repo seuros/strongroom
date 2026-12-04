@@ -103,7 +103,15 @@ jobs:
           github-cache-mode: target
           cache-generation: strongroom-pg-${{ hashFiles('Cargo.lock') }}
       # The load validation is a separate, opt-in benchmark.
-      - run: mbx test --workspace --locked -- --ignored --test-threads=1 --skip postgres_login_load_validation
+      - run: mbx test --workspace --locked -- --ignored --test-threads=1 --skip postgres_login_load_validation --skip https_
+      # The HTTPS JWKS tests trust a throwaway CA through SSL_CERT_FILE; seed it
+      # with the system roots so everything else in the step still verifies.
+      - name: HTTPS JWKS tests
+        env:
+          SSL_CERT_FILE: ${{ runner.temp }}/oidc-test-ca.pem
+        run: |
+          cp /etc/ssl/certs/ca-certificates.crt "$SSL_CERT_FILE"
+          mbx test -p strongroom-http --locked -- --ignored https_
 
   rails:
     runs-on: ubuntu-24.04

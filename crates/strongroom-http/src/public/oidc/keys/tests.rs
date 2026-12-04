@@ -7,6 +7,7 @@
 //! plaintext or custom-root hook. Run them with:
 //!
 //! ```sh
+//! rm -f target/oidc-test-ca.pem
 //! SSL_CERT_FILE=$PWD/target/oidc-test-ca.pem \
 //!   cargo test -p strongroom-http oidc::keys -- --include-ignored
 //! ```
@@ -224,7 +225,7 @@ struct Pki {
     server: Arc<rustls::ServerConfig>,
 }
 
-/// A throwaway CA and a 127.0.0.1 leaf. The CA is written to `SSL_CERT_FILE`
+/// A throwaway CA and a 127.0.0.1 leaf. The CA is appended to `SSL_CERT_FILE`
 /// before any TLS client exists, so rama's process-wide trust store holds it.
 fn pki() -> &'static Pki {
     static PKI: OnceLock<Pki> = OnceLock::new();
@@ -253,7 +254,17 @@ fn pki() -> &'static Pki {
             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
             lines.join("\n")
         );
-        std::fs::write(&path, pem).expect("write SSL_CERT_FILE");
+        // Append: a file seeded with the system roots keeps serving the rest
+        // of the process (and anything else sharing the variable).
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .expect("open SSL_CERT_FILE"),
+            pem.as_bytes(),
+        )
+        .expect("write SSL_CERT_FILE");
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into());
         let server = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
