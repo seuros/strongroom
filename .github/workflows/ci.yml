@@ -66,7 +66,11 @@ jobs:
       # rather than the checkout, and builds each package. Unpublished
       # workspace dependencies (strongroom before strongroom-core, and so on)
       # resolve through cargo's temporary local registry, in dependency order.
+      # Its own target directory: mbx hardlinks read-only artifacts into
+      # target/, and the package verification build must write its own.
       - run: cargo package --workspace --locked
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/package-target
       - if: always()
         run: df -h /
 
