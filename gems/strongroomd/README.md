@@ -42,8 +42,8 @@ supervisors.
 
 ## Versions
 
-This gem shares its version with the Rust crates (`cargo install strongroomd`)
-and is released from the same `v<version>` tag.
+This gem shares its version with the Rust workspace and is released from the
+same `v<version>` tag.
 
 ## Development
 

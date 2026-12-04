@@ -1,6 +1,8 @@
 [package]
 name = "strongroom-core"
 version.workspace = true
+# Internal to the daemon: only the `strongroom` SDK is published to crates.io.
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 description = "Postgres-first authentication kernel: password verification, registration, email verification and password recovery links, password change, opaque sessions, account state, an event feed and schema migrations"

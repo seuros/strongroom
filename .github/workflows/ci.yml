@@ -62,13 +62,11 @@ jobs:
             exit 1
           fi
 
-      # Packages every crate as crates.io would see it, from the registry view
-      # rather than the checkout, and builds each package. Unpublished
-      # workspace dependencies (strongroom before strongroom-core, and so on)
-      # resolve through cargo's temporary local registry, in dependency order.
+      # Packages the SDK, the only published crate, as crates.io would see it
+      # (from the registry view, not the checkout) and builds the package.
       # Its own target directory: mbx hardlinks read-only artifacts into
       # target/, and the package verification build must write its own.
-      - run: cargo package --workspace --locked
+      - run: cargo package -p strongroom --locked
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/package-target
       - if: always()

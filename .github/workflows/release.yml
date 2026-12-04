@@ -7,7 +7,7 @@ name: release
 # (strongroomd natively, installed with no Rust in reach and smoke-tested) and attached
 # with SHA256SUMS by tools/attach_release.sh. Nothing is published from CI:
 #   gems:   rake gems:push_all   (repo root: pulls and verifies both releases, then pushes strongroomd, strongroom-rails)
-#   crates: cargo publish --workspace, from the v<version> tag
+#   crates: cargo publish -p strongroom, from the v<version> tag (the SDK is the only published crate)
 # workflow_dispatch with a tag builds that existing tag and attaches its gems, creating the
 # release when the tag has none; without a tag it builds every gem and releases nothing.
 on:

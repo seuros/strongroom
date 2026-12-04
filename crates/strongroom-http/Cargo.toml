@@ -1,6 +1,8 @@
 [package]
 name = "strongroom-http"
 version.workspace = true
+# Internal to the daemon: only the `strongroom` SDK is published to crates.io.
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 description = "HTTP/1.1 adapter for the Strongroom authentication kernel: password login, session rotation and logout, password change, /me, verification and recovery links, the service API (registration, recovery, event feed, delegated grants) and health endpoints"

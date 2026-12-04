@@ -556,7 +556,7 @@ daemon comes separately, and the two meet over HTTP:
   bundle exec strongroomd
   ```
 
-- The crate: `cargo install strongroomd --locked`.
+- A GitHub release: the platform gems attached to each `v<version>` release.
 - A source build: `cargo build --release --locked -p strongroomd` at the repository root.
 
 The two gems are versioned separately.

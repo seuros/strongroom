@@ -85,13 +85,14 @@ keys (`srk1_`) have the same shape; each kind has its own digest domain.
 
 The Rust workspace has four crates: `strongroom-core` (the kernel: configuration,
 schema migrations, credentials, sessions), `strongroom-http` (the HTTP adapter,
-built on Rama), `strongroomd` (both binaries) and `strongroom` (re-exports
-`strongroom-core`).
+built on Rama), `strongroomd` (both binaries) and `strongroom`, the client SDK
+applications depend on. Only `strongroom` is published to crates.io; the other
+three are the daemon's own.
 
 ## Install
 
-- From crates.io: `cargo install strongroomd --locked` installs `strongroomd` and
-  `strongroom-admin`.
+- From a GitHub release: each `v<version>` release attaches the platform gems,
+  which carry `strongroomd` and `strongroom-admin` (with `SHA256SUMS`).
 - From source: `cargo build --release --locked -p strongroomd` (Rust 1.99+).
 - With Ruby: `gem "strongroomd"`. Platform gems for `x86_64-linux-gnu`,
   `aarch64-linux-gnu` and `arm64-darwin` bundle both binaries; `bundle exec strongroomd` and

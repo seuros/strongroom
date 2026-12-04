@@ -1,6 +1,8 @@
 [package]
 name = "strongroomd"
 version.workspace = true
+# Internal to the daemon: only the `strongroom` SDK is published to crates.io.
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 description = "Strongroom daemons: the public authentication API server (strongroomd) and the local operator CLI (strongroom-admin)"
