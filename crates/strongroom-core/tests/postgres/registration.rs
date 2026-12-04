@@ -331,6 +331,7 @@ async fn expired_and_disabled_links_change_nothing() {
     let swept = strongroom_core::db::prune::prune(
         &pool,
         strongroom_core::config::RetentionConfig::default(),
+        &strongroom_core::db::prune::DelegationRetention::default(),
         100,
     )
     .await

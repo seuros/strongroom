@@ -341,6 +341,42 @@ impl Default for ImportLimits {
     }
 }
 
+/// `[delegation_client_limits]`: a namespace's dynamic client registrations
+/// (`POST .../delegation/clients`), which any internet client can trigger
+/// through the application's open registration endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DelegationClientLimits {
+    pub global_attempts: NonZeroU16,
+    pub global_period_seconds: NonZeroU16,
+    pub global_burst: NonZeroU16,
+}
+
+impl Default for DelegationClientLimits {
+    fn default() -> Self {
+        Self { global_attempts: n(2), global_period_seconds: n(1), global_burst: n(20) }
+    }
+}
+
+/// `[delegation_limits]`: every other delegated-grant request of a namespace.
+///
+/// Authorization checks, codes, exchanges, refreshes, introspections, lists,
+/// disconnects and personal tokens, together. Introspection runs on every
+/// protected request, so the default is generous.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DelegationLimits {
+    pub global_attempts: NonZeroU16,
+    pub global_period_seconds: NonZeroU16,
+    pub global_burst: NonZeroU16,
+}
+
+impl Default for DelegationLimits {
+    fn default() -> Self {
+        Self { global_attempts: n(500), global_period_seconds: n(1), global_burst: n(2000) }
+    }
+}
+
 /// A new key stays tracked for one key period, and the global breaker bounds
 /// how many new keys that period can admit: at most
 /// `global_burst + global rate x key period`. Keep that a quarter of the store
@@ -483,7 +519,14 @@ keyed_budgets! {
     PasswordChangeLimits "password_change_limits" [users: USER_STORE];
 }
 
-global_rate!(RegistrationCancelLimits, EventFeedLimits, AccountControlLimits, ImportLimits);
+global_rate!(
+    RegistrationCancelLimits,
+    EventFeedLimits,
+    AccountControlLimits,
+    ImportLimits,
+    DelegationClientLimits,
+    DelegationLimits
+);
 
 impl LoginLimits {
     #[must_use]

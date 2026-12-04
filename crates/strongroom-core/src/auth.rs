@@ -2,10 +2,12 @@
 
 pub mod account_control;
 pub mod audience_token;
+pub mod delegation;
 pub mod events;
 pub mod login;
 pub mod password;
 pub mod password_change;
+pub mod personal_token;
 pub mod provision;
 pub mod recovery;
 pub mod registration;

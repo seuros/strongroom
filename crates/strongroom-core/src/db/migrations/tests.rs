@@ -347,3 +347,61 @@ fn recovery_upgrade_is_private_locks_in_login_order_and_never_waits_on_other_ses
         assert!(sql.contains(&format!("REVOKE ALL ON FUNCTION another_project.{function}(")));
     }
 }
+
+#[test]
+fn delegated_grants_upgrade_is_scoped_private_and_replaces_only_active_bodies() {
+    let sql = DELEGATED_GRANTS_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
+    assert!(!sql.contains("{{"));
+    assert!(!sql.contains("strongroom."));
+    // Every function it creates is closed to PUBLIC.
+    for function in [
+        "delegation_session_binding",
+        "register_delegated_client",
+        "issue_delegation_code",
+        "exchange_delegation_code",
+        "refresh_delegated_grant",
+        "introspect_delegated_access",
+        "revoke_delegated_grant",
+        "disconnect_delegated_client",
+        "revoke_user_delegated_grants",
+        "retire_delegated_client",
+        "create_personal_token",
+        "extend_personal_token",
+        "revoke_personal_token",
+        "introspect_personal_token",
+    ] {
+        assert!(
+            sql.contains(&format!("CREATE FUNCTION another_project.{function}(")),
+            "{function}"
+        );
+        assert!(
+            sql.contains(&format!("REVOKE ALL ON FUNCTION another_project.{function}(")),
+            "{function}"
+        );
+    }
+    // The account-wide functions are replaced in place, signatures unchanged,
+    // each with exactly one sweep call; session_context is not touched.
+    for (function, reason) in [
+        ("suspend_account", "'suspension'"),
+        ("revoke_user_sessions", "'sign_out_all'"),
+        ("complete_recovery", "'recovery'"),
+        ("change_password", "'password_change'"),
+        ("replace_provisioned_password", "'password_replace'"),
+    ] {
+        assert_eq!(
+            sql.matches(&format!("CREATE OR REPLACE FUNCTION another_project.{function}(")).count(),
+            1,
+            "{function}"
+        );
+        assert!(sql.contains(reason), "{reason}");
+    }
+    assert_eq!(
+        sql.matches("PERFORM another_project.revoke_user_delegated_grants(p_org, ").count(),
+        5
+    );
+    assert!(!sql.contains("FUNCTION another_project.session_context("));
+    // The delegation RPC timeout belongs to the caller, never to the
+    // account-wide functions, which keep their own error policy.
+    assert!(!sql.contains("lock_timeout"));
+    assert!(!sql.contains("EXCEPTION WHEN"));
+}

@@ -12,6 +12,8 @@ keywords = ["authentication", "postgres", "session", "password", "argon2"]
 categories = ["authentication", "database"]
 
 [dependencies]
+# The shared delegation rules; `default-features = false` in the workspace.
+strongroom.workspace = true
 argon2.workspace = true
 base64ct.workspace = true
 bcrypt.workspace = true

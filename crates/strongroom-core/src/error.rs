@@ -29,6 +29,10 @@ pub enum Error {
     /// OS randomness failed while minting an audience token's identifier.
     #[error("audience token generation failed")]
     AudienceTokenGeneration,
+    /// OS randomness failed while issuing an authorization code, an access or
+    /// refresh token, or a personal access token.
+    #[error("delegation token generation failed")]
+    DelegationTokenGeneration,
 }
 
 /// Internal reason an authentication attempt or session lookup was refused.

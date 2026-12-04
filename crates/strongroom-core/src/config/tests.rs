@@ -1,6 +1,7 @@
 use super::*;
 use std::assert_matches;
 use std::ffi::OsStr;
+use std::net::SocketAddr;
 
 const VALID: &str = include_str!("../../tests/fixtures/config.toml");
 
@@ -15,7 +16,7 @@ fn edited(edits: &[(&str, &str)]) -> String {
 #[test]
 fn parses_example_config() {
     let cfg: Config = VALID.parse().expect("config parses");
-    assert_eq!(cfg.server.listen, "0.0.0.0:8080".parse().expect("socket address"));
+    assert_eq!(cfg.server.listen, "0.0.0.0:8080".parse::<SocketAddr>().expect("socket address"));
     assert_eq!(cfg.database.max_connections, 20);
     assert_eq!(cfg.database.schema.as_str(), "strongroom");
     assert_eq!(cfg.sessions.ttl.as_secs(), 1_209_600);

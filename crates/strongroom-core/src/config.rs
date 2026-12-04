@@ -14,6 +14,7 @@ use thiserror::Error;
 
 mod accounts;
 mod browser;
+mod delegation;
 mod limits;
 mod network;
 mod passwords;
@@ -23,10 +24,12 @@ pub use accounts::{
     UnverifiedGrace, VerificationTtl,
 };
 pub use browser::{BrowserConfig, BrowserOrigin};
+pub use delegation::{DelegationConfig, MAX_RETAINED_REFRESH_ROWS};
 pub use limits::{
-    AccountControlLimits, EventFeedLimits, ImportLimits, KeyedRate, LoginLimits,
-    PasswordChangeLimits, Rate, RecoveryIssueLimits, RecoveryLimits, RegistrationCancelLimits,
-    RegistrationLimits, RotationLimits, VerificationIssueLimits, VerifyLimits,
+    AccountControlLimits, DelegationClientLimits, DelegationLimits, EventFeedLimits, ImportLimits,
+    KeyedRate, LoginLimits, PasswordChangeLimits, Rate, RecoveryIssueLimits, RecoveryLimits,
+    RegistrationCancelLimits, RegistrationLimits, RotationLimits, VerificationIssueLimits,
+    VerifyLimits,
 };
 pub use network::TrustedProxy;
 pub use passwords::{PasswordPolicy, PasswordRefusal};
@@ -65,6 +68,10 @@ pub struct Config {
     pub account_control_limits: AccountControlLimits,
     #[serde(default)]
     pub import_limits: ImportLimits,
+    #[serde(default)]
+    pub delegation_client_limits: DelegationClientLimits,
+    #[serde(default)]
+    pub delegation_limits: DelegationLimits,
     #[serde(default)]
     pub passwords: PasswordPolicy,
     #[serde(default)]
@@ -546,7 +553,16 @@ impl Config {
         }
         (!self.accounts.uses_service_listener() || self.server.service_listen.is_some()).ok_or(
             invalid("server.service_listen", "must be set when a namespace has `service_key_env`"),
-        )
+        )?;
+        // Strongroom has no TLS: grant secrets cross the service listener, so
+        // a remote deployment puts a TLS proxy in front of a loopback one.
+        (!self.accounts.uses_delegation()
+            || self.server.service_listen.is_some_and(|service| service.ip().is_loopback()))
+        .ok_or(invalid(
+            "server.service_listen",
+            "must be a loopback address when a namespace has `[accounts.<name>.delegation]`, \
+             whatever `service_allow_remote` says",
+        ))
     }
 }
 

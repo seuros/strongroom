@@ -7,7 +7,9 @@ trusted_proxies = ["127.0.0.1/32", "::1/128"]
 # The service API (registration, verification and recovery links, the event
 # feed) listens here, never on `listen`. Required once a namespace sets
 # `service_key_env`.
-# Loopback unless `service_allow_remote = true` (a private network only).
+# Loopback unless `service_allow_remote = true` (a private network only). A
+# namespace with `[accounts.<name>.delegation]` needs a loopback one whatever
+# `service_allow_remote` says: put a TLS proxy in front for a remote client.
 # service_listen = "127.0.0.1:8082"
 
 [database]
@@ -167,6 +169,22 @@ global_attempts = 20
 global_period_seconds = 1
 global_burst = 100
 
+# Dynamic client registrations (POST /accounts/{name}/service/delegation/clients),
+# per namespace with `[accounts.<name>.delegation]`: the application's open
+# registration endpoint forwards whatever the internet sends.
+[delegation_client_limits]
+global_attempts = 2
+global_period_seconds = 1
+global_burst = 20
+
+# Every other delegated-grant request of such a namespace (authorization checks,
+# codes, token exchanges and refreshes, introspections, lists, disconnects and
+# personal tokens), together. Introspection runs on every protected request.
+[delegation_limits]
+global_attempts = 500
+global_period_seconds = 1
+global_burst = 2000
+
 # Defaults shown. Applied to the passwords registration, recovery and change
 # hash, never to logins.
 [passwords]
@@ -214,6 +232,29 @@ allowed_origins = []
 # recovery_ttl_minutes = 30    # default, 5 to 1440
 # unverified_grace_hours = 0   # default: no login before verification
 # notify_events = false        # default; NOTIFY serializes commits server-wide
+#
+# Delegated grants (OAuth custody): the application serves OAuth on the wire
+# (discovery, registration, consent, token endpoint) and Strongroom keeps its
+# clients, codes, grants and personal access tokens, as digests, on the
+# service listener. Needs `service_key_env` and a loopback `service_listen`.
+# [accounts.users.delegation]
+# resources = ["https://rog.usaid.com/mcp"] # canonical https URIs, 1 to 16
+# dynamic_registration = true         # default; RFC 7591 registration, budgeted
+# access_ttl_seconds = 3600           # default, 60 to 86400
+# refresh_ttl_days = 30               # default, 1 to 400; sliding: each refresh renews
+#                                     # it; spent refresh tokens are kept this long
+# min_refresh_interval_seconds = 60   # default, 1 to 3600; floor(refresh_ttl_days x
+#                                     # 86400 / this) + 1 must not exceed 100000
+# max_lifetime_days = 365             # optional absolute cap, 1 to 3650; unset: none
+# personal_token_days = 30            # default, 1 to 365; renewable by the member
+# max_personal_tokens = 10            # default, 1 to 100 active tokens per member
+# code_ttl_seconds = 300              # default, 30 to 600
+# max_provisional_clients = 200       # default; dynamic clients no grant references
+# provisional_idle_hours = 24         # default; then prune removes them
+# max_dynamic_clients = 1000          # default; at least max_provisional_clients
+# client_idle_days = 30               # default; used clients with nothing left
+# revoked_retention_days = 30         # default, at least 1 (disconnect receipts
+#                                     # outlive the fixed 60-minute retry window)
 #
 # [accounts.admin]
 # table = "admin_users"

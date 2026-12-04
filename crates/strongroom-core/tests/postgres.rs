@@ -55,6 +55,8 @@ fn rotated(outcome: Rotation) -> IssuedSession {
 mod account_control;
 #[path = "postgres/credential_migrations.rs"]
 mod credential_migrations;
+#[path = "postgres/delegation.rs"]
+mod delegation;
 #[path = "postgres/events.rs"]
 mod events;
 #[path = "postgres/login_locks.rs"]
@@ -63,6 +65,8 @@ mod login_locks;
 mod migration_tests;
 #[path = "postgres/passwords.rs"]
 mod passwords;
+#[path = "postgres/personal_tokens.rs"]
+mod personal_tokens;
 #[path = "postgres/provision.rs"]
 mod provision;
 #[path = "postgres/prune.rs"]
@@ -207,7 +211,7 @@ async fn cleanup(pool: &PgPool, schema: &SchemaName) {
 }
 
 /// Upgrade files 002 onward, in order.
-const UPGRADE_SQL: [&str; 11] = [
+const UPGRADE_SQL: [&str; 12] = [
     include_str!("../migrations/002_session_access.sql"),
     include_str!("../migrations/003_password_credentials.sql"),
     include_str!("../migrations/004_session_secrets.sql"),
@@ -219,6 +223,7 @@ const UPGRADE_SQL: [&str; 11] = [
     include_str!("../migrations/010_registration.sql"),
     include_str!("../migrations/011_recovery.sql"),
     include_str!("../migrations/012_account_control.sql"),
+    include_str!("../migrations/013_delegated_grants.sql"),
 ];
 
 /// A genuine schema at `version`, built from the migration files themselves

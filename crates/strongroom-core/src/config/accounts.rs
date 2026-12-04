@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use zeroize::Zeroizing;
 
-use super::{ConfigError, SchemaName, invalid};
+use super::{ConfigError, DelegationConfig, SchemaName, invalid};
 use crate::auth::service_key::ServiceKeyDigest;
 use crate::auth::session::SessionScope;
 
@@ -51,6 +51,10 @@ pub struct AccountConfig {
     /// default: NOTIFY serializes notifying commits across the whole server.
     #[serde(default)]
     pub notify_events: bool,
+    /// Delegated grants (OAuth custody) on the service listener, which must
+    /// then be on loopback. Needs `service_key_env`.
+    #[serde(default)]
+    pub delegation: Option<DelegationConfig>,
 }
 
 /// A plain adapter table identifier, not SQL, a path or a schema-qualified name.
@@ -250,6 +254,19 @@ impl AccountsConfig {
         self.0.values().any(|account| account.service_key_env.is_some())
     }
 
+    /// Whether any namespace keeps delegated grants.
+    #[must_use]
+    pub fn uses_delegation(&self) -> bool {
+        self.0.values().any(|account| account.delegation.is_some())
+    }
+
+    /// Each delegating namespace's org, app and policy, for retention.
+    pub fn delegations(&self) -> impl Iterator<Item = (Uuid, Uuid, &DelegationConfig)> {
+        self.0.values().filter_map(|account| {
+            account.delegation.as_ref().map(|policy| (account.org_id, account.app_id, policy))
+        })
+    }
+
     /// The apps whose feed events send `NOTIFY strongroom_events`.
     pub fn notify_apps(&self) -> impl Iterator<Item = Uuid> {
         self.0.values().filter(|account| account.notify_events).map(|account| account.app_id)
@@ -339,6 +356,13 @@ impl AccountsConfig {
                 .ok_or(invalid("accounts.register", "needs `service_key_env`"))?;
             (!account.import || account.service_key_env.is_some())
                 .ok_or(invalid("accounts.import", "needs `service_key_env`"))?;
+            if let Some(delegation) = &account.delegation {
+                account
+                    .service_key_env
+                    .is_some()
+                    .ok_or(invalid("accounts.delegation", "needs `service_key_env`"))?;
+                delegation.validate()?;
+            }
         }
         Ok(())
     }

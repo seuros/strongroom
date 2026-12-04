@@ -1,6 +1,14 @@
 use super::*;
 use strongroom_core::config::RetentionConfig;
-use strongroom_core::db::prune::{PruneReport, prune};
+use strongroom_core::db::prune::{DelegationRetention, PruneReport};
+
+async fn prune(
+    pool: &PgPool,
+    retention: RetentionConfig,
+    limit: u32,
+) -> Result<PruneReport, sqlx::Error> {
+    strongroom_core::db::prune::prune(pool, retention, &DelegationRetention::default(), limit).await
+}
 
 /// Inserts `count` revoked sessions and events, aged `days` old.
 async fn retired(pool: &PgPool, count: i64, days: i64) {
@@ -61,7 +69,10 @@ async fn pruning_expires_live_rows_then_deletes_terminal_ones_within_its_limit()
         .await
         .expect("expire the session");
     let swept = prune(&pool, retention, 100).await.expect("expiry sweep");
-    assert_eq!(swept, PruneReport { expired: 1, sessions: 0, tokens: 0, events: 0 });
+    assert_eq!(
+        swept,
+        PruneReport { expired: 1, sessions: 0, tokens: 0, events: 0, ..PruneReport::default() }
+    );
     let state: String = sqlx::query_scalar("SELECT state FROM sessions WHERE id = $1")
         .bind(session.session_id)
         .fetch_one(&pool)
@@ -89,7 +100,10 @@ async fn pruning_expires_live_rows_then_deletes_terminal_ones_within_its_limit()
     retired(&pool, 5, i64::from(retention.events_days.get()) + 1).await;
     assert_eq!(counts(&pool).await, (6, 6));
     let swept = prune(&pool, retention, 2).await.expect("bounded sweep");
-    assert_eq!(swept, PruneReport { expired: 0, sessions: 2, tokens: 0, events: 2 });
+    assert_eq!(
+        swept,
+        PruneReport { expired: 0, sessions: 2, tokens: 0, events: 2, ..PruneReport::default() }
+    );
     assert_eq!(counts(&pool).await, (4, 4));
     let mut sweeps = 1;
     while prune(&pool, retention, 2).await.expect("repeat sweep") != PruneReport::default() {
@@ -114,14 +128,28 @@ async fn one_sweeper_holds_the_prune_lock_and_dropping_it_frees_the_lock() {
         PruneLock::try_acquire(&pool, &schema).await.expect("second try").is_none(),
         "one sweeper at a time"
     );
-    let mut total = first.prune(retention, 2).await.expect("first round");
-    assert_eq!(total, PruneReport { expired: 0, sessions: 2, tokens: 0, events: 2 });
+    let mut total =
+        first.prune(retention, &DelegationRetention::default(), 2).await.expect("first round");
+    assert_eq!(
+        total,
+        PruneReport { expired: 0, sessions: 2, tokens: 0, events: 2, ..PruneReport::default() }
+    );
     assert!(!total.drained(2), "a full batch may leave more behind");
-    let round = first.prune(retention, 2).await.expect("second round");
+    let round =
+        first.prune(retention, &DelegationRetention::default(), 2).await.expect("second round");
     assert!(round.drained(2) && !round.is_empty());
     total += round;
-    assert_eq!(total, PruneReport { expired: 0, sessions: 3, tokens: 0, events: 3 });
-    assert!(first.prune(retention, 2).await.expect("idle round").is_empty());
+    assert_eq!(
+        total,
+        PruneReport { expired: 0, sessions: 3, tokens: 0, events: 3, ..PruneReport::default() }
+    );
+    assert!(
+        first
+            .prune(retention, &DelegationRetention::default(), 2)
+            .await
+            .expect("idle round")
+            .is_empty()
+    );
     // Another schema's sweeper is not this one's.
     let (other_pool, other_schema) = seeded_database("prunelockother").await;
     let other = PruneLock::try_acquire(&other_pool, &other_schema).await.expect("lock");
