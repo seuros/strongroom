@@ -122,7 +122,7 @@ WHERE user_id = $1 AND failures >= 10 AND expires_at > clock_timestamp())";
 /// a strike; strikes are forgiven once the last window ended 24 h ago.
 /// `excluded.expires_at - 5 min` is this statement's single clock reading.
 /// Returns the lock's end when this failure engaged a lock.
-pub(in crate::auth) const FAILURE: &str = "\
+const FAILURE: &str = "\
 WITH failed AS (
     UPDATE tokens SET mfa_failures = mfa_failures + 1,
         state = CASE WHEN mfa_failures = 4 THEN 'Revoked' ELSE 'Issued' END,
@@ -157,9 +157,37 @@ const LOCKED: &str = "\
 INSERT INTO events
     (org_id, app_id, actor_type, actor_id, subject_type, subject_id, event_type, at,
      user_id, identity_id, meta)
-SELECT org_id, app_id, 'system', NULL, 'user', user_id, 'MfaLocked', clock_timestamp(),
-       user_id, identity_id, jsonb_build_object('strikes', $2::int, 'until', $3::timestamptz)
-FROM tokens WHERE id = $1";
+VALUES ($2, $3, 'system', NULL, 'user', $4, 'MfaLocked', clock_timestamp(), $4,
+        (SELECT identity_id FROM tokens WHERE id = $1),
+        jsonb_build_object('strikes', $5::int, 'until', $6::timestamptz))";
+
+/// Counts one second-factor failure, against `challenge` when there is one,
+/// and audits the lock it engages.
+pub(in crate::auth) async fn count_failure(
+    tx: &mut Transaction<'_, Postgres>,
+    challenge: Option<Uuid>,
+    user: Uuid,
+    org: Uuid,
+    app: Uuid,
+) -> Result<(), Error> {
+    let locked: Option<(i32, jiff_sqlx::Timestamp)> = sqlx::query_as(FAILURE)
+        .bind(challenge)
+        .bind(challenge.is_none().then_some(user))
+        .fetch_optional(&mut **tx)
+        .await?;
+    if let Some((strikes, until)) = locked {
+        sqlx::query(LOCKED)
+            .bind(challenge)
+            .bind(org)
+            .bind(app)
+            .bind(user)
+            .bind(strikes)
+            .bind(until)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
 
 pub(in crate::auth) const CLEARED: &str = "DELETE FROM mfa_login_locks WHERE user_id = $1";
 
@@ -309,20 +337,9 @@ async fn redeem(
         }
     };
     let Some(factor) = factor else {
-        let locked: Option<(i32, jiff_sqlx::Timestamp)> = sqlx::query_as(FAILURE)
-            .bind(challenge.id)
-            .bind(None::<Uuid>)
-            .fetch_optional(&mut *tx)
-            .await?;
-        log(&mut tx, challenge.id, "MfaFailed").await?;
-        if let Some((strikes, until)) = locked {
-            sqlx::query(LOCKED)
-                .bind(challenge.id)
-                .bind(strikes)
-                .bind(until)
-                .execute(&mut *tx)
-                .await?;
-        }
+        let c = &challenge;
+        log(&mut tx, c.id, "MfaFailed").await?;
+        count_failure(&mut tx, Some(c.id), c.user_id, c.org_id, c.app_id).await?;
         tx.commit().await?;
         return Err(AuthError::InvalidCredentials.into());
     };

@@ -1,9 +1,9 @@
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
-use webauthn_rs::prelude::{Passkey, PublicKeyCredential, Webauthn, WebauthnError};
+use webauthn_rs::prelude::{Passkey, PublicKeyCredential, Webauthn};
 
-use super::{BINDING, Ceremony, event, refused, save_counter};
+use super::{Ceremony, accept, binding, encode, event, refused};
 use crate::Error;
 use crate::auth::session::{SessionScope, SessionToken};
 
@@ -64,15 +64,12 @@ pub(super) async fn begin_bound(
     .bind(user)
     .bind(identity)
     .bind(&token.digest().as_bytes()[..])
-    .bind(serde_json::to_string(&state).map_err(|_| refused())?)
+    .bind(encode(&state)?)
     .bind(parent)
     .bind(step_up)
     .execute(&mut **tx)
     .await?;
-    Ok(Ceremony {
-        ceremony: token.expose(),
-        options: serde_json::to_value(options).map_err(|_| refused())?,
-    })
+    Ceremony::new(&token, options)
 }
 
 pub(in crate::auth) async fn prove_factor(
@@ -120,34 +117,16 @@ pub(in crate::auth) async fn prove_bound(
     let Ok(assertion) = serde_json::from_value::<PublicKeyCredential>(assertion.clone()) else {
         return Ok(false);
     };
-    let binding: Option<(Uuid, Uuid, String, i64)> = sqlx::query_as(BINDING)
-        .bind(scope.org_id)
-        .bind(scope.app_id)
-        .bind(user)
-        .bind(assertion.get_credential_id())
-        .bind(false)
-        .fetch_optional(&mut **tx)
-        .await?;
-    let Some((id, _, key, count)) = binding else { return Ok(false) };
-    let key: Passkey = serde_json::from_str(&key).map_err(|_| refused())?;
+    let Some(binding) = binding(tx, scope, user, assertion.get_credential_id(), false).await?
+    else {
+        return Ok(false);
+    };
+    let id = binding.id;
     let state = serde_json::from_str(&state).map_err(|_| refused())?;
-    match rp.finish_passkey_authentication(&assertion, &state) {
-        Ok(result)
-            if result.user_verified()
-                && super::counter_valid(count, i64::from(result.counter())) =>
-        {
-            save_counter(tx, id, key, &result).await?;
-            event(tx, scope, user, id, "PasskeyUsedAsFactor").await?;
-            Ok(true)
-        }
-        Ok(result) if result.user_verified() => {
-            event(tx, scope, user, id, "PasskeyCounterRegression").await?;
-            Ok(false)
-        }
-        Err(WebauthnError::CredentialPossibleCompromise) => {
-            event(tx, scope, user, id, "PasskeyCounterRegression").await?;
-            Ok(false)
-        }
-        Ok(_) | Err(_) => Ok(false),
+    let outcome = rp.finish_passkey_authentication(&assertion, &state);
+    if !accept(tx, scope, user, binding, outcome).await? {
+        return Ok(false);
     }
+    event(tx, scope, user, id, "PasskeyUsedAsFactor").await?;
+    Ok(true)
 }

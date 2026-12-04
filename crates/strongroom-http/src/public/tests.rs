@@ -597,6 +597,13 @@ async fn statuses(
     statuses
 }
 
+async fn drop_schema(pool: &PgPool, schema: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(pool)
+        .await
+        .expect("drop schema");
+}
+
 async fn prepared_database() -> (Config, PgPool, String) {
     let mut config: Config = CONFIG.parse().expect("config");
     config.database.max_connections = 4;

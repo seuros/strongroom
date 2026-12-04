@@ -2,7 +2,7 @@
 
 use super::{
     Account, Action, ApiError, Deserialize, IntoResponse, PublicState, Request, Response,
-    StatusCode, Uuid, client, complete_login, json, read_body,
+    StatusCode, Uuid, client, complete_login, json, read_body, step_up,
 };
 use strongroom_core::AuthError;
 use strongroom_core::auth::{login::PasswordLogin, oidc};
@@ -32,15 +32,6 @@ struct Unlink {
     assertion: Option<serde_json::Value>,
 }
 
-const fn proof<'a>(
-    state: &'a PublicState,
-    password: Option<&'a str>,
-    code: Option<&'a str>,
-    passkey: Option<oidc::PasskeyProof<'a>>,
-) -> oidc::StepUp<'a> {
-    oidc::StepUp { password, code, key: state.mfa_key.as_ref(), passkey }
-}
-
 #[allow(clippy::too_many_lines)]
 pub(super) async fn handle(
     state: &PublicState,
@@ -61,11 +52,7 @@ pub(super) async fn handle(
     let bytes = read_body(req).await?;
     let _worker = if management {
         let token = member.as_ref().ok_or(ApiError::INVALID_SESSION)?;
-        let session = state
-            .db
-            .run(|db| strongroom_core::auth::session::load_session_in_scope(db, token, scope))
-            .await?;
-        Some(state.password_change.work(session.user_id)?)
+        Some(step_up::budget(state, token, scope).await?)
     } else {
         None
     };
@@ -80,15 +67,13 @@ pub(super) async fn handle(
                     scope,
                     &member,
                     body.identity_id,
-                    proof(
+                    step_up::proof(
                         state,
+                        rp.as_ref(),
                         body.password.as_deref(),
                         body.code.as_deref(),
-                        super::passkey::step_up_proof(
-                            rp.as_ref(),
-                            body.ceremony.as_deref(),
-                            body.assertion.as_ref(),
-                        ),
+                        body.ceremony.as_deref(),
+                        body.assertion.as_ref(),
                     ),
                 )
             })
@@ -122,15 +107,13 @@ pub(super) async fn handle(
                     scope,
                     &member,
                     &assertion,
-                    proof(
+                    step_up::proof(
                         state,
+                        rp.as_ref(),
                         body.password.as_deref(),
                         body.code.as_deref(),
-                        super::passkey::step_up_proof(
-                            rp.as_ref(),
-                            body.ceremony.as_deref(),
-                            body.assertion.as_ref(),
-                        ),
+                        body.ceremony.as_deref(),
+                        body.assertion.as_ref(),
                     ),
                 )
             })

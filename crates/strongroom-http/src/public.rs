@@ -533,6 +533,7 @@ async fn complete_login(
 mod mfa;
 mod oidc;
 mod passkey;
+mod step_up;
 
 async fn logout(
     state: &PublicState,

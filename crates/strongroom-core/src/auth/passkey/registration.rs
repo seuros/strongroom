@@ -3,7 +3,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 use webauthn_rs::prelude::{PasskeyRegistration, RegisterPublicKeyCredential, Webauthn};
 
-use super::{Ceremony, event, refused};
+use super::{Ceremony, encode, event, refused};
 use crate::Error;
 use crate::auth::oidc::{StepUp, session::lock_member};
 use crate::auth::session::{SessionScope, SessionToken};
@@ -72,11 +72,11 @@ pub async fn begin_registration_named(
     )
     .bind(&member.digest().as_bytes()[..])
     .bind(&token.digest().as_bytes()[..])
-    .bind(serde_json::to_string(&state).map_err(|_| refused())?)
+    .bind(encode(&state)?)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Ceremony { ceremony: token.expose(), options })
+    Ceremony::new(&token, options)
 }
 
 /// Finishes a registration started by the same member in the same namespace.
@@ -93,7 +93,7 @@ pub async fn finish_registration(
     attestation: &Value,
     label: &str,
 ) -> Result<(Uuid, crate::auth::mfa::RecoveryCodes), Error> {
-    if label.trim().is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
+    if !display_name_valid(label) {
         return Err(refused());
     }
     let token: SessionToken = ceremony.parse().map_err(|_| refused())?;
@@ -137,7 +137,7 @@ pub async fn finish_registration(
         tx.commit().await?;
         return Err(refused());
     };
-    let serialized = serde_json::to_string(&key).map_err(|_| refused())?;
+    let serialized = encode(&key)?;
     let identity: Uuid = sqlx::query_scalar(
         "INSERT INTO identities (org_id, user_id, kind, value, state)
          VALUES ($1, $2, 'webauthn', uuidv7()::text, 'Verified') RETURNING id",

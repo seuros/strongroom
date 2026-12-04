@@ -402,13 +402,6 @@ async fn postgres_refused_passkey_ceremonies_are_audited_without_their_payload()
     drop_schema(&pool, &schema).await;
 }
 
-async fn drop_schema(pool: &PgPool, schema: &str) {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(pool)
-        .await
-        .expect("drop schema");
-}
-
 #[tokio::test]
 #[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
 async fn postgres_many_clients_begin_without_a_per_app_cap() {

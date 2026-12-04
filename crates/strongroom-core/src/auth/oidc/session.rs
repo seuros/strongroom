@@ -259,17 +259,9 @@ pub(in crate::auth) async fn lock_member(
     proof: StepUp<'_>,
 ) -> Result<(Transaction<'static, Postgres>, Uuid), Error> {
     let digest = token.digest();
-    let lookup = || {
-        sqlx::query_as::<_, (Uuid, Uuid, bool)>(SESSION_OWNER)
-            .bind(&digest.as_bytes()[..])
-            .bind(scope.unverified_grace.as_secs())
-            .bind(scope.org_id)
-            .bind(scope.app_id)
-    };
     let (user, session, _) =
-        lookup().fetch_optional(pool).await?.ok_or(AuthError::InvalidCredentials)?;
-    let password = || sqlx::query_as::<_, (Uuid, String)>(PASSWORDS).bind(user);
-    let snapshot = password().fetch_optional(pool).await?;
+        owner(&digest, scope).fetch_optional(pool).await?.ok_or(AuthError::InvalidCredentials)?;
+    let snapshot = password(user).fetch_optional(pool).await?;
     if let Some((_, hash)) = &snapshot {
         crate::auth::password::verify_and_upgrade(
             hash.clone(),
@@ -277,14 +269,8 @@ pub(in crate::auth) async fn lock_member(
         )
         .await?;
     }
-    let mut tx = lock_step_up_rows(pool, user, session).await?;
-    let current = lookup().fetch_optional(&mut *tx).await?;
-    if !current.is_some_and(|(owner, id, fresh)| {
-        owner == user && id == session && (snapshot.is_some() || fresh)
-    }) || password().fetch_optional(&mut *tx).await? != snapshot
-    {
-        return Err(AuthError::InvalidCredentials.into());
-    }
+    let bound = Bound { digest: &digest, scope, user, session, snapshot: &snapshot };
+    let mut tx = bound.relock(pool).await?;
     if has_login_factor(&mut tx, user, scope.org_id).await? {
         let throttled: bool =
             sqlx::query_scalar(second_factor::THROTTLED).bind(user).fetch_one(&mut *tx).await?;
@@ -309,61 +295,66 @@ pub(in crate::auth) async fn lock_member(
             false
         };
         if !verified {
-            let locked: Option<(i32, jiff_sqlx::Timestamp)> =
-                sqlx::query_as(second_factor::FAILURE)
-                    .bind(None::<Uuid>)
-                    .bind(user)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if let Some((strikes, until)) = locked {
-                sqlx::query(
-                    "INSERT INTO events (org_id, app_id, actor_type, subject_type, subject_id,
-                                         event_type, user_id, meta)
-                     VALUES ($1, $2, 'system', 'user', $3, 'MfaLocked', $3,
-                             jsonb_build_object('strikes', $4::int, 'until', $5::timestamptz))",
-                )
-                .bind(scope.org_id)
-                .bind(scope.app_id)
-                .bind(user)
-                .bind(strikes)
-                .bind(until)
-                .execute(&mut *tx)
-                .await?;
-            }
+            second_factor::count_failure(&mut tx, None, user, scope.org_id, scope.app_id).await?;
             tx.commit().await?;
             return Err(AuthError::InvalidCredentials.into());
         }
         sqlx::query(second_factor::CLEARED).bind(user).execute(&mut *tx).await?;
         // Spend the proof even if the operation refuses or its database work fails.
-        // Release both locks before reacquiring them in the same order, then
-        // revalidate the session and password snapshot across the gap.
         tx.commit().await?;
-        tx = lock_step_up_rows(pool, user, session).await?;
-        if !lookup().fetch_optional(&mut *tx).await?.is_some_and(|(owner, id, fresh)| {
-            owner == user && id == session && (snapshot.is_some() || fresh)
-        }) || password().fetch_optional(&mut *tx).await? != snapshot
-        {
-            return Err(AuthError::InvalidCredentials.into());
-        }
+        tx = bound.relock(pool).await?;
     }
     Ok((tx, user))
 }
 
-async fn lock_step_up_rows(
-    pool: &PgPool,
+fn owner(
+    digest: &crate::auth::session::SessionTokenDigest,
+    scope: SessionScope,
+) -> sqlx::query::QueryAs<'_, Postgres, (Uuid, Uuid, bool), sqlx::postgres::PgArguments> {
+    sqlx::query_as(SESSION_OWNER)
+        .bind(&digest.as_bytes()[..])
+        .bind(scope.unverified_grace.as_secs())
+        .bind(scope.org_id)
+        .bind(scope.app_id)
+}
+
+fn password<'q>(
+    user: Uuid,
+) -> sqlx::query::QueryAs<'q, Postgres, (Uuid, String), sqlx::postgres::PgArguments> {
+    sqlx::query_as(PASSWORDS).bind(user)
+}
+
+/// The session and password snapshot a step-up was checked against.
+struct Bound<'a> {
+    digest: &'a crate::auth::session::SessionTokenDigest,
+    scope: SessionScope,
     user: Uuid,
     session: Uuid,
-) -> Result<Transaction<'static, Postgres>, Error> {
-    let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
-    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
-        .bind(user)
-        .fetch_one(&mut *tx)
-        .await?;
-    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
-        .bind(session)
-        .fetch_optional(&mut *tx)
-        .await?;
-    Ok(tx)
+    snapshot: &'a Option<(Uuid, String)>,
+}
+
+impl Bound<'_> {
+    /// Locks the user, then the session, and refuses unless both still match
+    /// what was checked before the lock.
+    async fn relock(&self, pool: &PgPool) -> Result<Transaction<'static, Postgres>, Error> {
+        let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+            .bind(self.user)
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+            .bind(self.session)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let current = owner(self.digest, self.scope).fetch_optional(&mut *tx).await?;
+        if !current.is_some_and(|(owner, id, fresh)| {
+            owner == self.user && id == self.session && (self.snapshot.is_some() || fresh)
+        }) || password(self.user).fetch_optional(&mut *tx).await? != *self.snapshot
+        {
+            return Err(AuthError::InvalidCredentials.into());
+        }
+        Ok(tx)
+    }
 }
 
 const LINK: &str = "\

@@ -1,6 +1,6 @@
 use super::{
     Account, Action, ApiError, Deserialize, HeaderValue, IntoResponse, LoginPolicy, PublicState,
-    Request, Response, StatusCode, client, complete_login, header, json, read_body,
+    Request, Response, StatusCode, client, complete_login, header, json, read_body, step_up,
 };
 use strongroom_core::auth::{
     login::redeem_mfa_code,
@@ -79,22 +79,16 @@ pub(super) async fn handle(
         Action::MfaRemove => {
             state.password_change.admit()?;
             let body: RemovalProof = decode(req).await?;
-            let session = state
-                .db
-                .run(|db| strongroom_core::auth::session::load_session_in_scope(db, &token, scope))
-                .await?;
-            let _worker = state.password_change.work(session.user_id)?;
+            let _worker = step_up::budget(state, &token, scope).await?;
             let rp = account.webauthn.as_ref().and_then(|config| config.build().ok());
-            let proof = strongroom_core::auth::oidc::StepUp {
-                password: body.password.as_deref(),
-                code: body.code.as_deref(),
-                key: Some(key),
-                passkey: super::passkey::step_up_proof(
-                    rp.as_ref(),
-                    body.ceremony.as_deref(),
-                    body.assertion.as_ref(),
-                ),
-            };
+            let proof = step_up::proof(
+                state,
+                rp.as_ref(),
+                body.password.as_deref(),
+                body.code.as_deref(),
+                body.ceremony.as_deref(),
+                body.assertion.as_ref(),
+            );
             state.db.run(|db| mfa::remove_with_proof(db, &token, scope, proof)).await?;
             Ok((
                 StatusCode::NO_CONTENT,

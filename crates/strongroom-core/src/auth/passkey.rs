@@ -42,6 +42,20 @@ fn refused() -> Error {
     AuthError::InvalidCredentials.into()
 }
 
+/// Serializes ceremony state or options; a value that cannot be encoded refuses.
+fn encode<T: Serialize>(value: &T) -> Result<String, Error> {
+    serde_json::to_string(value).map_err(|_| refused())
+}
+
+impl Ceremony {
+    fn new(token: &SessionToken, options: impl Serialize) -> Result<Self, Error> {
+        Ok(Self {
+            ceremony: token.expose(),
+            options: serde_json::to_value(options).map_err(|_| refused())?,
+        })
+    }
+}
+
 /// Starts a passkey step-up challenge bound to the current live session.
 ///
 /// # Errors
@@ -124,15 +138,12 @@ pub async fn begin_login(
         .bind(scope.org_id)
         .bind(scope.app_id)
         .bind(&token.digest().as_bytes()[..])
-        .bind(serde_json::to_string(&state).map_err(|_| refused())?)
+        .bind(encode(&state)?)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(refused)?;
     tx.commit().await?;
-    Ok(Ceremony {
-        ceremony: token.expose(),
-        options: serde_json::to_value(options).map_err(|_| refused())?,
-    })
+    Ceremony::new(&token, options)
 }
 
 const TAKE: &str = "\
@@ -155,6 +166,60 @@ WHERE i.org_id = $1 AND c.user_id = $3 AND c.webauthn_id = $4
   AND c.kind = 'webauthn' AND c.state = 'Active' AND i.state = 'Verified'
   AND a.state = 'Active' AND app.state = 'Active' AND g.state = 'Granted'
 FOR UPDATE OF c FOR SHARE OF i, a, app, g";
+
+/// An active credential bound to the user in this namespace, locked for update.
+struct Binding {
+    id: Uuid,
+    identity: Uuid,
+    key: Passkey,
+    count: i64,
+}
+
+async fn binding(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: SessionScope,
+    user: Uuid,
+    raw_id: &[u8],
+    discoverable: bool,
+) -> Result<Option<Binding>, Error> {
+    let row: Option<(Uuid, Uuid, String, i64)> = sqlx::query_as(BINDING)
+        .bind(scope.org_id)
+        .bind(scope.app_id)
+        .bind(user)
+        .bind(raw_id)
+        .bind(discoverable)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some((id, identity, key, count)) = row else { return Ok(None) };
+    let key = serde_json::from_str(&key).map_err(|_| refused())?;
+    Ok(Some(Binding { id, identity, key, count }))
+}
+
+/// Accepts a user-verified assertion whose counter advanced, saving the new
+/// counter. A counter regression is audited; anything else is refused quietly.
+async fn accept(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: SessionScope,
+    user: Uuid,
+    binding: Binding,
+    outcome: Result<AuthenticationResult, WebauthnError>,
+) -> Result<bool, Error> {
+    let regressed = match outcome {
+        Ok(result) if result.user_verified() => {
+            if counter_valid(binding.count, i64::from(result.counter())) {
+                save_counter(tx, binding.id, binding.key, &result).await?;
+                return Ok(true);
+            }
+            true
+        }
+        Err(WebauthnError::CredentialPossibleCompromise) => true,
+        Ok(_) | Err(_) => false,
+    };
+    if regressed {
+        event(tx, scope, user, binding.id, "PasskeyCounterRegression").await?;
+    }
+    Ok(false)
+}
 
 /// Consumes a ceremony and authenticates its discoverable credential.
 ///
@@ -188,35 +253,13 @@ pub async fn finish_login(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(refused)?;
-    let (id, identity, key, count): (Uuid, Uuid, String, i64) = sqlx::query_as(BINDING)
-        .bind(scope.org_id)
-        .bind(scope.app_id)
-        .bind(user)
-        .bind(raw_id)
-        .bind(true)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(refused)?;
-    let key: Passkey = serde_json::from_str(&key).map_err(|_| refused())?;
-    let result = match rp.finish_discoverable_authentication_v2(&assertion, state, &key) {
-        Ok(result) => result,
-        Err(WebauthnError::CredentialPossibleCompromise) => {
-            event(&mut tx, scope, user, id, "PasskeyCounterRegression").await?;
-            tx.commit().await?;
-            return Err(refused());
-        }
-        Err(_) => return Err(refused()),
-    };
-    if !result.user_verified() {
-        return Err(refused());
-    }
-    let next = i64::from(result.counter());
-    if !counter_valid(count, next) {
-        event(&mut tx, scope, user, id, "PasskeyCounterRegression").await?;
+    let binding = binding(&mut tx, scope, user, raw_id, true).await?.ok_or_else(refused)?;
+    let (id, identity) = (binding.id, binding.identity);
+    let outcome = rp.finish_discoverable_authentication_v2(&assertion, state, &binding.key);
+    if !accept(&mut tx, scope, user, binding, outcome).await? {
         tx.commit().await?;
         return Err(refused());
     }
-    save_counter(&mut tx, id, key, &result).await?;
     event(&mut tx, scope, user, id, "PasskeyLogin").await?;
     let token = SessionToken::generate().map_err(|_| Error::SessionTokenGeneration)?;
     let (session_id, expiry): (Uuid, jiff_sqlx::Timestamp) = sqlx::query_as(ISSUE_SESSION_SQL)
@@ -258,7 +301,7 @@ async fn save_counter(
         WHERE id = $1",
     )
     .bind(id)
-    .bind(serde_json::to_string(&key).map_err(|_| refused())?)
+    .bind(encode(&key)?)
     .bind(i64::from(result.counter()))
     .bind(result.backup_eligible())
     .bind(result.backup_state())

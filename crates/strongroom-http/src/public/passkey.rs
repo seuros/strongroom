@@ -1,13 +1,11 @@
 use super::{
     Account, ApiError, Deserialize, IntoResponse, LoginPolicy, PublicState, Request, Response,
-    StatusCode, Uuid, client, complete_login, json, mfa::decode,
+    StatusCode, Uuid, client, complete_login, json, mfa::decode, step_up,
 };
 use serde_json::{Value, json as data};
 use strongroom_core::auth::{
     login::{begin_passkey_factor, redeem_passkey_factor},
-    oidc::StepUp,
     passkey,
-    session::load_session_in_scope,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -51,18 +49,6 @@ struct Body {
     display_name: Option<String>,
 }
 
-pub(super) fn step_up_proof<'a>(
-    rp: Option<&'a passkey::RelyingParty>,
-    ceremony: Option<&'a str>,
-    assertion: Option<&'a Value>,
-) -> Option<strongroom_core::auth::oidc::PasskeyProof<'a>> {
-    Some(strongroom_core::auth::oidc::PasskeyProof {
-        rp: rp?,
-        ceremony: ceremony?,
-        assertion: assertion?,
-    })
-}
-
 #[allow(clippy::too_many_lines)] // Keep admission, dispatch and refusal auditing in one scope.
 pub(super) async fn handle(
     state: &PublicState,
@@ -86,17 +72,18 @@ pub(super) async fn handle(
     let _worker = if matches!(action, RegisterBegin | Remove) {
         state.password_change.admit()?;
         let token = member.as_ref().ok_or(ApiError::INVALID_SESSION)?;
-        let session = state.db.run(|db| load_session_in_scope(db, token, scope)).await?;
-        Some(state.password_change.work(session.user_id)?)
+        Some(step_up::budget(state, token, scope).await?)
     } else {
         None
     };
-    let proof = StepUp {
-        password: body.password.as_deref(),
-        code: body.code.as_deref(),
-        key: state.mfa_key.as_ref(),
-        passkey: step_up_proof(Some(&rp), body.ceremony.as_deref(), body.assertion.as_ref()),
-    };
+    let proof = step_up::proof(
+        state,
+        Some(&rp),
+        body.password.as_deref(),
+        body.code.as_deref(),
+        body.ceremony.as_deref(),
+        body.assertion.as_ref(),
+    );
     let challenge = || body.challenge.as_deref().ok_or(ApiError::INVALID_JSON);
     let ceremony = || body.ceremony.as_deref().ok_or(ApiError::INVALID_JSON);
     let token = || member.as_ref().ok_or(ApiError::INVALID_SESSION);

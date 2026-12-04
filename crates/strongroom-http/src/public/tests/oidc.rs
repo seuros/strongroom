@@ -201,10 +201,3 @@ async fn postgres_mfa_removal_password_rechecks_are_budgeted_per_user_across_add
     assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS, "budget is per user, not per session");
     drop_schema(&pool, &schema).await;
 }
-
-async fn drop_schema(pool: &PgPool, schema: &str) {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(pool)
-        .await
-        .expect("drop schema");
-}
