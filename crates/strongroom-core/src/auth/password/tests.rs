@@ -10,13 +10,13 @@ mod workers;
 const RUBY_UTF8: &str = "$2a$04$jM0YqAwAWqfbqYRKh4gvG.jwpNuYHxS6OeC/BTT7FGjhk1NxjzfW6";
 const RUBY_72: &str = "$2a$04$5beqVoPhBNlMyvlVZ8OHbeB4GZWaKK0SgRTidzdrrPHzfOQDa40Ma";
 const RUBY_UTF8_72: &str = "$2a$04$Vrb0uBPohuXYZQTOF1ITs.Fmytx476yJMULKurUjmbHBltR8VDH8S";
-/// 112 ASCII bytes: `"CommonShare-long-passphrase-".repeat(4)`, truncated by Ruby.
-const RUBY_LONG: &str = "$2a$04$V8yoEYY0hsC2hCB9asT02e4hSd4dER9XuQi7qpjnXLC2gSSYy8C4O";
+/// 112 ASCII bytes: `"Strongroomd-long-passphrase-".repeat(4)`, truncated by Ruby.
+const RUBY_LONG: &str = "$2a$04$2aBY.n0JrVpRb4hdjhWYXutMU2t6FHd7epQeTVo/fLaGOQJP40KcO";
 /// 77 bytes: `"a" * 71 + "é" + "tail"`, so byte 72 splits the two-byte char.
 const RUBY_SPLIT: &str = "$2a$04$xOvQMrDy7DXJ3Amz5rhcsucfJDJ8uturF9vaBEQtFtn5wlMMH.iRK";
 
 fn long_password() -> String {
-    "CommonShare-long-passphrase-".repeat(4)
+    "Strongroomd-long-passphrase-".repeat(4)
 }
 
 fn cheap_hash(password: &str) -> String {

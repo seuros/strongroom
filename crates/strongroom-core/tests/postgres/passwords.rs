@@ -86,7 +86,7 @@ async fn login_expiry_is_the_stored_database_value() {
     cleanup(&pool, &schema).await;
 }
 
-// Ruby bcrypt 3.1.22 fixture for "password123" at CommonShare's cost 12.
+// Ruby bcrypt 3.1.22 fixture for "password123" at bcrypt-ruby's default cost 12.
 const BCRYPT_12: &str = "$2a$12$Mg2O49VUk1L.atXltkEICezKP8MUfaZejcDid.N0g89FIjEez3p5O";
 
 #[tokio::test]

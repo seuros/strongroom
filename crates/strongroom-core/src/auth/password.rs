@@ -23,7 +23,7 @@ use crate::{AuthError, Error};
 static PASSWORD_WORKERS: Semaphore = Semaphore::const_new(4);
 const BCRYPT_MIN_COST: u32 = 4;
 /// Highest imported bcrypt cost this kernel verifies. Cost 12 is the
-/// `CommonShare` stored cost and the most expensive class a refusal can imitate
+/// bcrypt-ruby default cost and the most expensive class a refusal can imitate
 /// on every attempt; cost 16 is ~16x that work, so one imported row would turn
 /// every refusal into a denial-of-service primitive.
 const BCRYPT_MAX_COST: u32 = 12;
