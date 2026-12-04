@@ -15,11 +15,12 @@ if ! command -v upkg >/dev/null 2>&1; then
   RUNNER_TEMP='' INPUT_UPDATE=true sh /tmp/setup-upkg.sh
 fi
 
-# A C toolchain links the binaries and builds the few C build scripts; no libclang needed.
+# A C toolchain links the binaries and builds the few C build scripts; libclang
+# serves rama-dns, which binds the glibc resolver (res_nsearch) with bindgen.
 if [ -f /etc/alpine-release ]; then
-  upkg install build-base curl
+  upkg install build-base clang-dev curl
 else
-  upkg install build-essential curl
+  upkg install build-essential libclang-dev curl
 fi
 
 curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99

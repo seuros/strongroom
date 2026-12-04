@@ -171,6 +171,9 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.daemon_tag || github.sha }}
       - uses: seuros/setup-upkg@master
+      # Here as well as in the script: a dispatched rebuild of an older tag runs
+      # that tag's script. rama-dns needs libclang for its resolver bindings.
+      - run: upkg install libclang-dev
       - run: sh tools/build_native_gem.sh ${{ matrix.platform }}
       - name: Installs without Rust and runs both binaries
         run: |
