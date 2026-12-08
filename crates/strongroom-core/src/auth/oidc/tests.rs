@@ -180,6 +180,15 @@ fn rs256_accepts_a_genuine_signature_and_refuses_tampering() {
     );
     assert_matches!(check(&rs256, &keys, &swapped), Err(VerificationError::Signature));
 
+    // Only e = 65537: the same modulus with e = 3, or 65537 with a leading
+    // zero byte, is refused before any signature check.
+    for e in ["Aw", "AAEAAQ"] {
+        let mut small = jwk("RS256");
+        small["e"] = json!(e);
+        let small: Jwks = serde_json::from_value(json!({"keys":[small]})).expect("JWKS");
+        assert_matches!(check(&rs256, &small, &token(&good)), Err(VerificationError::Key), "{e}");
+    }
+
     // RS256 is refused when the provider only trusts ES256, and a key pinned
     // to another algorithm is never a candidate.
     assert_matches!(

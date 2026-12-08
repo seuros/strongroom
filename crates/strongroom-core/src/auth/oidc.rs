@@ -201,6 +201,11 @@ impl Jwk {
             OidcAlgorithm::RS256 if self.kty == "RSA" => {
                 let n = Self::component(self.n.as_deref())?;
                 let e = Self::component(self.e.as_deref())?;
+                // Issuers sign with e = 65537. A small exponent is the precondition
+                // of the PKCS#1 v1.5 forgery family; refuse it outright.
+                if e != [1, 0, 1] {
+                    return Err(VerificationError::Key);
+                }
                 signature::RsaPublicKeyComponents { n, e }.verify(
                     &signature::RSA_PKCS1_2048_8192_SHA256,
                     input,

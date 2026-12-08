@@ -49,6 +49,7 @@ pub async fn run(
                 sessions = swept.sessions,
                 tokens = swept.tokens,
                 events = swept.events,
+                mfa_locks = swept.mfa_locks,
                 retired_grants = swept.retired_grants,
                 retired_codes = swept.retired_codes,
                 codes = swept.codes,

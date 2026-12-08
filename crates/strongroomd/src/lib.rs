@@ -214,9 +214,9 @@ async fn prune(config: &Config, limit: u32) -> anyhow::Result<()> {
     pool.close().await;
     let swept = swept.context("pruning sessions and events")?;
     println!(
-        "expired {} sessions, deleted {} sessions, {} verification and recovery links and {} \
-         events (limit {limit} per class)",
-        swept.expired, swept.sessions, swept.tokens, swept.events
+        "expired {} sessions, deleted {} sessions, {} verification and recovery links, {} \
+         events and {} idle MFA lockouts (limit {limit} per class)",
+        swept.expired, swept.sessions, swept.tokens, swept.events, swept.mfa_locks
     );
     println!(
         "delegation: revoked {} grants and invalidated {} codes of retired clients; deleted {} \

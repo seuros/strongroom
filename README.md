@@ -200,7 +200,7 @@ on your PATH. The steps below use a throwaway password.
 
    ```sh
    strongroom-admin prune
-   # expired 0 sessions, deleted 0 sessions, 0 verification and recovery links and 0 events (limit 10000 per class)
+   # expired 0 sessions, deleted 0 sessions, 0 verification and recovery links, 0 events and 0 idle MFA lockouts (limit 10000 per class)
    # delegation: revoked 0 grants and invalidated 0 codes of retired clients; deleted 0 codes, 0 disconnect receipts, 0 grants, 0 personal tokens, 0 spent refresh tokens and 0 clients; 0 left for a later run
    ```
 

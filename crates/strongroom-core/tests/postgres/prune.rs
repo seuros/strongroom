@@ -169,3 +169,37 @@ async fn one_sweeper_holds_the_prune_lock_and_dropping_it_frees_the_lock() {
     assert_eq!(counts(&pool).await, (0, 0));
     cleanup(&pool, &schema).await;
 }
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn pruning_forgets_mfa_lockouts_only_after_a_day_idle() {
+    let (pool, schema) = seeded_database("prune_mfa").await;
+    let users: Vec<Uuid> =
+        sqlx::query_scalar("INSERT INTO users SELECT FROM generate_series(1, 2) RETURNING id")
+            .fetch_all(&pool)
+            .await
+            .expect("users");
+    // Idle 25 h past its window, idle 23 h (strikes not yet forgiven), and a
+    // lock still running.
+    sqlx::query(
+        "INSERT INTO mfa_login_locks (user_id, failures, expires_at, strikes) VALUES
+             ($1, 3, clock_timestamp() - interval '25 hours', 2),
+             ($2, 10, clock_timestamp() - interval '23 hours', 1),
+             ($3, 10, clock_timestamp() + interval '1 hour', 1)",
+    )
+    .bind(USER)
+    .bind(users[0])
+    .bind(users[1])
+    .execute(&pool)
+    .await
+    .expect("lockouts");
+    let swept = prune(&pool, RetentionConfig::default(), 100).await.expect("prune");
+    assert_eq!(swept.mfa_locks, 1);
+    let left: Vec<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM mfa_login_locks ORDER BY expires_at")
+            .fetch_all(&pool)
+            .await
+            .expect("remaining");
+    assert_eq!(left, users);
+    cleanup(&pool, &schema).await;
+}

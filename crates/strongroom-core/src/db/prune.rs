@@ -43,6 +43,9 @@ pub struct PruneReport {
     pub tokens: u64,
     /// Audit events deleted beyond the retention window.
     pub events: u64,
+    /// Second-factor lockouts idle for a day past their window: a new failure
+    /// would start from zero failures and zero strikes anyway.
+    pub mfa_locks: u64,
     /// Grants of retired clients revoked by the retirement sweep.
     pub retired_grants: u64,
     /// Pending codes of retired clients invalidated by the retirement sweep.
@@ -167,13 +170,25 @@ WITH due AS (
 )
 DELETE FROM events e USING due WHERE e.id = due.id";
 
+/// Matches the reset in `second_factor::FAILURE`: a row whose window ended a
+/// day ago restarts at one failure and no strikes, exactly like a fresh row.
+const DELETE_MFA_LOCKS_SQL: &str = "\
+WITH due AS (
+    SELECT user_id FROM mfa_login_locks
+    WHERE expires_at <= clock_timestamp() - interval '24 hours'
+    ORDER BY expires_at
+    LIMIT $1 FOR UPDATE SKIP LOCKED
+)
+DELETE FROM mfa_login_locks l USING due WHERE l.user_id = due.user_id";
+
 impl PruneReport {
-    const fn counts(self) -> [u64; 13] {
+    const fn counts(self) -> [u64; 14] {
         [
             self.expired,
             self.sessions,
             self.tokens,
             self.events,
+            self.mfa_locks,
             self.retired_grants,
             self.retired_codes,
             self.codes,
@@ -190,7 +205,7 @@ impl PruneReport {
     /// left behind: nothing more was due.
     #[must_use]
     pub fn drained(self, limit: u32) -> bool {
-        self.deferred == 0 && self.counts()[..12].iter().all(|&count| count < u64::from(limit))
+        self.deferred == 0 && self.counts()[..13].iter().all(|&count| count < u64::from(limit))
     }
 
     /// Whether the sweep did anything at all, or left anything behind.
@@ -206,6 +221,7 @@ impl std::ops::AddAssign for PruneReport {
         self.sessions += other.sessions;
         self.tokens += other.tokens;
         self.events += other.events;
+        self.mfa_locks += other.mfa_locks;
         self.retired_grants += other.retired_grants;
         self.retired_codes += other.retired_codes;
         self.codes += other.codes;
@@ -419,6 +435,7 @@ async fn sweep(
         sessions: swept(DELETE_SESSIONS_SQL, Some(retention.sessions_days.get().into())).await?,
         tokens: swept(DELETE_TOKENS_SQL, Some(retention.tokens_days.get().into())).await?,
         events: swept(DELETE_EVENTS_SQL, Some(retention.events_days.get().into())).await?,
+        mfa_locks: swept(DELETE_MFA_LOCKS_SQL, None).await?,
         retired_grants: retired.grants,
         retired_codes: retired.codes,
         deferred: retired.deferred,
