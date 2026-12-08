@@ -2,6 +2,6 @@
 
 module Strongroom
   module Rails
-    VERSION = "0.8.0" # x-release-please-version
+    VERSION = "0.9.0" # x-release-please-version
   end
 end

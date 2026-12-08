@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.9.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.8.0...strongroom-rails-v0.9.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **strongroom-rails:** finish_passkey_registration returns a Strongroom::PasskeyRegistration (credential_id, recovery_codes) instead of the raw response Hash, and the passkey begin methods return frozen Hashes.
+
+### Features
+
+* **strongroom-rails:** TOTP enrollment, passkey step-up and Rails helpers for MFA, OIDC and passkeys ([b61329e](https://github.com/seuros/strongroom/commit/b61329e2bd63e97b8b278e993b8a3375d9871e69))
+
+
+### Bug Fixes
+
+* **strongroom-rails:** accept any kernel event type in the feed; redact MfaRequired in JSON ([efdc223](https://github.com/seuros/strongroom/commit/efdc223bd09316804e23219f606ab898731e87de))
+* **strongroom-rails:** filter the MFA challenge from request logs; document the recovery-code rule ([4742e2b](https://github.com/seuros/strongroom/commit/4742e2b43498886859775d56a75bd1a4c87224f3))
+
 ## [0.8.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.7.0...strongroom-rails-v0.8.0) (2026-12-04)
 
 

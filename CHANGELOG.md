@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.11.0](https://github.com/seuros/strongroom/compare/v0.10.0...v0.11.0) (2026-12-08)
+
+
+### Features
+
+* **strongroomd:** strongroom-admin factors list, reset-mfa and revoke ([fbaf1ae](https://github.com/seuros/strongroom/commit/fbaf1ae78e1762ee1ea67b041806f32216a9599b))
+
+
+### Bug Fixes
+
+* **strongroom-core:** accept only e = 65537 on RS256 keys; prune MFA lockouts idle for a day ([3a903ea](https://github.com/seuros/strongroom/commit/3a903ea3d7a94f35b5013739e1a3df6a200bfb80))
+* **strongroom-core:** revoking a passkey ends the sessions it answered MFA for; cancel waiting challenges ([4ca46b2](https://github.com/seuros/strongroom/commit/4ca46b252cf706c2103827787cad366fe88d29fd))
+
 ## [0.10.0](https://github.com/seuros/strongroom/compare/v0.9.0...v0.10.0) (2026-12-04)
 
 
