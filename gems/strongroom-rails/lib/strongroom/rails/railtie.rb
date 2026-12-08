@@ -39,7 +39,7 @@ module Strongroom
       initializer "strongroom.filter_credentials" do |app|
         app.config.filter_parameters |= %i[password password_confirmation identity authorization cookie strongroom_token
           service_key verification_token recovery_token session_token access_token refresh_token code_verifier
-          client_secret id_token]
+          client_secret id_token challenge]
         # An authorization code arrives as `code`: filter exactly that name,
         # not every parameter containing it (postcode, country_code).
         app.config.filter_parameters |= [/\Acode\z/]

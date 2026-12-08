@@ -42,8 +42,8 @@ module Strongroom
     def inspect = "#<Strongroom::MfaEnrollment secret=[FILTERED] otpauth_uri=[FILTERED]>"
   end
 
-  # Recovery codes, returned once when the member's first second factor is
-  # enrolled (empty when another factor already holds a set). Each works once
+  # Recovery codes, returned once when a second factor is enrolled and the
+  # member holds no unused codes (empty otherwise). Each works once
   # in place of a TOTP code.
   class RecoveryCodes
     # Enumerable first: OneTimeSecret must sit above it in the ancestors, or
@@ -64,8 +64,7 @@ module Strongroom
   end
 
   # A registered passkey: its `credential_id` (pass it to `remove_passkey`)
-  # and the `recovery_codes` its registration issued, if it was the first
-  # second factor.
+  # and the `recovery_codes` its registration issued, if the member held none.
   class PasskeyRegistration
     include OneTimeSecret
     attr_reader :credential_id, :recovery_codes

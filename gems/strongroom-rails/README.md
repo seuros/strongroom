@@ -583,7 +583,7 @@ end
 
 def confirm_mfa # POST: a code from the authenticator activates it
   codes = strongroom_confirm_mfa(namespace: :users, code: params.require(:code))
-  render json: {recovery_codes: codes.to_a} # shown once; empty if a passkey already holds a set
+  render json: {recovery_codes: codes.to_a} # shown once; empty if unused codes already exist
 end
 
 def remove_mfa # POST, with a step-up proof (below)
@@ -690,8 +690,8 @@ end
 helpers relay them as plain JSON to the kernel, which verifies them (nothing
 is assigned to a model, so no `permit` is needed). `label` and `display_name`
 are at most 128 bytes, not blank, with no control characters. Registration
-returns recovery codes only when the passkey is the member's first second
-factor. Removing a passkey ends the sessions it opened and is refused when it
+returns recovery codes only when the member holds no unused ones. Removing a
+passkey ends the sessions it opened or completed MFA for, and is refused when it
 would leave no way to log in.
 
 ### Step-up proofs
