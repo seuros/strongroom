@@ -333,7 +333,7 @@ async fn redeem(
                 assertion,
             )
             .await?
-            .then_some("hwk")
+            .map(|id| Factor { amr: "hwk", credential: Some(id) })
         }
     };
     let Some(factor) = factor else {
@@ -399,16 +399,25 @@ const BURN: &str = "\
 UPDATE credentials SET state = 'Revoked', updated_at = clock_timestamp()
 WHERE user_id = $1 AND kind = 'recovery_code' AND state = 'Active' AND secret_hash = $2";
 
+/// The second factor that answered a challenge: its `amr` entry and, for TOTP
+/// and passkeys, the credential whose revocation ends the session.
+pub(in crate::auth) struct Factor {
+    pub(in crate::auth) amr: &'static str,
+    pub(in crate::auth) credential: Option<Uuid>,
+}
+
 pub(in crate::auth) async fn prove_code(
     tx: &mut Transaction<'_, Postgres>,
     user: Uuid,
     key: Option<&TotpKey>,
     code: &str,
-) -> Result<Option<&'static str>, Error> {
+) -> Result<Option<Factor>, Error> {
     if code.len() == 27 {
         let burned =
             sqlx::query(BURN).bind(user).bind(recovery_digest(code)).execute(&mut **tx).await?;
-        return Ok((burned.rows_affected() == 1).then_some("recovery"));
+        return Ok(
+            (burned.rows_affected() == 1).then_some(Factor { amr: "recovery", credential: None })
+        );
     }
     let current: Option<(Uuid, Vec<u8>, i64)> =
         sqlx::query_as(FACTOR).bind(user).fetch_optional(&mut **tx).await?;
@@ -419,7 +428,7 @@ pub(in crate::auth) async fn prove_code(
     let seed = key.open(id, user, &encrypted).map_err(|_| Error::MfaSecretUnreadable)?;
     let Some(step) = matching_step(&seed, now, code) else { return Ok(None) };
     let updated = sqlx::query(ADVANCE).bind(id).bind(step).execute(&mut **tx).await?;
-    Ok((updated.rows_affected() == 1).then_some("otp"))
+    Ok((updated.rows_affected() == 1).then_some(Factor { amr: "otp", credential: Some(id) }))
 }
 
 async fn finish(
@@ -427,7 +436,7 @@ async fn finish(
     challenge: &Challenge,
     ttl: SessionTtl,
     identity_verified: bool,
-    factor: &str,
+    factor: Factor,
 ) -> Result<LoginResult, Error> {
     let consumed = sqlx::query(
         "UPDATE tokens SET state = 'Consumed', consumed_at = clock_timestamp(),
@@ -440,7 +449,7 @@ async fn finish(
     if consumed.rows_affected() != 1 {
         return Err(AuthError::InvalidCredentials.into());
     }
-    log(tx, challenge.id, if factor == "recovery" { "MfaRecoveryUsed" } else { "MfaVerified" })
+    log(tx, challenge.id, if factor.amr == "recovery" { "MfaRecoveryUsed" } else { "MfaVerified" })
         .await?;
     sqlx::query(CLEARED).bind(challenge.user_id).execute(&mut **tx).await?;
     let token = SessionToken::generate().map_err(|_| Error::SessionTokenGeneration)?;
@@ -453,9 +462,16 @@ async fn finish(
         .bind(&token.digest().as_bytes()[..])
         .bind(challenge.credential_id)
         .bind(challenge.identity_id)
-        .bind([if challenge.kind == "oidc" { "fed" } else { "pwd" }, factor])
+        .bind([if challenge.kind == "oidc" { "fed" } else { "pwd" }, factor.amr])
         .fetch_one(&mut **tx)
         .await?;
+    if let Some(credential) = factor.credential {
+        sqlx::query("UPDATE sessions SET factor_credential_id = $2 WHERE id = $1")
+            .bind(session_id)
+            .bind(credential)
+            .execute(&mut **tx)
+            .await?;
+    }
     Ok(LoginResult {
         session_id,
         user_id: challenge.user_id,

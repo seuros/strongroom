@@ -80,7 +80,7 @@ pub(in crate::auth) async fn prove_factor(
     parent: Uuid,
     ceremony: &str,
     assertion: &Value,
-) -> Result<bool, Error> {
+) -> Result<Option<Uuid>, Error> {
     prove_bound(tx, scope, rp, user, parent, ceremony, assertion, false).await
 }
 
@@ -94,8 +94,8 @@ pub(in crate::auth) async fn prove_bound(
     ceremony: &str,
     assertion: &Value,
     step_up: bool,
-) -> Result<bool, Error> {
-    let Ok(token) = ceremony.parse::<SessionToken>() else { return Ok(false) };
+) -> Result<Option<Uuid>, Error> {
+    let Ok(token) = ceremony.parse::<SessionToken>() else { return Ok(None) };
     let state: Option<String> = sqlx::query_scalar(
         "WITH prior AS MATERIALIZED (
             SELECT id, ceremony_state FROM tokens WHERE token_digest = $1
@@ -113,20 +113,20 @@ pub(in crate::auth) async fn prove_bound(
     .bind(step_up)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some(state) = state else { return Ok(false) };
+    let Some(state) = state else { return Ok(None) };
     let Ok(assertion) = serde_json::from_value::<PublicKeyCredential>(assertion.clone()) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(binding) = binding(tx, scope, user, assertion.get_credential_id(), false).await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let id = binding.id;
     let state = serde_json::from_str(&state).map_err(|_| refused())?;
     let outcome = rp.finish_passkey_authentication(&assertion, &state);
     if !accept(tx, scope, user, binding, outcome).await? {
-        return Ok(false);
+        return Ok(None);
     }
     event(tx, scope, user, id, "PasskeyUsedAsFactor").await?;
-    Ok(true)
+    Ok(Some(id))
 }

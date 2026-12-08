@@ -14,6 +14,7 @@ use jiff::Timestamp;
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use super::revocation::{Actor, end_credential};
 use super::session::SessionScope;
 use crate::machines::credential::CredentialState;
 
@@ -342,9 +343,9 @@ WHERE c.id = $1 AND c.user_id = $2 AND i.user_id = $2 AND i.org_id = $3
   AND ((c.kind = 'webauthn' AND i.kind = 'webauthn') OR (c.kind = 'federated' AND i.kind = 'oidc'))";
 
 /// `passkey::remove` and `oidc::unlink` in one statement, without their
-/// last-login guard: `has_other_login` is only reported. Sessions issued by
-/// the credential end; a federated identity is disabled and its value
-/// replaced, releasing the subject; recovery codes go with the last second
+/// last-login guard: `has_other_login` is only reported. Sessions and
+/// challenges end afterwards in `end_credential`; a federated identity is
+/// disabled and its value replaced, releasing the subject; recovery codes go with the last second
 /// factor, as when a member removes their last passkey.
 const REVOKE: &str = "\
 WITH target AS MATERIALIZED (
@@ -363,15 +364,6 @@ WITH target AS MATERIALIZED (
     UPDATE identities i SET state = 'Disabled', value = 'unlinked:' || i.id::text,
         updated_at = clock_timestamp()
     FROM revoked r WHERE i.id = r.identity_id AND r.kind = 'federated'
-), ended AS (
-    UPDATE sessions s SET state = 'Revoked', updated_at = clock_timestamp()
-    FROM revoked r WHERE s.credential_id = r.id AND s.state IN ('Issued', 'Rotated')
-    RETURNING s.id, s.org_id, s.app_id, s.user_id, s.identity_id
-), session_events AS (
-    INSERT INTO events (org_id, app_id, actor_type, subject_type, subject_id, event_type, at,
-                        user_id, identity_id, meta)
-    SELECT org_id, app_id, 'operator', 'session', id, 'Revoke', clock_timestamp(),
-           user_id, identity_id, '{\"reason\":\"operator\"}'::jsonb FROM ended
 ), recovery AS (
     UPDATE credentials SET state = 'Revoked', updated_at = clock_timestamp()
     WHERE user_id = $2 AND kind = 'recovery_code' AND state = 'Active'
@@ -379,23 +371,20 @@ WITH target AS MATERIALIZED (
       AND NOT EXISTS (SELECT 1 FROM credentials WHERE user_id = $2 AND id <> $1
                       AND state = 'Active' AND kind IN ('totp', 'webauthn'))
     RETURNING id
-), logged AS (
-    INSERT INTO events (org_id, app_id, actor_type, subject_type, subject_id, event_type, at,
-                        user_id, identity_id, meta)
-    SELECT $3, $4, 'operator',
-           CASE r.kind WHEN 'webauthn' THEN 'credential' ELSE 'identity' END,
-           CASE r.kind WHEN 'webauthn' THEN r.id ELSE r.identity_id END,
-           CASE r.kind WHEN 'webauthn' THEN 'PasskeyRemoved' ELSE 'OidcUnlinked' END,
-           clock_timestamp(), $2, r.identity_id,
-           jsonb_build_object('credential_id', r.id, 'sessions', (SELECT count(*) FROM ended),
-                              'last_login', NOT t.other_login, 'reason', 'operator')
-    FROM revoked r CROSS JOIN target t
 )
-SELECT r.identity_id, r.kind, t.label, t.issuer, t.other_login,
-       (SELECT count(*) FROM ended), (SELECT count(*) FROM recovery)
+SELECT r.identity_id, r.kind, t.label, t.issuer, t.other_login, (SELECT count(*) FROM recovery)
 FROM revoked r CROSS JOIN target t";
 
-type RevokeRow = (Uuid, String, Option<String>, Option<String>, bool, i64, i64);
+const REVOKED: &str = "\
+INSERT INTO events (org_id, app_id, actor_type, subject_type, subject_id, event_type, at,
+                    user_id, identity_id, meta)
+VALUES ($1, $2, 'operator', CASE WHEN $3 THEN 'credential' ELSE 'identity' END,
+        CASE WHEN $3 THEN $5 ELSE $6 END,
+        CASE WHEN $3 THEN 'PasskeyRemoved' ELSE 'OidcUnlinked' END, clock_timestamp(), $4, $6,
+        jsonb_build_object('credential_id', $5::uuid, 'sessions', $7::bigint,
+                           'last_login', NOT $8, 'reason', 'operator'))";
+
+type RevokeRow = (Uuid, String, Option<String>, Option<String>, bool, i64);
 
 /// Revokes one passkey or federated credential of the member, even their last
 /// primary login (an operator decision, reported as `last_login`).
@@ -424,14 +413,25 @@ pub async fn revoke_credential(
     if state != CredentialState::Active {
         return Err(AdminFactorError::AlreadyRevoked(credential));
     }
-    let (identity_id, kind, label, issuer, other_login, sessions, recovery_codes): RevokeRow =
+    let (identity_id, kind, label, issuer, other_login, recovery_codes): RevokeRow =
         sqlx::query_as(REVOKE)
             .bind(credential)
             .bind(user)
             .bind(scope.org_id)
-            .bind(scope.app_id)
             .fetch_one(&mut *tx)
             .await?;
+    let sessions = end_credential(&mut tx, user, credential, Actor::Operator).await?;
+    sqlx::query(REVOKED)
+        .bind(scope.org_id)
+        .bind(scope.app_id)
+        .bind(kind == "webauthn")
+        .bind(user)
+        .bind(credential)
+        .bind(identity_id)
+        .bind(sessions)
+        .bind(other_login)
+        .execute(&mut *tx)
+        .await?;
     finish(tx, commit).await?;
     let login = if kind == "webauthn" {
         RevokedLogin::Passkey { label: label.unwrap_or_default() }

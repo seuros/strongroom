@@ -289,6 +289,7 @@ pub(in crate::auth) async fn lock_member(
                 true,
             )
             .await?
+            .is_some()
         } else if let Some(code) = proof.code {
             second_factor::prove_code(&mut tx, user, proof.key, code).await?.is_some()
         } else {
@@ -404,15 +405,6 @@ WITH revoked AS (
     UPDATE identities i SET state = 'Disabled', value = 'unlinked:' || i.id::text,
         updated_at = clock_timestamp()
     FROM revoked r WHERE i.id = r.identity_id
-), ended AS (
-    UPDATE sessions s SET state = 'Revoked', updated_at = clock_timestamp()
-    FROM revoked r WHERE s.credential_id = r.credential_id AND s.state IN ('Issued', 'Rotated')
-    RETURNING s.id, s.org_id, s.app_id, s.user_id, s.identity_id
-), logged AS (
-    INSERT INTO events (org_id, app_id, actor_type, actor_id, subject_type, subject_id,
-                        event_type, at, user_id, identity_id)
-    SELECT org_id, app_id, 'user', user_id, 'session', id, 'Revoke',
-           clock_timestamp(), user_id, identity_id FROM ended
 )
 SELECT * FROM revoked";
 
@@ -429,13 +421,20 @@ pub async fn unlink(
     proof: StepUp<'_>,
 ) -> Result<(), Error> {
     let (mut tx, user) = lock_member(pool, scope, token, proof).await?;
-    let binding = sqlx::query_as(UNLINK)
+    let binding: Binding = sqlx::query_as(UNLINK)
         .bind(identity)
         .bind(scope.org_id)
         .bind(user)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(AuthError::InvalidCredentials)?;
+    crate::auth::revocation::end_credential(
+        &mut tx,
+        user,
+        binding.credential_id,
+        crate::auth::revocation::Actor::Member,
+    )
+    .await?;
     audit(&mut tx, scope, &binding, "OidcUnlinked").await?;
     tx.commit().await?;
     Ok(())

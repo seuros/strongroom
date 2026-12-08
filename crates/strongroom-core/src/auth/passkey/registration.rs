@@ -174,7 +174,7 @@ pub async fn finish_registration(
     };
     event(&mut tx, scope, user, id, "PasskeyRegistered").await?;
     let recovery =
-        crate::auth::mfa::first_recovery_set(&mut tx, user, id).await.map_err(|err| match err {
+        crate::auth::mfa::first_recovery_set(&mut tx, user).await.map_err(|err| match err {
             crate::auth::mfa::EnrollmentError::Db(error) => Error::from(error),
             _ => Error::SessionTokenGeneration,
         })?;

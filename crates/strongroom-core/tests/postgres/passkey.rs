@@ -862,6 +862,13 @@ async fn passkey_second_factor_completes_password_logins_of_its_member_only() {
     let (password_credential, _) = seeded_binding(&pool).await;
     let (amr, credential, _) = session_row(&pool, login.session_id).await;
     assert_eq!((amr, credential), (vec!["pwd".to_owned(), "hwk".to_owned()], password_credential));
+    let factor: Option<Uuid> =
+        sqlx::query_scalar("SELECT factor_credential_id FROM sessions WHERE id = $1")
+            .bind(login.session_id)
+            .fetch_one(&pool)
+            .await
+            .expect("factor credential");
+    assert_eq!(factor, Some(key.id), "revoking the passkey must find this session");
     assert_eq!(event_count(&pool, "PasskeyUsedAsFactor").await, 1);
     // The redeemed challenge and its ceremony are spent.
     refused(redeem(&pool, &challenge, &begun.ceremony, &assertion).await);

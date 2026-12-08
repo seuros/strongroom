@@ -16,6 +16,7 @@ pub mod provision;
 pub mod recovery;
 pub mod registration;
 pub mod replacement;
+mod revocation;
 mod secret;
 pub mod service_key;
 pub mod session;

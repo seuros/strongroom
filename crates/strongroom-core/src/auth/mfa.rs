@@ -184,25 +184,26 @@ pub async fn confirm(
         .bind(member.identity_id)
         .fetch_one(&mut *tx)
         .await?;
-    let codes = first_recovery_set(&mut tx, member.user_id, id).await?;
+    let codes = first_recovery_set(&mut tx, member.user_id).await?;
     tx.commit().await?;
     Ok(codes)
 }
 
+/// Issues recovery codes with a newly enrolled factor unless the member
+/// already holds unused ones. An operator reset burns the codes but may leave
+/// a passkey, so the next enrollment must not assume an existing set.
 pub(super) async fn first_recovery_set(
     tx: &mut Transaction<'_, Postgres>,
     user: Uuid,
-    enrolled: Uuid,
 ) -> Result<RecoveryCodes, EnrollmentError> {
-    let other: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM credentials WHERE user_id = $1 AND id <> $2
-         AND kind IN ('totp','webauthn') AND state = 'Active')",
+    let held: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM credentials WHERE user_id = $1
+         AND kind = 'recovery_code' AND state = 'Active')",
     )
     .bind(user)
-    .bind(enrolled)
     .fetch_one(&mut **tx)
     .await?;
-    if other {
+    if held {
         return Ok(RecoveryCodes(Vec::new()));
     }
     let codes = (0..10)

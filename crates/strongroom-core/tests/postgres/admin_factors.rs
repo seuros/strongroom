@@ -340,12 +340,19 @@ async fn issue_session_before_reset(pool: &PgPool) -> SessionToken {
 #[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
 async fn reset_mfa_burns_recovery_codes_but_leaves_passkeys_to_answer_the_prompt() {
     let (pool, schema) = seeded_database("adminresetkey").await;
+    let member = issue(&pool).await;
     enroll_totp(&pool, USER).await;
     let (_, passkey) = add_passkey(&pool, USER, ORG, "laptop").await;
     let reset = reset_mfa(&pool, SCOPE, USER, true).await.expect("reset");
     assert_eq!((reset.recovery_codes, reset.remaining_passkeys), (10, 1));
     assert_eq!(state_of(&pool, passkey).await, CredentialState::Active);
     assert!(mfa_required(&pool).await, "the passkey is still a second factor");
+    // The reset burned the codes the passkey had: the next enrollment must
+    // hand out a fresh set rather than assume one exists.
+    let key = TotpKey::new(&[7; 32]).expect("key");
+    let (_, _, codes) = super::oidc::enroll_through_api(&pool, &member.token, &key).await;
+    assert_eq!(codes.len(), 10);
+    assert_eq!(active_recovery_codes(&pool).await, 10);
     cleanup(&pool, &schema).await;
 }
 
@@ -403,6 +410,100 @@ async fn revoking_a_passkey_ends_its_sessions_and_retires_the_last_factors_codes
     cleanup(&pool, &schema).await;
 }
 
+const ROTATE: &str = "SELECT outcome FROM rotate_session($1, $2, 3600, 7200, 0, 0)";
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn revoking_a_passkey_ends_the_sessions_it_answered_mfa_for_even_mid_rotation() {
+    let (pool, schema) = seeded_database("adminfactor").await;
+    let (password, identity) = seeded_binding(&pool).await;
+    let bystander = issue(&pool).await;
+    let (_, passkey) = add_passkey(&pool, USER, ORG, "laptop").await;
+    // A password login whose second factor was the passkey.
+    let first = SessionToken::generate().expect("token");
+    sqlx::query(
+        "INSERT INTO sessions (user_id, org_id, app_id, state, token_digest, credential_id,
+                               identity_id, amr, factor_credential_id, expires_at)
+         VALUES ($1, $2, $3, 'Issued', $4, $5, $6, ARRAY['pwd', 'hwk'], $7,
+                 clock_timestamp() + interval '1 hour')",
+    )
+    .bind(USER)
+    .bind(ORG)
+    .bind(APP)
+    .bind(&first.digest().as_bytes()[..])
+    .bind(password)
+    .bind(identity)
+    .bind(passkey)
+    .execute(&pool)
+    .await
+    .expect("password-and-passkey session");
+    // Rotation hands the factor on to the successor.
+    let second = SessionToken::generate().expect("token");
+    let outcome: String = sqlx::query_scalar(ROTATE)
+        .bind(&first.digest().as_bytes()[..])
+        .bind(&second.digest().as_bytes()[..])
+        .fetch_one(&pool)
+        .await
+        .expect("rotate");
+    assert_eq!(outcome, "rotated");
+    let inherited: Option<Uuid> =
+        sqlx::query_scalar("SELECT factor_credential_id FROM sessions WHERE token_digest = $1")
+            .bind(&second.digest().as_bytes()[..])
+            .fetch_one(&pool)
+            .await
+            .expect("successor");
+    assert_eq!(inherited, Some(passkey));
+
+    // A rotation in flight when the operator revokes: its successor must end
+    // too. The successor's foreign key share-locks the user row, which the
+    // revocation locks for update, so the revocation waits for the commit.
+    let mut held = pool.begin().await.expect("rotation transaction");
+    let third = SessionToken::generate().expect("token");
+    let outcome: String = sqlx::query_scalar(ROTATE)
+        .bind(&second.digest().as_bytes()[..])
+        .bind(&third.digest().as_bytes()[..])
+        .fetch_one(&mut *held)
+        .await
+        .expect("held rotation");
+    assert_eq!(outcome, "rotated");
+    let revoking = tokio::spawn({
+        let pool = pool.clone();
+        async move { revoke_credential(&pool, SCOPE, USER, passkey, true).await }
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                            WHERE application_name = $1 AND wait_event_type = 'Lock')",
+        )
+        .bind(schema.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("lock waits");
+        if waiting {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the revocation never waited");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    held.commit().await.expect("commit rotation");
+    let revoked = revoking.await.expect("join").expect("revoke");
+    assert_eq!(revoked.sessions, 3, "both predecessors and the late successor");
+    for token in [&first, &second, &third] {
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM sessions WHERE token_digest = $1")
+                .bind(&token.digest().as_bytes()[..])
+                .fetch_one(&pool)
+                .await
+                .expect("session");
+        assert_eq!(state, "Revoked");
+    }
+    assert!(load_session(&pool, &third).await.is_err());
+    assert_eq!(events_of(&pool, "Revoke").await.len(), 3, "one event per session");
+    load_session(&pool, &bystander.token).await.expect("a password-only session stays");
+    cleanup(&pool, &schema).await;
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
 async fn revoking_an_oidc_link_ends_its_sessions_and_releases_the_subject() {
@@ -420,6 +521,23 @@ async fn revoking_an_oidc_link_ends_its_sessions_and_releases_the_subject() {
     .fetch_one(&pool)
     .await
     .expect("federated credential");
+    // A federated login waiting for its second factor.
+    let challenge: Uuid = sqlx::query_scalar(
+        "INSERT INTO tokens (user_id, org_id, app_id, identity_id, mfa_credential_id, kind,
+                             state, token_digest, expires_at)
+         VALUES ($1, $2, $3, $4, $5, 'mfa_challenge', 'Issued',
+                 uuid_send(uuidv7()) || uuid_send(uuidv7()),
+                 clock_timestamp() + interval '5 minutes')
+         RETURNING id",
+    )
+    .bind(USER)
+    .bind(ORG)
+    .bind(APP)
+    .bind(identity)
+    .bind(credential)
+    .fetch_one(&pool)
+    .await
+    .expect("pending challenge");
 
     let before = footprint(&pool).await;
     let preview = revoke_credential(&pool, SCOPE, USER, credential, false).await.expect("preview");
@@ -429,6 +547,12 @@ async fn revoking_an_oidc_link_ends_its_sessions_and_releases_the_subject() {
 
     revoke_credential(&pool, SCOPE, USER, credential, true).await.expect("apply");
     assert!(load_session(&pool, &federated.token).await.is_err(), "its session ended");
+    let challenge_state: String = sqlx::query_scalar("SELECT state FROM tokens WHERE id = $1")
+        .bind(challenge)
+        .fetch_one(&pool)
+        .await
+        .expect("challenge");
+    assert_eq!(challenge_state, "Revoked", "its waiting login is cancelled");
     load_session(&pool, &password.token).await.expect("password session stays");
     let (state, value): (String, String) =
         sqlx::query_as("SELECT state, value FROM identities WHERE id = $1")

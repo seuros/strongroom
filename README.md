@@ -1591,11 +1591,13 @@ Discoverable primary login requires user verification and issues `amr = {hwk}`;
 it does not ask for TOTP afterward. A passkey used after password or OIDC
 yields `{pwd,hwk}` or `{fed,hwk}`. Failed second-factor assertions spend the
 same MFA budget as bad codes. Registration returns `credential_id` and
-`recovery_codes`; only enrollment of the first second factor supplies codes.
+`recovery_codes`; enrolling a second factor supplies codes only when the user
+holds no unused ones.
 Recovery codes can still be submitted to `/auth/mfa`. Removing the last
 second factor retires its recovery set. Removing a passkey cannot leave the
-user without a usable primary credential, and revokes sessions whose primary
-credential was that passkey.
+user without a usable primary credential, and revokes the sessions the passkey
+opened or answered the second-factor prompt for, and the login challenges it
+started.
 
 ## Operator factor recovery
 
@@ -1627,9 +1629,11 @@ strongroom-admin factors revoke --namespace users --user 0193... --credential 01
   event. Sessions are kept, as with the member's own `/mfa/remove`. Passkeys
   are left alone and still answer the second-factor prompt; the output says
   how many remain. TOTP and recovery codes belong to the user, not to an org.
+  The next TOTP or passkey enrollment issues a fresh recovery set.
 - `revoke` revokes one passkey or federated credential, with the effects of the
-  member's own removal or unlink: sessions it issued end (`Revoke` events,
-  `"reason": "operator"`), a federated identity is tombstoned so the provider
+  member's own removal or unlink: sessions it issued or answered the second
+  factor for end (`Revoke` events, `"reason": "operator"`), login challenges it
+  started are revoked, a federated identity is tombstoned so the provider
   account can be linked again, and removing the last second factor retires its
   recovery codes. It writes `PasskeyRemoved` or `OidcUnlinked` with
   `last_login` in `meta`.
