@@ -50,6 +50,8 @@ throttle-machines = "0.5.0"
 tokio = "1.54.1"
 webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation", "conditional-ui"] }
 webauthn-authenticator-rs = { version = "0.6.2", default-features = false, features = ["softpasskey", "softtoken"] }
+# Test-only RSA key generation (ring verifies RS256 but cannot generate RSA keys).
+rsa = "0.10.0"
 toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

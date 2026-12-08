@@ -3902,6 +3902,7 @@ dependencies = [
  "jiff 0.2.46",
  "jiff-sqlx",
  "ring",
+ "rsa",
  "serde",
  "serde_json",
  "sha2",

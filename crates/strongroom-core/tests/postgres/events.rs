@@ -32,6 +32,18 @@ async fn settled(pool: &PgPool, after: Option<EventCursor>, count: usize) -> Eve
     }
 }
 
+/// Reads `scope`'s feed until it shows an event of `kind`, for the same reason.
+pub async fn settled_until(pool: &PgPool, scope: SessionScope, kind: &str) -> EventPage {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let page = list_events(pool, scope, None, EventLimit::DEFAULT).await.expect("feed page");
+        if page.events.iter().any(|event| event.event_type == kind) || Instant::now() > deadline {
+            return page;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn insert_event(executor: impl sqlx::PgExecutor<'_>, kind: &str) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO events (org_id, app_id, actor_type, subject_type, event_type, user_id)

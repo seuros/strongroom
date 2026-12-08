@@ -126,7 +126,8 @@ async fn create_introspect_renew_and_rotate_to_a_new_id() {
     );
 
     // The scoped feed delivers the rotation's old-ID revoke to the token's app.
-    let page = list_events(&pool, scope(0), None, EventLimit::DEFAULT).await.expect("feed");
+    // The rotation's own event is its last: once it shows, all four have.
+    let page = super::events::settled_until(&pool, scope(0), "PersonalTokenRotate").await;
     let revoke = page
         .events
         .iter()

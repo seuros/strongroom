@@ -104,9 +104,12 @@ fn es256_requires_signature_and_oidc_claims() {
     }
 }
 
-/// A 2048-bit RSA key generated locally with `openssl genpkey` for this test
-/// only (ring verifies RS256 but cannot generate RSA keys).
-const RS256_TEST_KEY: &[u8] = include_bytes!("testdata/rs256_test_key.pk8");
+/// A fresh RSA key for each run; ring verifies RS256 but cannot generate keys.
+fn rs256_test_key() -> signature::RsaKeyPair {
+    use rsa::{Generate as _, PrivateKey, pkcs8::EncodePrivateKey as _};
+    let der = PrivateKey::generate().to_pkcs8_der().expect("PKCS#8 RSA key");
+    signature::RsaKeyPair::from_pkcs8(der.as_bytes()).expect("RSA test key")
+}
 
 fn segment(value: &Value) -> String {
     Base64UrlUnpadded::encode_string(value.to_string().as_bytes())
@@ -115,7 +118,7 @@ fn segment(value: &Value) -> String {
 #[test]
 fn rs256_accepts_a_genuine_signature_and_refuses_tampering() {
     let rng = SystemRandom::new();
-    let key = signature::RsaKeyPair::from_pkcs8(RS256_TEST_KEY).expect("RSA test key");
+    let key = rs256_test_key();
     let public = signature::RsaPublicKeyComponents::<Vec<u8>>::from(key.public());
     let jwk = |alg: &str| {
         json!({

@@ -203,6 +203,9 @@ async fn database(label: &str) -> (PgPool, SchemaName) {
         std::env::var("STRONGROOM_TEST_DATABASE_URL").expect("STRONGROOM_TEST_DATABASE_URL is set");
     let nonce = Timestamp::now().as_nanosecond();
     let schema = SchemaName::new(format!("strongroom_it_{label}_{nonce}")).expect("schema name");
+    // Tag the connections, so a test can tell its own backends from its neighbours'.
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{separator}application_name={schema}");
     let config = DatabaseConfig::new(url, schema.clone(), 4);
     let pool = pool::connect(&config).await.expect("connect");
     (pool, schema)
