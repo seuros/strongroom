@@ -1,3 +1,7 @@
 [tools]
 rust = { version = "1.99", components = "clippy,rustfmt" }
 ruby = "4.0"
+
+[tasks."gem:linux"]
+description = "Build and smoke-test the Linux platform gem in the release image (default aarch64-linux-gnu)"
+run = "sh tools/linux_gem.sh"
