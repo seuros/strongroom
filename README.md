@@ -26,8 +26,8 @@ It is:
   grants and personal access tokens of an application that serves OAuth 2.1
   (for MCP connectors, say);
 - `strongroom-admin`, a local operator CLI for schema migrations, retention, importing
-  pre-hashed accounts, replacing their password hashes and managing delegated-grant
-  clients;
+  pre-hashed accounts, replacing their password hashes, managing delegated-grant
+  clients and [recovering members who lost a second factor](#operator-factor-recovery);
 - `strongroom`, the light Rust SDK (no database driver, no password hashing):
   the rules Strongroom and an application's OAuth adapter share, a typed
   service-API client, a framework-neutral OAuth 2.1 adapter, offline
@@ -59,8 +59,8 @@ It is not:
   own, `server.service_listen`, authenticated by per-namespace service keys; see
   [Registration](#registration) and [Password recovery](#password-recovery).
 - **`strongroom-admin`** runs one operator command against the configured database
-  and exits: `migrate`, `provision`, `replace-password` or `prune`. It never opens a
-  listener.
+  and exits: `migrate`, `provision`, `replace-password`, `prune`,
+  `delegation-client` or `factors`. It never opens a listener.
 - **PostgreSQL 18+** holds all state in one configured schema. `strongroomd` refuses
   to start unless the schema is exactly at the version it serves;
   `strongroom-admin migrate` creates or upgrades it (`strongroomd --migrate` does the
@@ -1596,6 +1596,51 @@ Recovery codes can still be submitted to `/auth/mfa`. Removing the last
 second factor retires its recovery set. Removing a passkey cannot leave the
 user without a usable primary credential, and revokes sessions whose primary
 credential was that passkey.
+
+## Operator factor recovery
+
+`strongroom-admin factors` recovers a member who lost a second factor or a
+login. Each command takes `--namespace NAME --user UUID`; a user without an
+account in the namespace's org, or a credential outside it, is refused. Writes
+preview and roll back unless `--apply` is given.
+
+```sh
+strongroom-admin factors list --namespace users --user 0193...
+# user_id=0193... namespace=users
+# totp: active credential_id=0193... created=2026-12-08T13:22:54Z
+# recovery_codes: 7 unused
+# mfa_lock: locked until 2026-12-08T13:27:54Z
+# password: active
+# passkeys: 1
+#   credential_id=0193... state=active label="YubiKey 5C" created=... last_used=... discoverable=yes
+# oidc_links: 1
+#   identity_id=0193... credential_id=0193... issuer="https://accounts.google.com" created=...
+strongroom-admin factors reset-mfa --namespace users --user 0193... --apply
+strongroom-admin factors revoke --namespace users --user 0193... --credential 0193... --apply
+```
+
+- `list` reads. It never prints a seed, a recovery-code digest or an OIDC
+  subject: only the issuer half of a link. Labels are quoted as stored.
+- `reset-mfa` is the lost-phone case. It revokes the active or pending TOTP
+  credential and every unused recovery code, invalidates login challenges
+  waiting for a code and clears the second-factor lock, with one `MfaReset`
+  event. Sessions are kept, as with the member's own `/mfa/remove`. Passkeys
+  are left alone and still answer the second-factor prompt; the output says
+  how many remain. TOTP and recovery codes belong to the user, not to an org.
+- `revoke` revokes one passkey or federated credential, with the effects of the
+  member's own removal or unlink: sessions it issued end (`Revoke` events,
+  `"reason": "operator"`), a federated identity is tombstoned so the provider
+  account can be linked again, and removing the last second factor retires its
+  recovery codes. It writes `PasskeyRemoved` or `OidcUnlinked` with
+  `last_login` in `meta`.
+- Unlike the member path, `revoke` may remove the user's last primary login.
+  The output then warns that they cannot sign in. A recovery link cannot help
+  such a user: it needs a verified email identity with an active password,
+  which would have counted as a remaining login. With OIDC signup allowed, the
+  provider account signs up as a new, separate user.
+
+Every event has actor `operator` and appears in the event feed. Refusals exit
+non-zero with a message on stderr and nothing on stdout.
 
 ## Not implemented
 

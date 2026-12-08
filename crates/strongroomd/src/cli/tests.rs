@@ -127,6 +127,69 @@ fn admin_commands_are_explicit() {
 }
 
 #[test]
+fn factors_commands_name_a_namespace_and_user_and_preview_by_default() {
+    let parse = |argv: &[&str]| {
+        let words = harness::argv(argv.iter().copied());
+        harness::parse(Admin::spec(), &words.words(), Admin::parse_from)
+    };
+    let member = ["--namespace", "users", "--user", "0190-u"];
+    let with = |head: &[&'static str], tail: &[&'static str]| -> Vec<&'static str> {
+        head.iter().chain(&member).chain(tail).copied().collect()
+    };
+    assert_matches!(
+        parse(&with(&["factors", "list"], &[])).expect("list").command,
+        AdminCommand::Factors(Factors {
+            command: FactorsCommand::List(FactorsList { namespace, user })
+        }) if namespace == "users" && user == "0190-u"
+    );
+    assert_matches!(
+        parse(&with(&["factors", "reset-mfa"], &[])).expect("reset preview").command,
+        AdminCommand::Factors(Factors {
+            command: FactorsCommand::ResetMfa(FactorsResetMfa { apply: false, .. })
+        })
+    );
+    assert_matches!(
+        parse(&with(&["--config", "c.toml", "factors", "reset-mfa", "--apply"], &[]))
+            .expect("reset apply")
+            .command,
+        AdminCommand::Factors(Factors {
+            command: FactorsCommand::ResetMfa(FactorsResetMfa { apply: true, .. })
+        })
+    );
+    assert_matches!(
+        parse(&with(&["factors", "revoke"], &["--credential", "0190-c"]))
+            .expect("revoke preview")
+            .command,
+        AdminCommand::Factors(Factors {
+            command: FactorsCommand::Revoke(FactorsRevoke { credential, apply: false, .. })
+        }) if credential == "0190-c"
+    );
+    assert_matches!(
+        parse(&with(&["factors", "revoke"], &["--credential", "0190-c", "--apply"]))
+            .expect("revoke apply")
+            .command,
+        AdminCommand::Factors(Factors {
+            command: FactorsCommand::Revoke(FactorsRevoke { apply: true, .. })
+        })
+    );
+    for argv in [
+        &["factors"][..],
+        &["factors", "list", "--namespace", "users"],
+        &["factors", "list", "--user", "0190-u"],
+        &["factors", "list", "--namespace", "users", "--user", "0190-u", "--apply"],
+        &["factors", "list", "--namespace", "users", "--user", "a", "--user", "b"],
+        &["factors", "reset-mfa", "--namespace", "users"],
+        &["factors", "reset-mfa", "--namespace", "users", "--user", "u", "--apply", "--apply"],
+        &["factors", "reset_mfa", "--namespace", "users", "--user", "u"],
+        &["factors", "revoke", "--namespace", "users", "--user", "u"],
+        &["factors", "revoke", "--namespace", "users", "--user", "u", "c"],
+        &["factors", "remove", "--namespace", "users", "--user", "u", "--credential", "c"],
+    ] {
+        assert!(parse(argv).is_err(), "{argv:?} must be refused");
+    }
+}
+
+#[test]
 fn specs_are_coherent() {
     for spec in [Public::to_kdl(), Admin::to_kdl()] {
         assert!(spec.contains("bin "), "{spec}");

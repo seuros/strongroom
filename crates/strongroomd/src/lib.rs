@@ -29,6 +29,7 @@ use tracing_subscriber::EnvFilter;
 pub mod cli;
 mod delegation_client;
 mod document;
+mod factors;
 mod provision;
 mod replace_password;
 mod sweeper;
@@ -292,8 +293,8 @@ fn termination() -> std::io::Result<impl Future<Output = ()> + Send + 'static> {
 ///
 /// # Errors
 ///
-/// Fails on config, database, migration, provisioning or password replacement
-/// errors, or tracing setup.
+/// Fails on config, database, migration, provisioning, password replacement or
+/// factor administration errors, or tracing setup.
 pub async fn run_admin(cli: cli::Admin) -> anyhow::Result<()> {
     init_tracing()?;
     let config = load_config(&cli.config, |key| match key {
@@ -316,6 +317,7 @@ pub async fn run_admin(cli: cli::Admin) -> anyhow::Result<()> {
         cli::AdminCommand::DelegationClient(command) => {
             delegation_client::run(command.command, &config).await
         }
+        cli::AdminCommand::Factors(command) => factors::run(command.command, &config).await,
     }
 }
 

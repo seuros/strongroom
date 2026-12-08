@@ -53,6 +53,8 @@ fn rotated(outcome: Rotation) -> IssuedSession {
 
 #[path = "postgres/account_control.rs"]
 mod account_control;
+#[path = "postgres/admin_factors.rs"]
+mod admin_factors;
 #[path = "postgres/credential_migrations.rs"]
 mod credential_migrations;
 #[path = "postgres/delegation.rs"]

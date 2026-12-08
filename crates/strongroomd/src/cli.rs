@@ -49,6 +49,7 @@ pub enum AdminCommand {
     ReplacePassword(ReplacePassword),
     Prune(Prune),
     DelegationClient(DelegationClient),
+    Factors(Factors),
 }
 
 /// Create or upgrade the configured schema. Needs schema-owner credentials;
@@ -127,6 +128,82 @@ pub struct DelegationClientRemove {
     /// The client ID to retire
     #[usage(arg, value_name = "CLIENT_ID")]
     pub client_id: String,
+}
+
+/// Recover a member who lost a second factor or a login: list their factors,
+/// reset TOTP, or revoke one passkey or federated credential.
+///
+/// Writes preview and roll back unless `--apply` is given, and are audited
+/// with actor `operator`. Never prints a seed, code digest or OIDC subject.
+#[derive(Args, Debug)]
+pub struct Factors {
+    #[usage(subcommand)]
+    pub command: FactorsCommand,
+}
+
+#[derive(Subcommands, Debug)]
+pub enum FactorsCommand {
+    List(FactorsList),
+    ResetMfa(FactorsResetMfa),
+    Revoke(FactorsRevoke),
+}
+
+/// Show a member's TOTP state, unused recovery codes, second-factor lock,
+/// passkeys and linked OIDC identities in a namespace.
+#[derive(Args, Debug)]
+#[usage(effect = "read", args_override_self = false)]
+pub struct FactorsList {
+    /// Namespace (`[accounts.<name>]`)
+    #[usage(long, value_name = "NAME")]
+    pub namespace: String,
+    /// The member's user ID
+    #[usage(long, value_name = "UUID")]
+    pub user: String,
+}
+
+/// Reset a member's TOTP: the lost-phone case.
+///
+/// Revokes the active or pending TOTP credential and every unused recovery
+/// code, invalidates login challenges waiting for a code and clears the
+/// second-factor lock, with one `MfaReset` event. Sessions are kept. Passkeys
+/// are left alone and still answer the second-factor prompt. Previews and
+/// rolls back unless `--apply` is given.
+#[derive(Args, Debug)]
+#[usage(effect = "write", args_override_self = false)]
+pub struct FactorsResetMfa {
+    /// Namespace (`[accounts.<name>]`)
+    #[usage(long, value_name = "NAME")]
+    pub namespace: String,
+    /// The member's user ID
+    #[usage(long, value_name = "UUID")]
+    pub user: String,
+    /// Commit the reset instead of rolling it back
+    #[usage(long)]
+    pub apply: bool,
+}
+
+/// Revoke one passkey or federated (OIDC) credential of a member.
+///
+/// Same effects as the member's own removal or unlink: sessions issued by the
+/// credential end, a federated identity is tombstoned so its subject can be
+/// linked again, and the last second factor takes its recovery codes along.
+/// Unlike the member path it may remove the last primary login, and says so.
+/// Previews and rolls back unless `--apply` is given.
+#[derive(Args, Debug)]
+#[usage(effect = "write", args_override_self = false)]
+pub struct FactorsRevoke {
+    /// Namespace (`[accounts.<name>]`)
+    #[usage(long, value_name = "NAME")]
+    pub namespace: String,
+    /// The member's user ID
+    #[usage(long, value_name = "UUID")]
+    pub user: String,
+    /// The passkey or federated credential ID, from `factors list`
+    #[usage(long, value_name = "UUID")]
+    pub credential: String,
+    /// Commit the revocation instead of rolling it back
+    #[usage(long)]
+    pub apply: bool,
 }
 
 /// Import one pre-hashed account from an owner-only document. Previews and

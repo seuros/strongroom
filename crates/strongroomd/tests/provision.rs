@@ -331,3 +331,186 @@ async fn exercise_delegation_clients(pool: PgPool, config_text: String) {
 async fn postgres_cli_delegation_clients_add_list_and_retire() {
     in_disposable_schema("delegation", exercise_delegation_clients).await;
 }
+
+const MEMBER: &str = "00000000-0000-7000-8000-000000000011";
+
+/// A member of the synthetic org with a password, TOTP, ten recovery codes,
+/// a passkey and a live session issued by the passkey. Returns the passkey
+/// credential ID.
+async fn seed_factors(pool: &PgPool) -> String {
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "INSERT INTO users (id) VALUES ('{MEMBER}');
+         INSERT INTO accounts (user_id, org_id, state)
+         VALUES ('{MEMBER}', '00000000-0000-7000-8000-000000000001', 'Active');
+         INSERT INTO app_grants (user_id, app_id, state)
+         VALUES ('{MEMBER}', '00000000-0000-7000-8000-000000000002', 'Granted');
+         WITH identity AS (
+             INSERT INTO identities (org_id, user_id, kind, value, state)
+             VALUES ('00000000-0000-7000-8000-000000000001', '{MEMBER}', 'email',
+                     'factors@example.test', 'Verified') RETURNING id
+         )
+         INSERT INTO credentials (user_id, identity_id, kind, state, secret_hash)
+         SELECT '{MEMBER}', id, 'password', 'Active', 'synthetic-password-hash' FROM identity;
+         INSERT INTO credentials (user_id, kind, state, secret_hash, encrypted_secret,
+                                  last_used_step)
+         VALUES ('{MEMBER}', 'totp', 'Active', '', decode(repeat('ab', 48), 'hex'), 0);
+         INSERT INTO credentials (user_id, kind, state, secret_hash)
+         SELECT '{MEMBER}', 'recovery_code', 'Active', 'synthetic-digest-' || n
+         FROM generate_series(1, 10) n;"
+    )))
+    .execute(pool)
+    .await
+    .expect("synthetic member");
+    let member = uuid::Uuid::parse_str(MEMBER).expect("member");
+    let (identity, passkey): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
+        "WITH identity AS (
+             INSERT INTO identities (org_id, user_id, kind, value, state)
+             VALUES ('00000000-0000-7000-8000-000000000001', $1, 'webauthn', uuidv7()::text,
+                     'Verified') RETURNING id
+         )
+         INSERT INTO credentials (user_id, identity_id, kind, state, secret_hash, passkey,
+                                  webauthn_id, sign_count, backup_eligible, backup_state, label,
+                                  discoverable)
+         SELECT $1, id, 'webauthn', 'Active', '', '{}'::jsonb, uuid_send(uuidv7()), 0,
+                false, false, 'laptop', true
+         FROM identity RETURNING identity_id, id",
+    )
+    .bind(member)
+    .fetch_one(pool)
+    .await
+    .expect("synthetic passkey");
+    sqlx::query(
+        "INSERT INTO sessions (user_id, org_id, app_id, state, token_digest, credential_id,
+                               identity_id, amr, expires_at)
+         VALUES ($1, '00000000-0000-7000-8000-000000000001',
+                 '00000000-0000-7000-8000-000000000002', 'Issued', $2, $3, $4, ARRAY['hwk'],
+                 clock_timestamp() + interval '1 hour')",
+    )
+    .bind(member)
+    .bind(&[7_u8; 32][..])
+    .bind(passkey)
+    .bind(identity)
+    .execute(pool)
+    .await
+    .expect("passkey session");
+    passkey.to_string()
+}
+
+/// Credential and session states plus the event count: what a factor write
+/// changes.
+async fn factor_state(pool: &PgPool) -> String {
+    sqlx::query_scalar(
+        "SELECT concat_ws(' / ',
+             (SELECT string_agg(kind || ':' || state, ',' ORDER BY id) FROM credentials),
+             (SELECT string_agg(state, ',' ORDER BY id) FROM sessions),
+             (SELECT count(*) FROM events)::text)",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("factor state")
+}
+
+async fn exercise_factors(pool: PgPool, config_text: String) {
+    let namespaced = config_text
+        + "\n[accounts.users]\ntable = \"users\"\n\
+           org_id = \"00000000-0000-7000-8000-000000000001\"\n\
+           app_id = \"00000000-0000-7000-8000-000000000002\"\n";
+    let config_file = private_file(&namespaced);
+    let config = config_file.path();
+    let passkey = seed_factors(&pool).await;
+    let run = |command: &str, extra: &[&str]| {
+        let mut args = vec!["factors", command, "--namespace", "users", "--user", MEMBER];
+        args.extend_from_slice(extra);
+        admin(config, &args)
+    };
+
+    let listed = run("list", &[]);
+    let listing = stdout(&listed);
+    for needle in [
+        "totp: active credential_id=",
+        "recovery_codes: 10 unused",
+        "mfa_lock: none",
+        "password: active",
+        "passkeys: 1",
+        &format!("credential_id={passkey} state=active label=\"laptop\""),
+        "oidc_links: 0",
+    ] {
+        assert!(listing.contains(needle), "{needle}: {listing}");
+    }
+    for secret in ["synthetic-digest", "synthetic-password", "factors@"] {
+        assert!(!listing.contains(secret), "{listing}");
+    }
+
+    let before = factor_state(&pool).await;
+    let preview = run("reset-mfa", &[]);
+    let line = stdout(&preview);
+    assert!(line.starts_with(&format!("would-reset-mfa: user_id={MEMBER} totp=active ")), "{line}");
+    assert!(line.contains(" recovery_codes=10 challenges=0 lock_cleared=no"), "{line}");
+    assert!(line.contains("note: 1 active passkey(s)"), "{line}");
+    assert_eq!(factor_state(&pool).await, before, "a preview writes nothing");
+    let applied = run("reset-mfa", &["--apply"]);
+    assert!(stdout(&applied).starts_with("reset-mfa: "), "{applied:?}");
+    assert_ne!(factor_state(&pool).await, before);
+    let again = run("reset-mfa", &["--apply"]);
+    assert!(stdout(&again).starts_with("unchanged: "), "{again:?}");
+
+    let before = factor_state(&pool).await;
+    let preview = run("revoke", &["--credential", &passkey]);
+    assert_eq!(
+        stdout(&preview),
+        format!(
+            "would-revoke: user_id={MEMBER} credential_id={passkey} kind=passkey \
+             label=\"laptop\" sessions=1 recovery_codes=0"
+        )
+    );
+    assert_eq!(factor_state(&pool).await, before, "a preview writes nothing");
+    let applied = run("revoke", &["--credential", &passkey, "--apply"]);
+    assert!(stdout(&applied).starts_with("revoked: "), "{applied:?}");
+    let issued: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE state = 'Issued'")
+        .fetch_one(&pool)
+        .await
+        .expect("sessions");
+    assert_eq!(issued, 0);
+
+    let unknown = "00000000-0000-7000-8000-00000000ffff";
+    for (args, needle) in [
+        (
+            &[
+                "factors",
+                "revoke",
+                "--namespace",
+                "users",
+                "--user",
+                MEMBER,
+                "--credential",
+                &passkey,
+            ][..],
+            "already revoked",
+        ),
+        (&["factors", "list", "--namespace", "nope", "--user", MEMBER], "no namespace"),
+        (&["factors", "list", "--namespace", "users", "--user", "me"], "--user must be a UUID"),
+        (&["factors", "reset-mfa", "--namespace", "users", "--user", unknown], "no user"),
+        (
+            &[
+                "factors",
+                "revoke",
+                "--namespace",
+                "users",
+                "--user",
+                MEMBER,
+                "--credential",
+                unknown,
+            ],
+            "no passkey or federated credential",
+        ),
+    ] {
+        let output = admin(config, args);
+        assert!(refused(&output).contains(needle), "{args:?}: {output:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_cli_factors_list_reset_and_revoke() {
+    in_disposable_schema("factors", exercise_factors).await;
+}

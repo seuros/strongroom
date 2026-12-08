@@ -29,6 +29,10 @@ fn help_and_version_exit_cleanly_before_any_side_effect() {
         (admin, &["--help"], "delegation-client"),
         (admin, &["delegation-client", "add", "--help"], "--redirect-uri"),
         (admin, &["delegation-client", "remove", "--help"], "retirement sweep"),
+        (admin, &["--help"], "factors"),
+        (admin, &["factors", "--help"], "reset-mfa"),
+        (admin, &["factors", "reset-mfa", "--help"], "--apply"),
+        (admin, &["factors", "revoke", "--help"], "--credential"),
         (admin, &["--version"], env!("CARGO_PKG_VERSION")),
     ] {
         let output = run(bin, args);
@@ -52,6 +56,8 @@ fn unknown_arguments_are_refused_with_status_2() {
         (admin, &["replace-password", "input.toml", "--bogus"]),
         (admin, &["delegation-client"]),
         (admin, &["delegation-client", "add", "--namespace", "users"]),
+        (admin, &["factors"]),
+        (admin, &["factors", "revoke", "--namespace", "users", "--user", "u"]),
     ] {
         let output = run(bin, args);
         assert_eq!(output.status.code(), Some(2), "{bin} {args:?}: {output:?}");
