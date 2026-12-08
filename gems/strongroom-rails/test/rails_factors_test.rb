@@ -133,7 +133,8 @@ class RailsFactorsTest < Minitest::Test
   def test_one_time_secrets_refuse_active_support_serialization
     codes = Strongroom::RecoveryCodes.new(CODES)
     [codes, Strongroom::MfaEnrollment.new(secret: "A" * 32, otpauth_uri: "otpauth://totp/x?secret=#{"A" * 32}"),
-     Strongroom::PasskeyRegistration.new(credential_id: CREDENTIAL, recovery_codes: codes)].each do |secret|
+     Strongroom::PasskeyRegistration.new(credential_id: CREDENTIAL, recovery_codes: codes),
+     Strongroom::Client::MfaRequired.new("srm1_#{"A" * 43}")].each do |secret|
       assert_raises(TypeError) { secret.as_json }
       assert_raises(TypeError) { secret.to_json }
       assert_raises(TypeError) { ActiveSupport::JSON.encode(secret) }

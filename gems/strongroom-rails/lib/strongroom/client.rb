@@ -10,11 +10,10 @@ module Strongroom
     ISSUER = /\A[a-z][a-z0-9+.-]*:[!-~]{1,255}\z/
     CURSOR = /\A[A-Za-z0-9_-]{34}\z/
     IDENTITY_STATES = %w[Unverified Verified Disabled].freeze
-    EVENT_TYPES = %w[Provision Register RegistrationCancel VerificationIssue IdentityVerify PasswordHashUpgrade
-      PasswordReplace Revoke RecoveryIssue RecoveryComplete PasswordChange AccountSuspend AccountReinstate
-      MfaEnrollBegin MfaEnrolled MfaRemoved MfaLocked MfaChallengeIssued MfaVerified MfaFailed MfaRecoveryUsed
-      OidcLogin OidcSignup OidcLinked OidcUnlinked OidcRejected
-      PasskeyLogin PasskeyUsedAsFactor PasskeyRegistered PasskeyRemoved PasskeyRejected PasskeyCounterRegression].freeze
+    # Any kernel event type, so a consumer survives the kernel adding one; the
+    # feed never carries session churn (Issue, Rotate).
+    EVENT_TYPE = /\A[A-Z][A-Za-z]{0,63}\z/
+    SESSION_CHURN = %w[Issue Rotate].freeze
     MFA_CHALLENGE = /\Asrm1_[A-Za-z0-9_-]{43}\z/
     # A six-digit TOTP code or a 27-character recovery code.
     MFA_CODE_BYTES = 27
@@ -134,6 +133,8 @@ module Strongroom
     private :login_answer
 
     class MfaRequired
+      # Redacted in JSON too: `render json: result` must not leak the challenge.
+      include OneTimeSecret
       attr_reader :challenge
       def initialize(challenge) = (@challenge = challenge.freeze)
       def mfa_required? = true
@@ -767,7 +768,8 @@ module Strongroom
     private_constant :EVENT
 
     def feed_event(event)
-      unless event.is_a?(Hash) && event.keys.sort == EVENT.keys.sort && EVENT_TYPES.include?(event["type"]) &&
+      unless event.is_a?(Hash) && event.keys.sort == EVENT.keys.sort && event["type"].is_a?(String) && EVENT_TYPE.match?(event["type"]) &&
+          !SESSION_CHURN.include?(event["type"]) &&
           event["meta"].is_a?(Hash) && EVENT.all? { |key, kind| kind == :meta || kind?(event[key], kind) }
         raise ProtocolError, "invalid event feed"
       end

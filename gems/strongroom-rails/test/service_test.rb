@@ -146,7 +146,8 @@ class ServiceClientTest < Minitest::Test
     [{after: "short"}, {after: "#{CURSOR}&limit=1"}, {limit: 0}, {limit: 501}, {limit: "10"}].each do |arguments|
       assert_raises(Strongroom::InvalidRequest, arguments.inspect) { registering.first.events(**arguments) }
     end
-    [{"events" => [event.merge("type" => "Issue")], "next" => nil}, {"events" => [event.merge("meta" => nil)], "next" => nil},
+    [{"events" => [event.merge("type" => "Issue")], "next" => nil},
+     {"events" => [event.merge("type" => "not-a-type")], "next" => nil}, {"events" => [event.merge("meta" => nil)], "next" => nil},
      {"events" => [], "next" => "bad"}, {"events" => {}, "next" => nil}, {"events" => []},
      {"events" => [], "next" => nil, "oldest_at" => "yesterday"}].each do |data|
       data = {"oldest_at" => nil}.merge(data) unless data.size == 1
@@ -291,13 +292,14 @@ class ServiceClientTest < Minitest::Test
     end
   end
 
-  def test_the_feed_carries_account_control_events
-    events = %w[AccountSuspend AccountReinstate].map do |type|
+  def test_the_feed_carries_any_kernel_event_type
+    events = %w[AccountSuspend AccountReinstate DelegationGrant PersonalTokenRevoke SomeFutureEvent].map do |type|
       {"id" => "00000000-0000-7000-8000-0000000000aa", "type" => type, "user_id" => USER, "identity_id" => nil,
        "at" => "2099-01-01T00:00:00Z", "meta" => {}}
     end
     c, = registering(response(data: {"events" => events, "next" => CURSOR, "oldest_at" => nil}))
-    assert_equal %w[AccountSuspend AccountReinstate], c.events.events.map(&:type)
+    assert_equal %w[AccountSuspend AccountReinstate DelegationGrant PersonalTokenRevoke SomeFutureEvent],
+      c.events.events.map(&:type)
   end
 
   def test_service_configuration_is_explicit_and_the_key_never_shows
