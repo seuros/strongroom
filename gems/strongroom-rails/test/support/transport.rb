@@ -23,11 +23,19 @@ end
 class StatefulTransport
   include Fixtures
   attr_accessor :available, :revocable
-  attr_reader :requests, :token
+  attr_reader :requests, :token, :bodies
 
   def initialize(namespace:, metadata:, password:)
     @namespace, @metadata, @password = namespace, metadata, password
     @available, @revocable, @requests, @token = true, true, [], nil
+    @bodies, @scripted = [], {}
+  end
+
+  # Answers `method suffix` with the block: `authorized:` (the bearer is the
+  # live token) and the parsed `body:`. The block may `issue(login: true)`.
+  def on(method, suffix, &reply)
+    @scripted[[method, suffix]] = reply
+    self
   end
 
   def endpoint = Fixtures::ENDPOINT
@@ -38,6 +46,9 @@ class StatefulTransport
     return response(status: 404) unless path.start_with?("/accounts/#{@namespace}/")
     suffix = path.delete_prefix("/accounts/#{@namespace}/")
     authorized = @token && headers["Authorization"] == "Bearer #{@token}"
+    @bodies << body
+    scripted = @scripted[[method, suffix]]
+    return scripted.call(authorized: authorized, body: body && JSON.parse(body)) if scripted
     case [method, suffix]
     when [:post, "auth/login"]
       return response(status: 401) unless JSON.parse(body)["password"] == @password

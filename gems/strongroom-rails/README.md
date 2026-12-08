@@ -3,8 +3,10 @@
 Rails adapter for [Strongroom](https://github.com/seuros/strongroom), a Postgres-first authentication kernel
 that acts as your application's security coprocessor: Rails never sees password
 hashes or session secrets. Registration and recovery links go through the
-kernel's service API from your server; MFA, mail and automatic routes are
-deliberately absent, and the only JWTs are the kernel's own audience tokens.
+kernel's service API from your server; second factors, federated login and
+passkeys are the kernel's, relayed by explicit helpers. Mail and automatic
+routes are deliberately absent, and the only JWTs are the kernel's own
+audience tokens.
 
 > **Status: pre-production.** Strongroom has not been audited and is not approved
 > for production traffic or real credential imports.
@@ -39,6 +41,9 @@ Requires Ruby **4.0+** and Rails **8.1+** (currently Rails 8.x).
 - [x] `Strongroom::Delegation`: OAuth 2.1 for MCP connectors and personal access
   tokens, with Strongroom keeping the grants (see
   [Delegated grants](#delegated-grants-oauth-for-mcp)).
+- [x] TOTP enrollment with recovery codes, OIDC login and linking, passkey login,
+  second factor and registration, and the step-up proofs that guard them (see
+  [Second factors, federated login and passkeys](#second-factors-federated-login-and-passkeys)).
 
 It never finds users by email, creates local accounts, dynamically constantizes
 table names, overrides `current_user`, installs routes on its own (the
@@ -523,6 +528,191 @@ owner would inherit the account whoever registered it prepared (your records
 for that `external_id`). On `Strongroom::IdentityUnverified`, cancel that
 registration and let the owner register afresh; do not send a verification
 link instead, which would let the owner verify that account and recover it.
+
+## Second factors, federated login and passkeys
+
+The kernel owns TOTP, OIDC verification and WebAuthn; the gem relays them.
+Enable each in the daemon first (`mfa_key_file`, `[[oidc.providers]]` plus the
+account's `oidc_providers`, `[accounts.<name>.webauthn]`; see the
+[kernel README](https://github.com/seuros/strongroom#multi-factor-authentication)).
+A feature the kernel does not serve for the namespace answers `404`, which the
+gem raises as `Strongroom::ProtocolError`.
+
+Every helper below is a POST that checks mutation intent like
+`strongroom_login`. The login helpers publish the session cookie as
+`strongroom_login` does (including the local model and eligibility check).
+The member helpers act on the request's session (Authorization header or
+cookie, as rotation does) and raise `Strongroom::Unauthorized` without one.
+Each helper has a `Strongroom::Client` method of the same name without the
+`strongroom_` prefix that takes `token:` instead of reading the request.
+
+### MFA at login
+
+`strongroom_login` and `strongroom_federated_login` return a
+`Strongroom::Client::MfaRequired` instead of a record when the account holds a
+second factor; no session exists yet. Keep its challenge server-side and
+answer it with a code or a passkey (below):
+
+```ruby
+def create # POST /session
+  result = strongroom_login(namespace: :users, identity: params.require(:email), password: params.require(:password))
+  if result.is_a?(Strongroom::Client::MfaRequired)
+    session[:mfa_challenge] = result.challenge # the encrypted Rails session, never the page
+    return render json: {mfa_required: true}, status: :accepted
+  end
+  render json: {id: result.id}
+end
+
+def verify # POST /session/mfa: a TOTP or recovery code
+  user = strongroom_submit_mfa(namespace: :users, challenge: session[:mfa_challenge], code: params.require(:code))
+  session.delete(:mfa_challenge)
+  render json: {id: user.id}
+end
+```
+
+Challenges last five minutes and die after five bad codes; a wrong code raises
+`Strongroom::Unauthorized`.
+
+### TOTP enrollment
+
+```ruby
+def begin_mfa # POST: show the URI as a QR code, the secret for manual entry
+  enrollment = strongroom_begin_mfa(namespace: :users)
+  render json: {otpauth_uri: enrollment.otpauth_uri, secret: enrollment.secret}
+end
+
+def confirm_mfa # POST: a code from the authenticator activates it
+  codes = strongroom_confirm_mfa(namespace: :users, code: params.require(:code))
+  render json: {recovery_codes: codes.to_a} # shown once; empty if a passkey already holds a set
+end
+
+def remove_mfa # POST, with a step-up proof (below)
+  strongroom_remove_mfa(namespace: :users, password: params[:password], code: params[:code])
+  head :no_content
+end
+```
+
+Beginning again replaces a pending seed; an active one raises
+`Strongroom::MfaEnrolled` (409). A wrong confirmation code raises
+`Strongroom::InvalidRequest` (400). `Strongroom::MfaEnrollment` (`secret`,
+`otpauth_uri`), `Strongroom::RecoveryCodes` (Enumerable, `to_a`) and
+`Strongroom::PasskeyRegistration` are redacted in `inspect` and YAML and raise
+`TypeError` from `as_json`, `to_json` and Marshal: render the fields you mean
+to show, never the object, and keep them out of logs, caches and jobs.
+Removing TOTP leaves existing sessions alone.
+
+### Federated login (OIDC)
+
+Your application owns the redirect, the authorization-code exchange, `state`
+and the nonce; keep the expected nonce server-side, never copy it from the ID
+token. The kernel verifies the ID token:
+
+```ruby
+user = strongroom_federated_login(namespace: :users, provider: "google",
+  id_token: tokens.fetch("id_token"), nonce: session.delete(:oidc_nonce))
+# a record, or MfaRequired as with strongroom_login
+
+identity_id = strongroom_link_oidc(namespace: :users, provider: "google", id_token: id_token, nonce: nonce,
+  password: params[:password], code: params[:code]) # a step-up proof
+strongroom_unlink_oidc(namespace: :users, identity_id: identity_id, password: params[:password])
+```
+
+Linking never goes by email. Unlinking ends the sessions that identity opened
+and is refused (`Strongroom::Unauthorized`) when it is the member's last way to
+log in. The Railtie filters `id_token` parameters from logs.
+
+### Passkeys
+
+Every `begin` helper returns a frozen Hash, `{"ceremony" => "sr1_…", "options"
+=> {"publicKey" => {…}}}`. Send both to the browser. The browser hands
+`options.publicKey` to WebAuthn and posts the resulting credential back with
+the `ceremony` handle; the kernel keeps the verifier state and checks the
+answer. Ceremonies are single-use and expire within five minutes.
+
+```js
+// Login (the same shape for the MFA factor and for step-up).
+const begin = await post("/passkey/login/begin");
+const credential = await navigator.credentials.get({
+  publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(begin.options.publicKey),
+});
+await post("/passkey/login", { ceremony: begin.ceremony, assertion: credential.toJSON() });
+
+// Registration (a signed-in member).
+const reg = await post("/passkeys/begin", { password, display_name: "Ada" });
+const created = await navigator.credentials.create({
+  publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(reg.options.publicKey),
+});
+await post("/passkeys", { ceremony: reg.ceremony, attestation: created.toJSON(), label: "Laptop" });
+```
+
+(`post` sends JSON with your CSRF token or the `X-Strongroom-Request` marker.)
+Use a base64url polyfill where `parse*OptionsFromJSON` and `toJSON` are
+missing; the kernel expects the WebAuthn JSON encoding they produce.
+
+```ruby
+def passkey_login_begin = render(json: strongroom_begin_passkey_login(namespace: :users))
+
+def passkey_login # publishes the session cookie; a passkey login never asks for MFA
+  user = strongroom_finish_passkey_login(namespace: :users, ceremony: params.require(:ceremony),
+    assertion: params.require(:assertion))
+  render json: {id: user.id}
+end
+
+def passkey_factor_begin # answers the MfaRequired of a password or OIDC login
+  render json: strongroom_begin_passkey_factor(namespace: :users, challenge: session[:mfa_challenge])
+end
+
+def passkey_factor # publishes the session cookie
+  user = strongroom_finish_passkey_factor(namespace: :users, challenge: session.delete(:mfa_challenge),
+    ceremony: params.require(:ceremony), assertion: params.require(:assertion))
+  render json: {id: user.id}
+end
+
+def passkey_register_begin # needs a step-up proof
+  render json: strongroom_begin_passkey_registration(namespace: :users, display_name: params[:display_name],
+    password: params[:password], code: params[:code], ceremony: params[:ceremony], assertion: params[:assertion])
+end
+
+def passkey_register
+  registered = strongroom_finish_passkey_registration(namespace: :users, ceremony: params.require(:ceremony),
+    attestation: params.require(:attestation), label: params.require(:label))
+  render json: {credential_id: registered.credential_id, recovery_codes: registered.recovery_codes.to_a}
+end
+
+def passkey_remove # needs a step-up proof
+  strongroom_remove_passkey(namespace: :users, credential_id: params.require(:credential_id),
+    password: params[:password], code: params[:code], ceremony: params[:ceremony], assertion: params[:assertion])
+  head :no_content
+end
+```
+
+`assertion` and `attestation` may be `ActionController::Parameters`; the
+helpers relay them as plain JSON to the kernel, which verifies them (nothing
+is assigned to a model, so no `permit` is needed). `label` and `display_name`
+are at most 128 bytes, not blank, with no control characters. Registration
+returns recovery codes only when the passkey is the member's first second
+factor. Removing a passkey ends the sessions it opened and is refused when it
+would leave no way to log in.
+
+### Step-up proofs
+
+Guarded changes (`strongroom_link_oidc`, `strongroom_unlink_oidc`,
+`strongroom_begin_passkey_registration`, `strongroom_remove_passkey`,
+`strongroom_remove_mfa`) take the same optional proof keywords; absent ones
+are not sent:
+
+- `password:`, the member's current password, whenever they have one. A
+  member without one needs a session family from a federated or passkey login
+  under ten minutes old.
+- When a second factor is active, also `code:` (TOTP or recovery code) or a
+  passkey: `ceremony:` and `assertion:` together, from
+  `strongroom_begin_passkey_step_up(namespace:)` answered in the browser like
+  a login. Make the step-up and the guarded change with the same session.
+
+A wrong or missing proof raises `Strongroom::Unauthorized`; a failed second
+factor also spends the member's MFA budget like a bad login code, and a
+second factor is spent even when the guarded change is then refused. Half a
+passkey proof raises `Strongroom::InvalidRequest` before anything is sent.
 
 ## Audience tokens
 

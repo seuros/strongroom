@@ -70,6 +70,101 @@ module Strongroom
         strongroom_resolver.forget(namespace)
       end
 
+      # Passkey ceremonies return `{"ceremony" =>, "options" =>}`: render both
+      # to the browser, which runs `options` through WebAuthn and posts the
+      # credential JSON back with the ceremony handle.
+
+      def strongroom_begin_passkey_login(namespace:)
+        strongroom_verify_mutation!(:post)
+        strongroom_registry.fetch(namespace).client.begin_passkey_login
+      end
+
+      # Publishes the session a passkey login opened, as `strongroom_login`.
+      def strongroom_finish_passkey_login(namespace:, ceremony:, assertion:)
+        strongroom_verify_mutation!(:post)
+        strongroom_forget_delegation_binding
+        account = strongroom_registry.fetch(namespace)
+        issued = account.client.finish_passkey_login(ceremony: ceremony, assertion: strongroom_ceremony_json(assertion))
+        strongroom_publish(account, issued)
+      ensure
+        strongroom_resolver.forget(namespace)
+      end
+
+      # A passkey answering the `MfaRequired` of `strongroom_login` or
+      # `strongroom_federated_login`.
+      def strongroom_begin_passkey_factor(namespace:, challenge:)
+        strongroom_verify_mutation!(:post)
+        strongroom_registry.fetch(namespace).client.begin_passkey_factor(challenge: challenge)
+      end
+
+      def strongroom_finish_passkey_factor(namespace:, challenge:, ceremony:, assertion:)
+        strongroom_verify_mutation!(:post)
+        strongroom_forget_delegation_binding
+        account = strongroom_registry.fetch(namespace)
+        issued = account.client.finish_passkey_factor(challenge: challenge, ceremony: ceremony,
+          assertion: strongroom_ceremony_json(assertion))
+        strongroom_publish(account, issued)
+      ensure
+        strongroom_resolver.forget(namespace)
+      end
+
+      # Member self-service: each acts on the request's session. Guarded
+      # changes take a step-up proof: `password:` when the member has one,
+      # plus `code:` or a passkey `ceremony:` and `assertion:` (from
+      # `strongroom_begin_passkey_step_up`) when a second factor is active.
+
+      def strongroom_begin_mfa(namespace:)
+        strongroom_member(namespace) { |client, token| client.begin_mfa(token: token) }
+      end
+
+      def strongroom_confirm_mfa(namespace:, code:)
+        strongroom_member(namespace) { |client, token| client.confirm_mfa(token: token, code: code) }
+      end
+
+      def strongroom_remove_mfa(namespace:, password: nil, code: nil, ceremony: nil, assertion: nil)
+        proof = strongroom_step_up(password, code, ceremony, assertion)
+        strongroom_member(namespace) { |client, token| client.remove_mfa(token: token, **proof) }
+      end
+
+      def strongroom_begin_passkey_step_up(namespace:)
+        strongroom_member(namespace) { |client, token| client.begin_passkey_step_up(token: token) }
+      end
+
+      def strongroom_link_oidc(namespace:, provider:, id_token:, nonce:, password: nil, code: nil, ceremony: nil,
+        assertion: nil)
+        proof = strongroom_step_up(password, code, ceremony, assertion)
+        strongroom_member(namespace) do |client, token|
+          client.link_oidc(token: token, provider: provider, id_token: id_token, nonce: nonce, **proof)
+        end
+      end
+
+      def strongroom_unlink_oidc(namespace:, identity_id:, password: nil, code: nil, ceremony: nil, assertion: nil)
+        proof = strongroom_step_up(password, code, ceremony, assertion)
+        strongroom_member(namespace) { |client, token| client.unlink_oidc(token: token, identity_id: identity_id, **proof) }
+      end
+
+      def strongroom_begin_passkey_registration(namespace:, display_name: nil, password: nil, code: nil, ceremony: nil,
+        assertion: nil)
+        proof = strongroom_step_up(password, code, ceremony, assertion)
+        strongroom_member(namespace) do |client, token|
+          client.begin_passkey_registration(token: token, display_name: display_name, **proof)
+        end
+      end
+
+      def strongroom_finish_passkey_registration(namespace:, ceremony:, attestation:, label:)
+        attestation = strongroom_ceremony_json(attestation)
+        strongroom_member(namespace) do |client, token|
+          client.finish_passkey_registration(token: token, ceremony: ceremony, attestation: attestation, label: label)
+        end
+      end
+
+      def strongroom_remove_passkey(namespace:, credential_id:, password: nil, code: nil, ceremony: nil, assertion: nil)
+        proof = strongroom_step_up(password, code, ceremony, assertion)
+        strongroom_member(namespace) do |client, token|
+          client.remove_passkey(token: token, credential_id: credential_id, **proof)
+        end
+      end
+
       def strongroom_current_account(namespace:)
         strongroom_resolver.account(namespace)
       end
@@ -149,6 +244,27 @@ module Strongroom
         origin = request.get_header("HTTP_ORIGIN")
         return request.get_header("HTTP_SEC_FETCH_SITE").nil? if origin.nil?
         origin == request.base_url || self.class.strongroom_trusted_origins.include?(origin)
+      end
+
+      # Verifies mutation intent and yields the account's client with the
+      # request's session credential (Authorization or cookie, as rotation).
+      def strongroom_member(namespace)
+        strongroom_verify_mutation!(:post)
+        account = strongroom_registry.fetch(namespace)
+        token = strongroom_resolver.credential(namespace) or raise Unauthorized, "authentication failed"
+        yield account.client, token
+      ensure
+        strongroom_resolver.forget(namespace)
+      end
+
+      def strongroom_step_up(password, code, ceremony, assertion)
+        {password: password, code: code, ceremony: ceremony, assertion: strongroom_ceremony_json(assertion)}
+      end
+
+      # The browser's credential JSON as a plain Hash. It is opaque data the
+      # kernel verifies, never assigned to a model, so `params` need no permit.
+      def strongroom_ceremony_json(value)
+        value.respond_to?(:to_unsafe_h) ? value.to_unsafe_h.to_hash : value
       end
 
       def strongroom_publish(account, issued)

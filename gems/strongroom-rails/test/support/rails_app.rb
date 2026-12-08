@@ -121,6 +121,70 @@ class AdapterTestController < ActionController::Base
       new_password: params.fetch(:new_password))
     render json: {id: record.id}
   end
+
+  rescue_from Strongroom::InvalidRequest do
+    render json: {error: "invalid request"}, status: :bad_request
+  end
+
+  def passkey_login_begin = render(json: strongroom_begin_passkey_login(namespace: :users))
+
+  def passkey_login
+    record = strongroom_finish_passkey_login(namespace: :users, ceremony: params.fetch(:ceremony),
+      assertion: params.fetch(:assertion))
+    render json: {id: record.id}
+  end
+
+  def passkey_factor_begin
+    render json: strongroom_begin_passkey_factor(namespace: :users, challenge: params.fetch(:challenge))
+  end
+
+  def passkey_factor
+    record = strongroom_finish_passkey_factor(namespace: :users, challenge: params.fetch(:challenge),
+      ceremony: params.fetch(:ceremony), assertion: params.fetch(:assertion))
+    render json: {id: record.id}
+  end
+
+  def mfa_begin = render(json: {uri: strongroom_begin_mfa(namespace: :users).otpauth_uri})
+  def mfa_confirm = render(json: {codes: strongroom_confirm_mfa(namespace: :users, code: params.fetch(:code)).to_a})
+
+  def mfa_remove
+    strongroom_remove_mfa(namespace: :users, **step_up)
+    head :no_content
+  end
+
+  def step_up_begin = render(json: strongroom_begin_passkey_step_up(namespace: :users))
+
+  def passkey_register_begin
+    render json: strongroom_begin_passkey_registration(namespace: :users, display_name: params[:display_name], **step_up)
+  end
+
+  def passkey_register
+    registered = strongroom_finish_passkey_registration(namespace: :users, ceremony: params.fetch(:ceremony),
+      attestation: params.fetch(:attestation), label: params.fetch(:label))
+    render json: {credential_id: registered.credential_id, recovery_codes: registered.recovery_codes.to_a},
+      status: :created
+  end
+
+  def passkey_remove
+    strongroom_remove_passkey(namespace: :users, credential_id: params.fetch(:credential_id), **step_up)
+    head :no_content
+  end
+
+  def oidc_link
+    identity = strongroom_link_oidc(namespace: :users, provider: params.fetch(:provider),
+      id_token: params.fetch(:id_token), nonce: session.fetch("oidc_nonce", "kept-server-side"), **step_up)
+    render json: {identity_id: identity}, status: :created
+  end
+
+  def oidc_unlink
+    strongroom_unlink_oidc(namespace: :users, identity_id: params.fetch(:identity_id), **step_up)
+    head :no_content
+  end
+
+  private
+
+  def step_up = {password: params[:password], code: params[:code], ceremony: params[:ceremony],
+                 assertion: params[:assertion]}
 end
 
 class AdapterApiController < ActionController::API
@@ -289,6 +353,19 @@ AdapterTestApp.routes.draw do
   delete "/logout", to: "adapter_test#logout"
   post "/rotate", to: "adapter_test#rotate"
   post "/password", to: "adapter_test#change_password"
+  post "/passkey/login/begin", to: "adapter_test#passkey_login_begin"
+  post "/passkey/login", to: "adapter_test#passkey_login"
+  post "/passkey/factor/begin", to: "adapter_test#passkey_factor_begin"
+  post "/passkey/factor", to: "adapter_test#passkey_factor"
+  post "/mfa/begin", to: "adapter_test#mfa_begin"
+  post "/mfa/confirm", to: "adapter_test#mfa_confirm"
+  post "/mfa/remove", to: "adapter_test#mfa_remove"
+  post "/step_up", to: "adapter_test#step_up_begin"
+  post "/passkeys/begin", to: "adapter_test#passkey_register_begin"
+  post "/passkeys", to: "adapter_test#passkey_register"
+  post "/passkeys/remove", to: "adapter_test#passkey_remove"
+  post "/oidc/link", to: "adapter_test#oidc_link"
+  post "/oidc/unlink", to: "adapter_test#oidc_unlink"
   post "/api/login", to: "adapter_api#login"
   post "/api/limited_login", to: "adapter_api#limited_login"
   get "/api/me", to: "adapter_api#me"

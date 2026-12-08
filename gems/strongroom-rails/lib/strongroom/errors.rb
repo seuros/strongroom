@@ -37,6 +37,10 @@ module Strongroom
   # hash, so the kernel owns that password now. Nothing changed.
   class CredentialChanged < Conflict; end
 
+  # A TOTP enrollment for a member who already has an active one: remove it
+  # (with a step-up proof) first. Nothing changed.
+  class MfaEnrolled < Conflict; end
+
   # A suspension or reinstatement of an account that is disabled, which is final.
   class AccountDisabled < Conflict; end
 

@@ -11,7 +11,18 @@ module Strongroom
     CURSOR = /\A[A-Za-z0-9_-]{34}\z/
     IDENTITY_STATES = %w[Unverified Verified Disabled].freeze
     EVENT_TYPES = %w[Provision Register RegistrationCancel VerificationIssue IdentityVerify PasswordHashUpgrade
-      PasswordReplace Revoke RecoveryIssue RecoveryComplete PasswordChange AccountSuspend AccountReinstate].freeze
+      PasswordReplace Revoke RecoveryIssue RecoveryComplete PasswordChange AccountSuspend AccountReinstate
+      MfaEnrollBegin MfaEnrolled MfaRemoved MfaLocked MfaChallengeIssued MfaVerified MfaFailed MfaRecoveryUsed
+      OidcLogin OidcSignup OidcLinked OidcUnlinked OidcRejected
+      PasskeyLogin PasskeyUsedAsFactor PasskeyRegistered PasskeyRemoved PasskeyRejected PasskeyCounterRegression].freeze
+    MFA_CHALLENGE = /\Asrm1_[A-Za-z0-9_-]{43}\z/
+    # A six-digit TOTP code or a 27-character recovery code.
+    MFA_CODE_BYTES = 27
+    RECOVERY_CODE = /\A[A-Za-z0-9_-]{27}\z/
+    TOTP_SECRET = /\A[A-Z2-7]{16,128}\z/
+    OTPAUTH = %r{\Aotpauth://totp/[!-~]+\?[!-~]+\z}
+    # A passkey ceremony handle, one-time and bound to the kernel's stored state.
+    CEREMONY = /\Asr1_[A-Za-z0-9_-]{43}\z/
     LOGIN = {"session_id" => :uuid, "user_id" => :uuid, "expires_at" => :timestamp,
              "identity_verified" => :boolean}.freeze
     METADATA = LOGIN.merge("org_id" => :uuid, "app_id" => :uuid).freeze
@@ -73,21 +84,32 @@ module Strongroom
       raise InvalidRequest, "invalid login payload", cause: nil
     end
 
+    # Redeems an ID token the application obtained and whose `nonce` it kept
+    # server-side. Returns an `IssuedSession`, or `MfaRequired` when the
+    # account holds a second factor.
     def federated_login(provider:, id_token:, nonce:)
       body = oidc_body(provider, id_token, nonce)
       login_answer(request(:post, "auth/oidc", body: body, status: [200, 202]))
     end
 
-    def link_oidc(token:, provider:, id_token:, nonce:, password: nil, code: nil)
-      body = oidc_body(provider, id_token, nonce, password: password, code: code)
-      response = request(:post, "oidc/link", token: Token.coerce(token), body: body, status: 201)
+    # Links a verified OIDC identity to `token`'s member and returns its
+    # `identity_id`. Needs a step-up proof: the current `password:` when the
+    # member has one, plus `code:` (TOTP or recovery) or `ceremony:` and
+    # `assertion:` (from `begin_passkey_step_up`) when a second factor is active.
+    def link_oidc(token:, provider:, id_token:, nonce:, password: nil, code: nil, ceremony: nil, assertion: nil)
+      proof = step_up_proof(password, code, ceremony, assertion)
+      body = oidc_body(provider, id_token, nonce, **proof)
+      response = request(:post, "oidc/link", token: Token.coerce(token), body: body, status: 201, refusable: true)
       object(response, {"identity_id" => :uuid}).fetch("identity_id")
     end
 
-    def unlink_oidc(token:, identity_id:, password: nil, code: nil)
+    # Unlinks an OIDC identity and ends the sessions it authenticated. Needs a
+    # step-up proof; the kernel refuses to remove the member's last login.
+    def unlink_oidc(token:, identity_id:, password: nil, code: nil, ceremony: nil, assertion: nil)
       raise InvalidRequest, "invalid identity ID" unless canonical_uuid?(identity_id)
-      request(:post, "oidc/unlink", token: Token.coerce(token),
-        body: JSON.generate({identity_id: identity_id, password: password, code: code}.compact), status: 204)
+      fields = {identity_id: identity_id}.merge(step_up_proof(password, code, ceremony, assertion))
+      request(:post, "oidc/unlink", token: Token.coerce(token), body: json_body(fields, "OIDC unlink"), status: 204,
+        refusable: true)
       nil
     end
 
@@ -95,18 +117,14 @@ module Strongroom
       unless [provider, id_token, nonce].all? { |value| value.is_a?(String) && !value.empty? }
         raise InvalidRequest, "invalid OIDC assertion"
       end
-      body = JSON.generate({provider: provider, id_token: id_token, nonce: nonce}.merge(proof.compact))
-      raise InvalidRequest, "OIDC payload too large" if body.bytesize > 16_384
-      body
-    rescue JSON::GeneratorError
-      raise InvalidRequest, "invalid OIDC payload", cause: nil
+      json_body({provider: provider, id_token: id_token, nonce: nonce}.merge(proof), "OIDC")
     end
     private :oidc_body
 
     def login_answer(response)
       if response.status == 202
         values = object(response, {"mfa_required" => :boolean, "challenge" => :string})
-        unless values["mfa_required"] && /\Asrm1_[A-Za-z0-9_-]{43}\z/.match?(values["challenge"])
+        unless values["mfa_required"] && MFA_CHALLENGE.match?(values["challenge"])
           raise ProtocolError, "invalid MFA challenge response"
         end
         return MfaRequired.new(values["challenge"])
@@ -126,15 +144,116 @@ module Strongroom
     end
 
     def submit_mfa(challenge:, code:)
-      challenge = challenge.challenge if challenge.is_a?(MfaRequired)
-      unless challenge.is_a?(String) && /\Asrm1_[A-Za-z0-9_-]{43}\z/.match?(challenge) &&
-          code.is_a?(String) && code.bytesize <= 27
-        raise InvalidRequest, "invalid MFA proof"
-      end
+      challenge = mfa_challenge(challenge)
+      raise InvalidRequest, "invalid MFA proof" unless code.is_a?(String) && code.bytesize <= MFA_CODE_BYTES
       body = JSON.generate(challenge: challenge, code: code)
       authenticated(request(:post, "auth/mfa", body: body))
     rescue JSON::GeneratorError
       raise InvalidRequest, "invalid MFA payload", cause: nil
+    end
+
+    # Starts TOTP enrollment for `token`'s member and returns a redacted
+    # `MfaEnrollment`: show its `otpauth_uri` as a QR code (and `secret` for
+    # manual entry), then `confirm_mfa` with a code from the authenticator.
+    # Beginning again replaces a pending seed; an active one raises `MfaEnrolled`.
+    def begin_mfa(token:)
+      response = request(:post, "auth/mfa/begin", token: Token.coerce(token), refusable: true)
+      values = object(response, {"secret" => :string, "otpauth_uri" => :string})
+      secret, uri = values["secret"], values["otpauth_uri"]
+      unless secret.match?(TOTP_SECRET) && uri.bytesize <= 2048 && uri.match?(OTPAUTH) &&
+          uri.split("?", 2).last.split("&").include?("secret=#{secret}")
+        raise ProtocolError, "invalid MFA enrollment response"
+      end
+      MfaEnrollment.new(secret: secret, otpauth_uri: uri)
+    end
+
+    # Activates the pending TOTP seed with a current `code` and returns the
+    # redacted `RecoveryCodes`: ten, or none when another second factor
+    # already holds a set. A wrong code raises `InvalidRequest`.
+    def confirm_mfa(token:, code:)
+      raise InvalidRequest, "invalid MFA code" unless mfa_code?(code)
+      response = request(:post, "auth/mfa/confirm", token: Token.coerce(token), body: json_body({code: code}, "MFA"),
+        refusable: true)
+      RecoveryCodes.new(object(response, {"recovery_codes" => :recovery_codes}).fetch("recovery_codes"))
+    end
+
+    # Removes TOTP (and its recovery codes, unless a passkey still relies on
+    # them). Existing sessions stay. Needs a step-up proof, as `link_oidc`.
+    def remove_mfa(token:, password: nil, code: nil, ceremony: nil, assertion: nil)
+      body = json_body(step_up_proof(password, code, ceremony, assertion), "MFA removal")
+      request(:post, "auth/mfa/remove", token: Token.coerce(token), body: body, status: 204, refusable: true)
+      nil
+    end
+
+    # Passkey ceremonies. Each `begin_*` returns a frozen Hash: the opaque
+    # `"ceremony"` handle to send back with the browser's credential, and the
+    # browser `"options"` (`{"publicKey" => ...}`) for
+    # `navigator.credentials.get` (login, factor, step-up) or `.create`
+    # (registration). The browser's credential JSON is the `assertion:` or
+    # `attestation:` Hash.
+
+    # Passwordless login with a discoverable passkey.
+    def begin_passkey_login
+      passkey_options("auth/passkey/begin", {})
+    end
+
+    # Returns the `IssuedSession` a verified login assertion opens. A passkey
+    # login is already multi-factor: it never answers `MfaRequired`.
+    def finish_passkey_login(ceremony:, assertion:)
+      body = json_body(ceremony_proof(ceremony, assertion), "passkey login")
+      authenticated(request(:post, "auth/passkey/finish", body: body, refusable: true))
+    end
+
+    # A passkey as the second factor of an `MfaRequired` login.
+    def begin_passkey_factor(challenge:)
+      passkey_options("auth/mfa/passkey/begin", {challenge: mfa_challenge(challenge)})
+    end
+
+    def finish_passkey_factor(challenge:, ceremony:, assertion:)
+      fields = {challenge: mfa_challenge(challenge)}.merge(ceremony_proof(ceremony, assertion))
+      authenticated(request(:post, "auth/mfa/passkey/finish", body: json_body(fields, "passkey factor"),
+        refusable: true))
+    end
+
+    # A passkey step-up bound to `token`'s session: run it in the browser,
+    # then pass `ceremony:` and `assertion:` to a guarded change (OIDC
+    # link/unlink, passkey registration/removal, MFA removal) made with the
+    # same session.
+    def begin_passkey_step_up(token:)
+      passkey_options("auth/passkey/step-up/begin", {}, token: Token.coerce(token))
+    end
+
+    # Registers a passkey for `token`'s member. Needs a step-up proof, as
+    # `link_oidc`; `display_name:` is the account name the authenticator shows.
+    def begin_passkey_registration(token:, password: nil, code: nil, ceremony: nil, assertion: nil, display_name: nil)
+      raise InvalidRequest, "invalid display name" unless display_name.nil? || passkey_name?(display_name)
+      fields = step_up_proof(password, code, ceremony, assertion)
+      fields[:display_name] = display_name unless display_name.nil?
+      passkey_options("auth/passkey/register/begin", fields, token: Token.coerce(token))
+    end
+
+    # Completes a registration with the browser's attestation and the member's
+    # `label` for the passkey. Returns a redacted `PasskeyRegistration`.
+    def finish_passkey_registration(token:, ceremony:, attestation:, label:)
+      unless ceremony?(ceremony) && attestation.is_a?(Hash) && passkey_name?(label)
+        raise InvalidRequest, "invalid passkey registration"
+      end
+      body = json_body({ceremony: ceremony, attestation: attestation, label: label}, "passkey registration")
+      response = request(:post, "auth/passkey/register/finish", token: Token.coerce(token), body: body, status: 201,
+        refusable: true)
+      values = object(response, {"credential_id" => :uuid, "recovery_codes" => :recovery_codes})
+      PasskeyRegistration.new(credential_id: values["credential_id"],
+        recovery_codes: RecoveryCodes.new(values["recovery_codes"]))
+    end
+
+    # Removes one of the member's passkeys and ends the sessions it opened.
+    # Needs a step-up proof; the kernel refuses to remove the last login.
+    def remove_passkey(token:, credential_id:, password: nil, code: nil, ceremony: nil, assertion: nil)
+      raise InvalidRequest, "invalid credential ID" unless canonical_uuid?(credential_id)
+      fields = {credential_id: credential_id}.merge(step_up_proof(password, code, ceremony, assertion))
+      request(:post, "auth/passkey/remove", token: Token.coerce(token), body: json_body(fields, "passkey removal"),
+        status: 204, refusable: true)
+      nil
     end
 
     def authenticated(response)
@@ -148,54 +267,56 @@ module Strongroom
       raise InvalidRequest, "invalid login payload", cause: nil
     end
 
-    def begin_passkey_login
-      passkey_options("auth/passkey/begin", {})
-    end
-
-    def finish_passkey_login(ceremony:, assertion:)
-      login_answer(request(:post, "auth/passkey/finish", body: JSON.generate(ceremony: ceremony, assertion: assertion)))
-    end
-
-    def begin_passkey_factor(challenge:)
-      challenge = challenge.challenge if challenge.is_a?(MfaRequired)
-      passkey_options("auth/mfa/passkey/begin", {challenge: challenge})
-    end
-
-    def finish_passkey_factor(challenge:, ceremony:, assertion:)
-      challenge = challenge.challenge if challenge.is_a?(MfaRequired)
-      login_answer(request(:post, "auth/mfa/passkey/finish",
-        body: JSON.generate(challenge: challenge, ceremony: ceremony, assertion: assertion)))
-    end
-
-    def begin_passkey_registration(token:, password: nil, code: nil)
-      passkey_options("auth/passkey/register/begin", {password: password, code: code}, token: token)
-    end
-
-    def finish_passkey_registration(token:, ceremony:, attestation:, label:)
-      response = request(:post, "auth/passkey/register/finish", token: token, status: 201,
-        body: JSON.generate(ceremony: ceremony, attestation: attestation, label: label))
-      JSON.parse(response.body)
-    rescue JSON::ParserError
-      raise ProtocolError, "invalid passkey registration response", cause: nil
-    end
-
-    def remove_passkey(token:, credential_id:, password: nil, code: nil)
-      request(:post, "auth/passkey/remove", token: token, status: 204,
-        body: JSON.generate(credential_id: credential_id, password: password, code: code))
-      nil
-    end
-
-    def passkey_options(path, body, token: nil)
-      result = JSON.parse(request(:post, path, token: token, body: JSON.generate(body)).body)
-      unless result.is_a?(Hash) && result["ceremony"].is_a?(String) && result["options"].is_a?(Hash)
+    def passkey_options(path, fields, token: nil)
+      response = request(:post, path, token: token, body: json_body(fields, "passkey"), refusable: true)
+      values = object(response, {"ceremony" => :string, "options" => :hash})
+      unless ceremony?(values["ceremony"]) && values["options"]["publicKey"].is_a?(Hash)
         raise ProtocolError, "invalid passkey options"
       end
-      result
-    rescue JSON::ParserError
-      raise ProtocolError, "invalid passkey options", cause: nil
+      deep_freeze(values)
     end
-    private :passkey_options
-    private :authenticated
+
+    # The optional step-up fields a guarded change accepts, without nulls. A
+    # passkey proof is `ceremony` and `assertion` together.
+    def step_up_proof(password, code, ceremony, assertion)
+      unless (password.nil? || password.is_a?(String)) && (code.nil? || mfa_code?(code)) &&
+          (ceremony.nil? && assertion.nil? || ceremony?(ceremony) && assertion.is_a?(Hash))
+        raise InvalidRequest, "invalid step-up proof"
+      end
+      {password: password, code: code, ceremony: ceremony, assertion: assertion}.compact
+    end
+
+    def ceremony_proof(ceremony, assertion)
+      raise InvalidRequest, "invalid passkey assertion" unless ceremony?(ceremony) && assertion.is_a?(Hash)
+      {ceremony: ceremony, assertion: assertion}
+    end
+
+    def mfa_challenge(challenge)
+      challenge = challenge.challenge if challenge.is_a?(MfaRequired)
+      raise InvalidRequest, "invalid MFA challenge" unless challenge.is_a?(String) && MFA_CHALLENGE.match?(challenge)
+      challenge
+    end
+
+    def mfa_code?(code) = code.is_a?(String) && !code.empty? && code.bytesize <= MFA_CODE_BYTES
+    def ceremony?(value) = value.is_a?(String) && CEREMONY.match?(value)
+
+    # The kernel's rule for passkey labels and display names.
+    def passkey_name?(name)
+      return false unless name.is_a?(String) && name.bytesize <= 128
+      name = name.dup.force_encoding(Encoding::UTF_8)
+      name.valid_encoding? && !name.match?(/\A[[:space:]]*\z/) && !name.match?(/\p{Cc}/)
+    end
+
+    # A JSON body within the kernel's 16 KiB request bound.
+    def json_body(fields, what)
+      body = JSON.generate(fields)
+      raise InvalidRequest, "#{what} request too large" if body.bytesize > 16_384
+      body
+    rescue JSON::GeneratorError, EncodingError
+      raise InvalidRequest, "invalid #{what} payload", cause: nil
+    end
+    private :authenticated, :passkey_options, :step_up_proof, :ceremony_proof, :mfa_challenge, :mfa_code?,
+      :ceremony?, :passkey_name?, :json_body
 
     def session(token:)
       metadata(request(:get, "me", token: Token.coerce(token)))
@@ -564,6 +685,7 @@ module Strongroom
       when "credential_changed" then raise CredentialChanged, "the identity's password credential changed"
       when "account_disabled" then raise AccountDisabled, "account is disabled"
       when "no_active_credential" then raise NoActiveCredential, "account has no active password"
+      when "mfa_enrolled" then raise MfaEnrolled, "TOTP is already enrolled"
       else raise ProtocolError, "invalid service response"
       end
     end
@@ -622,6 +744,9 @@ module Strongroom
       when :boolean then value == true || value == false
       when :uuid_or_nil then value.nil? || canonical_uuid?(value)
       when :count then value.is_a?(Integer) && value >= 0
+      when :hash then value.is_a?(Hash)
+      when :recovery_codes then value.is_a?(Array) && value.size <= 10 && value.all? { kind?(it, :recovery_code) }
+      when :recovery_code then value.is_a?(String) && value.match?(RECOVERY_CODE)
       else value.is_a?(String)
       end
     end

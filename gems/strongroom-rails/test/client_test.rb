@@ -8,9 +8,9 @@ class ClientTest < Minitest::Test
   def issued_headers = {"set-cookie" => "__Host-strongroom_session_users=#{wire}; Path=/; Secure; HttpOnly"}
 
   def test_passkey_factor_relays_options_and_publishes_session_after_finish
-    challenge = "srm1_#{"A" * 43}"
+    challenge, ceremony = "srm1_#{"A" * 43}", "sr1_#{"C" * 43}"
     transport = QueueTransport.new(
-      response(data: {"ceremony" => "handle", "options" => {"publicKey" => {"challenge" => "browser"}}}),
+      response(data: {"ceremony" => ceremony, "options" => {"publicKey" => {"challenge" => "browser"}}}),
       response(data: fixture("login"), headers: issued_headers),
       response(data: fixture("session"))
     )
@@ -21,7 +21,7 @@ class ClientTest < Minitest::Test
     issued = auth.finish_passkey_factor(challenge: pending, ceremony: options.fetch("ceremony"), assertion: {"id" => "browser-id"})
     assert_equal wire, issued.token.reveal
     assert_equal "/accounts/users/auth/mfa/passkey/finish", transport.requests[1][:path]
-    assert_equal({"challenge" => challenge, "ceremony" => "handle", "assertion" => {"id" => "browser-id"}},
+    assert_equal({"challenge" => challenge, "ceremony" => ceremony, "assertion" => {"id" => "browser-id"}},
       JSON.parse(transport.requests[1][:body]))
   end
 
