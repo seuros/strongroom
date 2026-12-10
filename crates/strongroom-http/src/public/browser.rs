@@ -1,11 +1,11 @@
-//! Exact-origin CORS and custom-header protection for authentication mutations.
+//! Allowlisted-origin CORS and custom-header protection for authentication mutations.
 //! The intent header is not an authentication credential or a secret CSRF token.
 
 use super::response::ApiError;
-use rama::http::header::{self, InvalidHeaderValue};
+use rama::http::header;
 use rama::http::service::web::response::IntoResponse;
 use rama::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
-use strongroom_core::config::BrowserConfig;
+use strongroom_core::config::{BrowserConfig, BrowserOrigin};
 
 pub(super) const INTENT_HEADER: &str = "x-strongroom-request";
 /// Seconds a browser may reuse a preflight answer (Chromium caps it at 7200).
@@ -13,7 +13,7 @@ const PREFLIGHT_MAX_AGE: &str = "600";
 
 #[derive(Debug)]
 pub(super) struct BrowserPolicy {
-    origins: Box<[HeaderValue]>,
+    origins: Box<[BrowserOrigin]>,
 }
 
 #[derive(Debug)]
@@ -22,19 +22,20 @@ pub(super) struct OriginPermit {
 }
 
 impl BrowserPolicy {
-    pub fn new(config: &BrowserConfig) -> Result<Self, InvalidHeaderValue> {
-        let origins = config
-            .allowed_origins
-            .iter()
-            .map(|origin| HeaderValue::from_str(origin.as_str()))
-            .collect::<Result<_, _>>()?;
-        Ok(Self { origins })
+    pub fn new(config: &BrowserConfig) -> Self {
+        Self { origins: config.allowed_origins.clone().into_boxed_slice() }
+    }
+
+    fn allows(&self, origin: &HeaderValue) -> bool {
+        origin
+            .to_str()
+            .is_ok_and(|origin| self.origins.iter().any(|allowed| allowed.matches(origin)))
     }
 
     pub fn check(&self, headers: &HeaderMap, mutation: bool) -> Result<OriginPermit, ApiError> {
         let origin = one(headers, "origin")?;
         let origin = match origin {
-            Some(origin) if self.origins.contains(origin) => Some(origin.clone()),
+            Some(origin) if self.allows(origin) => Some(origin.clone()),
             Some(_) => return Err(ApiError::FORBIDDEN),
             None => {
                 let fetch = one(headers, "sec-fetch-site")?;

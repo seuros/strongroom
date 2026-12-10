@@ -490,7 +490,7 @@ length.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `allowed_origins` | `[]` | Up to 32 exact origins allowed to call with credentials: HTTPS, or HTTP on loopback |
+| `allowed_origins` | `[]` | Up to 32 origins allowed to call with credentials: exact HTTPS origins, HTTP on loopback, or `https://*.<domain>` for every subdomain of a domain of two labels or more (same port, not the domain itself) |
 
 With the default empty list, any request carrying an `Origin` header is refused.
 

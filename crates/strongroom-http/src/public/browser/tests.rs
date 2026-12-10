@@ -4,9 +4,11 @@ use strongroom_core::config::BrowserOrigin;
 
 fn policy() -> BrowserPolicy {
     BrowserPolicy::new(&BrowserConfig {
-        allowed_origins: vec![BrowserOrigin::new("https://app.example.test").expect("origin")],
+        allowed_origins: vec![
+            BrowserOrigin::new("https://app.example.test").expect("origin"),
+            BrowserOrigin::new("https://*.tenant.test").expect("subdomains"),
+        ],
     })
-    .expect("policy")
 }
 
 fn headers(values: &[(&'static str, &'static str)]) -> HeaderMap {
@@ -28,6 +30,16 @@ fn origin_and_intent_require_exact_single_values() {
         (vec![("origin", "https://app.example.test/")], true, false),
         (vec![("origin", "https://app.example.test:443")], true, false),
         (vec![("origin", "https://app.example.test.evil.test")], true, false),
+        (vec![("origin", "https://acme.tenant.test")], true, true),
+        (vec![("origin", "https://a.b.tenant.test")], true, true),
+        (vec![("origin", "https://tenant.test")], true, false),
+        (vec![("origin", "https://.tenant.test")], true, false),
+        (vec![("origin", "https://ACME.tenant.test")], true, false),
+        (vec![("origin", "http://acme.tenant.test")], true, false),
+        (vec![("origin", "https://acme.tenant.test:8443")], true, false),
+        (vec![("origin", "https://acme.tenant.test.evil.test")], true, false),
+        (vec![("origin", "https://eviltenant.test")], true, false),
+        (vec![("origin", "https://evil.test/.tenant.test")], true, false),
         (
             vec![("origin", "https://app.example.test"), ("origin", "https://app.example.test")],
             true,
@@ -56,6 +68,8 @@ fn preflight_is_exact_and_does_not_reflect_untrusted_origins_or_headers() {
         ("https://app.example.test", "POST", "content-type, x-strongroom-request", true),
         ("https://app.example.test", "POST", "X-Strongroom-Request", true),
         ("https://evil.example.test", "POST", "x-strongroom-request", false),
+        ("https://acme.tenant.test", "POST", "x-strongroom-request", true),
+        ("https://acme.tenant.test.evil.test", "POST", "x-strongroom-request", false),
         ("null", "POST", "x-strongroom-request", false),
         ("https://app.example.test", "DELETE", "x-strongroom-request", false),
         ("https://app.example.test", "POST", "content-type", false),

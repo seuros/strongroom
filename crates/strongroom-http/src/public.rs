@@ -119,7 +119,7 @@ impl PublicState {
             passwords: config.passwords,
             session_slots: Semaphore::new(usize::from(config.server.max_session_requests.get())),
             clients: ClientResolver::new(&config.server.trusted_proxies),
-            browser: BrowserPolicy::new(&config.browser)?,
+            browser: BrowserPolicy::new(&config.browser),
             accounts: accounts::configure(config)?,
             identity_tags: IdentityTags::default(),
             tokens: None,
