@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0](https://github.com/seuros/strongroom/compare/v0.11.0...v0.12.0) (2026-12-10)
+
+
+### Features
+
+* **strongroomd:** allow https://*.&lt;domain&gt; browser origins ([5feba3c](https://github.com/seuros/strongroom/commit/5feba3c6a9c5d0bcef9dc82f4f4710345c7fe76b))
+
 ## [0.11.0](https://github.com/seuros/strongroom/compare/v0.10.0...v0.11.0) (2026-12-08)
 
 
