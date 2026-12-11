@@ -405,3 +405,78 @@ fn delegated_grants_upgrade_is_scoped_private_and_replaces_only_active_bodies() 
     assert!(!sql.contains("lock_timeout"));
     assert!(!sql.contains("EXCEPTION WHEN"));
 }
+
+#[test]
+fn passwordless_registration_upgrade_is_scoped_private_and_keeps_signatures_and_lock_order() {
+    let sql = PASSWORDLESS_REGISTRATION_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
+    assert!(!sql.contains("{{"));
+    assert!(!sql.contains("strongroom."));
+    assert!(sql.contains(
+        "ALTER TABLE another_project.registration_bindings ALTER COLUMN credential_id DROP NOT NULL;"
+    ));
+    // Replaced in place: same signatures, so callers and grants stay valid.
+    assert!(!sql.contains("DROP FUNCTION"));
+    assert!(!sql.contains("CREATE FUNCTION"));
+    let functions = [
+        ("register_password_identity", "(\n    uuid, uuid, text, text, text, text, bytea\n)"),
+        ("issue_recovery_token", "(uuid, uuid, text, text, bytea, bigint)"),
+        ("complete_recovery", "(uuid, uuid, bytea, text)"),
+    ];
+    for (function, _) in functions {
+        assert_eq!(
+            sql.matches(&format!("CREATE OR REPLACE FUNCTION another_project.{function}(")).count(),
+            1,
+            "{function}"
+        );
+    }
+    assert_eq!(sql.matches("FROM PUBLIC;").count(), functions.len());
+    for (function, arguments) in functions {
+        assert!(
+            sql.contains(&format!("REVOKE ALL ON FUNCTION another_project.{function}{arguments}")),
+            "{function}"
+        );
+    }
+    // A NULL hash creates no credential; any other is stored as before.
+    let register =
+        &sql[sql.find("FUNCTION another_project.register_password_identity(").unwrap()..];
+    let register = &register[..register.find("\n$$;").expect("end of function")];
+    let guard = register.find("IF p_hash IS NOT NULL THEN").expect("hash guard");
+    assert!(guard < register.find("INSERT INTO another_project.credentials").expect("insert"));
+    // The user, then the identity, then the namespace's access rows, then the
+    // credential, before any write: 011's order.
+    for (function, waits) in [
+        ("issue_recovery_token(", &["FOR SHARE OF a, app, ag;", "FOR SHARE OF c;"][..]),
+        ("complete_recovery(", &["FOR SHARE OF a, app, ag;", "FOR UPDATE OF c;"][..]),
+    ] {
+        let body =
+            &sql[sql.find(&format!("FUNCTION another_project.{function}")).expect("function")..];
+        let body = &body[..body.find("\n$$;").expect("end of function")];
+        let user = body.find("FOR UPDATE OF u;").expect("user lock");
+        let mut previous = body.find("FOR UPDATE OF i;").expect("identity lock");
+        assert!(user < previous, "{function}");
+        for step in waits {
+            let at = body.find(step).unwrap_or_else(|| panic!("{function}: {step}"));
+            assert!(previous < at, "{function}: {step}");
+            previous = at;
+        }
+        for write in [
+            "UPDATE another_project.tokens",
+            "INSERT INTO another_project.tokens",
+            "UPDATE another_project.sessions",
+            "UPDATE another_project.credentials",
+            "INSERT INTO another_project.credentials",
+        ] {
+            if let Some(at) = body.find(write) {
+                assert!(previous < at, "{function}: {write} before its locks");
+            }
+        }
+        // A first password only for a principal with no password at all.
+        assert!(
+            body.contains("WHERE c.user_id = holder_user AND c.kind = 'password'"),
+            "{function}"
+        );
+    }
+    let complete = &sql[sql.find("FUNCTION another_project.complete_recovery(").unwrap()..];
+    assert!(complete.contains("PERFORM another_project.revoke_user_delegated_grants(p_org, "));
+    assert!(complete.contains("t.kind = 'recovery' AND t.state = 'Issued'"));
+}

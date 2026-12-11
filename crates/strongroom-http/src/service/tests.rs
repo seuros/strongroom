@@ -167,6 +167,45 @@ async fn browsers_and_wrong_keys_are_refused_before_any_work() {
 }
 
 #[tokio::test]
+async fn a_registration_may_omit_its_password_or_send_null_but_not_another_type() {
+    let plain: RegistrationBody<'_> = decode(REGISTRATION.as_bytes()).expect("registration");
+    std::assert_matches!(plain.password.map(|p| p.0), Some(Cow::Borrowed("correct horse battery")));
+    let escaped = REGISTRATION.replace("correct horse", r"correct\u0020horse");
+    let escaped: RegistrationBody<'_> = decode(escaped.as_bytes()).expect("escaped password");
+    std::assert_matches!(escaped.password.map(|p| p.0), Some(Cow::Owned(s)) if s == "correct horse battery");
+    let app = served(state_with(|config| {
+        config.registration_limits.identity_burst = u16::MAX.try_into().expect("nonzero");
+    }));
+    let edit = |field: &str, value: Option<serde_json::Value>| {
+        let mut body: serde_json::Value = serde_json::from_str(REGISTRATION).expect("payload");
+        let fields = body.as_object_mut().expect("object");
+        match value {
+            Some(value) => fields.insert(field.to_owned(), value),
+            None => fields.remove(field),
+        };
+        body.to_string()
+    };
+    let busy = (StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({"error": "server busy"}));
+    let malformed = (StatusCode::BAD_REQUEST, serde_json::json!({"error": "invalid json"}));
+    // Omitted or null is a registration without a password: it passes the
+    // boundary and reaches the (closed) database. Another type does not.
+    for (body, (status, expected)) in [
+        (edit("password", None), busy.clone()),
+        (edit("password", Some(serde_json::Value::Null)), busy),
+        (edit("password", Some(7.into())), malformed.clone()),
+        (edit("password", Some(serde_json::json!(["x"]))), malformed),
+    ] {
+        let reply = send(
+            &app,
+            call(Method::POST, "/accounts/users/service/registrations", &[], body.clone()),
+        )
+        .await;
+        assert_eq!(reply.status, status, "{body}");
+        assert_eq!(error(&reply), expected, "{body}");
+    }
+}
+
+#[tokio::test]
 async fn registrations_are_validated_at_the_boundary() {
     // One identity, many attempts: lift its budget out of the way.
     let app = served(state_with(|config| {

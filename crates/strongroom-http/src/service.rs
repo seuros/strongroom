@@ -331,6 +331,8 @@ fn authorize(headers: &HeaderMap, key: &ServiceKeyDigest) -> Result<(), ApiError
 }
 
 /// `POST .../registrations` payload. Strings borrow unless JSON escapes force a copy.
+/// `password` may be omitted or `null`: the principal then has no password
+/// credential until a recovery link sets one. `""` is a password, and refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegistrationBody<'a> {
@@ -340,9 +342,14 @@ struct RegistrationBody<'a> {
     identity_kind: Cow<'a, str>,
     #[serde(borrow)]
     identity: Cow<'a, str>,
-    #[serde(borrow)]
-    password: Cow<'a, str>,
+    #[serde(borrow, default)]
+    password: Option<RegistrationPassword<'a>>,
 }
+
+// Serde's borrowing specialization applies to a direct Cow field, not Option<Cow>.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct RegistrationPassword<'a>(#[serde(borrow)] Cow<'a, str>);
 
 #[derive(Serialize)]
 struct RegistrationResponse {
@@ -471,7 +478,7 @@ async fn registration(
         external_id: &body.external_id,
         identity_kind: &body.identity_kind,
         identity: &identity,
-        password: &body.password,
+        password: body.password.as_ref().map(|value| value.0.as_ref()),
     };
     let receipt = state.db.run(|db| register(db, account.scope, request, &state.passwords)).await?;
     let status = if receipt.created { StatusCode::CREATED } else { StatusCode::OK };

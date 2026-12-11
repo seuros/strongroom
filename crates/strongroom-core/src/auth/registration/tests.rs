@@ -5,7 +5,7 @@ const VALID: RegistrationRequest<'static> = RegistrationRequest {
     external_id: "user-42",
     identity_kind: "email",
     identity: " New.User@Example.TEST ",
-    password: "correct horse battery",
+    password: Some("correct horse battery"),
 };
 
 #[test]
@@ -74,6 +74,8 @@ fn debug_and_errors_never_show_the_password() {
     let debug = format!("{VALID:?}");
     assert!(!debug.contains("correct horse"), "{debug}");
     assert!(debug.contains("<redacted>"), "{debug}");
+    let without = format!("{:?}", RegistrationRequest { password: None, ..VALID });
+    assert!(without.contains("password: None"), "{without}");
     let refusal = RegistrationError::InvalidPassword(PasswordRefusal::TooShort);
     assert_eq!(refusal.to_string(), "password refused: password is too short");
 }

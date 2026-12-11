@@ -579,6 +579,97 @@ async fn postgres_recovery_completes_once_ends_every_session_and_refuses_unverif
 
 #[tokio::test]
 #[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_a_registration_without_a_password_gets_its_first_through_recovery() {
+    let mut config = config();
+    let pool = prepared(&mut config).await;
+    let Apps { public, service } = apps(&pool, &config);
+    let registrations = "/accounts/users/service/registrations";
+    let omitted = json!({
+        "external_id": "app-21", "identity_kind": "email", "identity": "Bare@Example.test",
+    });
+    let created = send(&service, call(Method::POST, registrations, &[], omitted.to_string())).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let receipt = body(&created);
+    assert_eq!(receipt["identity_state"], "Unverified");
+    // A replay, with a null password or with one, is the same receipt.
+    let mut nulled = omitted.clone();
+    nulled["password"] = serde_json::Value::Null;
+    for replay in [nulled.to_string(), registration("app-21", "bare@example.test", "any password")]
+    {
+        let replayed = send(&service, call(Method::POST, registrations, &[], replay)).await;
+        assert_eq!((replayed.status, body(&replayed)), (StatusCode::OK, receipt.clone()));
+    }
+    // A null password registers without one too; an empty one is refused.
+    let mut other = nulled.clone();
+    other["external_id"] = "app-22".into();
+    other["identity"] = "nulled@example.test".into();
+    let created = send(&service, call(Method::POST, registrations, &[], other.to_string())).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let empty = send(
+        &service,
+        call(Method::POST, registrations, &[], registration("app-23", "empty@example.test", "")),
+    )
+    .await;
+    assert_eq!(
+        (empty.status, body(&empty)),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error": "invalid_password", "reason": "too_short"})
+        )
+    );
+    let credentials: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM credentials c JOIN identities i ON i.user_id = c.user_id
+         WHERE i.value IN ('bare@example.test', 'nulled@example.test', 'empty@example.test')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("credentials");
+    assert_eq!(credentials, 0);
+
+    // Verified, it still has no password: every login is the wrong-password answer.
+    let verifications = "/accounts/users/service/verifications";
+    let user = json!({ "user_id": receipt["user_id"] }).to_string();
+    let issued = send(&service, call(Method::POST, verifications, &[], user)).await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.text());
+    let token = body(&issued)["token"].as_str().expect("token").to_owned();
+    assert_eq!(body(&send(&public, confirm(&token)).await), json!({ "status": "verified" }));
+    for password in ["", "correct horse battery"] {
+        let refused = send(&public, login("bare@example.test", password)).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.text(), r#"{"error":"invalid credentials"}"#);
+    }
+
+    let link = recovery_link(&service, "bare@example.test").await;
+    assert_eq!(link["user_id"], receipt["user_id"]);
+    let token = link["token"].as_str().expect("token");
+    let recovered = send(&public, recovering(token, "staple battery horse")).await;
+    assert_eq!(recovered.status, StatusCode::OK, "{}", recovered.text());
+    assert_eq!(body(&recovered), json!({ "status": "recovered" }));
+    let session = send(&public, login("bare@example.test", "staple battery horse")).await;
+    assert_eq!(session.status, StatusCode::OK, "{}", session.text());
+    assert_eq!(me(&public, &bearer(&session)).await["user_id"], receipt["user_id"]);
+
+    let metas: Vec<(String, String)> = sqlx::query_as(
+        "SELECT event_type, meta::text FROM events WHERE user_id = $1
+           AND event_type IN ('Register', 'RecoveryComplete') ORDER BY xact_id, id",
+    )
+    .bind(receipt["user_id"].as_str().expect("user").parse::<Uuid>().expect("uuid"))
+    .fetch_all(&pool)
+    .await
+    .expect("events");
+    let metas: Vec<(String, serde_json::Value)> = metas
+        .into_iter()
+        .map(|(kind, meta)| (kind, serde_json::from_str(&meta).expect("meta")))
+        .collect();
+    assert_eq!(metas.len(), 2, "{metas:?}");
+    assert_eq!(metas[0], ("Register".to_owned(), json!({ "credential_id": null })));
+    assert_eq!(metas[1].0, "RecoveryComplete");
+    assert_eq!(metas[1].1["revoked_credential_id"], serde_json::Value::Null);
+    drop_schema(pool, &config).await;
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
 async fn postgres_password_change_rotates_the_caller_onto_the_new_password_and_ends_the_rest() {
     let mut config = config();
     let pool = prepared(&mut config).await;

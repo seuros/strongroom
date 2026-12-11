@@ -1,11 +1,17 @@
 //! Self-service registration, for the application's server on the service
-//! listener: one new principal per external ID, with an unverified email
-//! identity and a password the kernel hashes itself.
+//! listener.
+//!
+//! One new principal per external ID, with an unverified email identity and,
+//! optionally, a password the kernel hashes itself.
+//!
+//! Without a password the principal has no password credential, so no password
+//! logs it in; a recovery link, once the address is verified, sets the first.
 //!
 //! The receipt is keyed by the application's own external ID. Replaying the
-//! same external ID and identity returns it and writes nothing; the password
-//! is neither checked, hashed again nor replaced. A registration whose address
-//! was never verified can be cancelled, which deletes the principal it made.
+//! same external ID and identity returns it and writes nothing, with or without
+//! a password; the password is neither checked, hashed again nor replaced. A
+//! registration whose address was never verified can be cancelled, which
+//! deletes the principal it made.
 
 use std::fmt;
 
@@ -26,7 +32,9 @@ pub struct RegistrationRequest<'a> {
     pub external_id: &'a str,
     pub identity_kind: &'a str,
     pub identity: &'a str,
-    pub password: &'a str,
+    /// `None` registers the principal without a password credential. An empty
+    /// password is a password, which the policy refuses.
+    pub password: Option<&'a str>,
 }
 
 /// The principal a registration created, or the one an exact replay found.
@@ -102,7 +110,8 @@ pub struct Cancellation {
     pub identity_id: Uuid,
 }
 
-/// Registers one principal in `scope`, hashing the password with Argon2id.
+/// Registers one principal in `scope`, hashing the password, if any, with
+/// Argon2id. Without one, no credential is created and nothing is hashed.
 ///
 /// Known outcomes (a replay, a conflicting binding, a taken identity) are read
 /// before the password policy and any hash work, so a retry costs a lookup and
@@ -133,7 +142,9 @@ pub async fn register(
     if let Some(receipt) = receipt {
         return receipt.replay(&digest);
     }
-    passwords.check(request.password).map_err(RegistrationError::InvalidPassword)?;
+    if let Some(password) = request.password {
+        passwords.check(password).map_err(RegistrationError::InvalidPassword)?;
+    }
     let taken: bool = sqlx::query_scalar(IDENTITY_TAKEN_SQL)
         .bind(scope.org_id)
         .bind(request.identity_kind)
@@ -143,7 +154,10 @@ pub async fn register(
         .map_err(crate::Error::from)?;
     (!taken).ok_or(RegistrationError::IdentityTaken)?;
 
-    let hash = hash_password(request.password).await?;
+    let hash = match request.password {
+        Some(password) => Some(hash_password(password).await?),
+        None => None,
+    };
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await
@@ -165,7 +179,7 @@ pub async fn register(
 
 /// Withdraws the registration bound to `external_id` while its identity is unverified.
 ///
-/// The user, account, grant, identity, credential, links, sessions and receipt
+/// The user, account, grant, identity, credential (if any), links, sessions and receipt
 /// are deleted in one transaction with a `RegistrationCancel` event; earlier
 /// events are kept. The address and the external ID are free again afterwards.
 ///
@@ -283,7 +297,7 @@ impl fmt::Debug for RegistrationRequest<'_> {
             .field("external_id", &self.external_id)
             .field("identity_kind", &self.identity_kind)
             .field("identity", &self.identity)
-            .field("password", &"<redacted>")
+            .field("password", &self.password.map(|_| "<redacted>"))
             .finish()
     }
 }

@@ -27,7 +27,8 @@ use strongroom_core::config::{PasswordPolicy, PasswordRefusal, RecoveryTtl, Unve
 use super::passwords::{attempt, wait_for_login};
 use super::provision::{FIXTURE as IMPORT, import};
 use super::registration::{
-    NEW_USER, NEW_USER_LOGIN, issued, registered, scope, while_a_login_holds_the_user,
+    BARE_USER, NEW_USER, NEW_USER_LOGIN, NEW_USER_PASSWORD, issued, registered, scope,
+    while_a_login_holds_the_user,
 };
 
 const REPLACEMENT: &str = include_str!("../fixtures/replace_password.toml");
@@ -212,8 +213,8 @@ fn completing(
 async fn a_recovery_link_replaces_the_password_once_and_ends_every_session_in_the_namespace() {
     let (pool, schema) = seeded_database("recover").await;
     let receipt = verified(&pool).await;
-    let first = login_as(&pool, NEW_USER.password).await.expect("login");
-    let second = login_as(&pool, NEW_USER.password).await.expect("another family");
+    let first = login_as(&pool, NEW_USER_PASSWORD).await.expect("login");
+    let second = login_as(&pool, NEW_USER_PASSWORD).await.expect("another family");
     let successor = rotated(
         rotate_session_in_scope(&pool, &first.token, sessions(), scope(0)).await.expect("rotate"),
     );
@@ -271,7 +272,7 @@ async fn a_recovery_link_replaces_the_password_once_and_ends_every_session_in_th
             .expect("session states");
     assert_eq!(states, ["Revoked", "Revoked", "Revoked"], "every family, rotated rows included");
     assert_matches!(
-        login_as(&pool, NEW_USER.password).await,
+        login_as(&pool, NEW_USER_PASSWORD).await,
         Err(Error::Auth(AuthError::InvalidCredentials))
     );
     assert!(login_as(&pool, NEW_PASSWORD).await.expect("new password").identity_verified);
@@ -574,8 +575,8 @@ async fn the_functions_recheck_under_their_locks_refuse_foreign_hashes_and_stay_
 async fn a_password_change_keeps_the_caller_and_ends_every_other_family() {
     let (pool, schema) = seeded_database("change").await;
     let receipt = verified(&pool).await;
-    let caller = login_as(&pool, NEW_USER.password).await.expect("caller");
-    let other = login_as(&pool, NEW_USER.password).await.expect("another family");
+    let caller = login_as(&pool, NEW_USER_PASSWORD).await.expect("caller");
+    let other = login_as(&pool, NEW_USER_PASSWORD).await.expect("another family");
     let outstanding = link(&pool, ADDRESS).await;
     let live = async |token: &SessionToken| load_session_in_scope(&pool, token, scope(0)).await;
 
@@ -586,17 +587,17 @@ async fn a_password_change_keeps_the_caller_and_ends_every_other_family() {
         Err(PasswordChangeError::InvalidCredentials)
     );
     assert_matches!(
-        change(&pool, &caller.token, NEW_USER.password, "short").await,
+        change(&pool, &caller.token, NEW_USER_PASSWORD, "short").await,
         Err(PasswordChangeError::InvalidPassword(PasswordRefusal::TooShort))
     );
     let unknown = SessionToken::generate().expect("token");
     assert_matches!(
-        change(&pool, &unknown, NEW_USER.password, NEW_PASSWORD).await,
+        change(&pool, &unknown, NEW_USER_PASSWORD, NEW_PASSWORD).await,
         Err(PasswordChangeError::InvalidSession)
     );
     let foreign = SessionScope { org_id: Uuid::max(), ..scope(0) };
     assert_matches!(
-        change_in(&pool, foreign, &caller.token, NEW_USER.password, NEW_PASSWORD).await,
+        change_in(&pool, foreign, &caller.token, NEW_USER_PASSWORD, NEW_PASSWORD).await,
         Err(PasswordChangeError::InvalidSession)
     );
     live(&caller.token).await.expect("refusals keep the caller's session");
@@ -604,7 +605,7 @@ async fn a_password_change_keeps_the_caller_and_ends_every_other_family() {
     assert_eq!(credentials(&pool, receipt.user_id).await.len(), 1);
 
     let changed =
-        change(&pool, &caller.token, NEW_USER.password, NEW_PASSWORD).await.expect("change");
+        change(&pool, &caller.token, NEW_USER_PASSWORD, NEW_PASSWORD).await.expect("change");
     assert_eq!(changed.session.user_id, receipt.user_id);
     assert!(changed.session.identity_verified);
     assert_eq!(live(&changed.token).await.expect("the caller continues"), changed.session);
@@ -627,7 +628,7 @@ async fn a_password_change_keeps_the_caller_and_ends_every_other_family() {
     // someone else's, so a change never takes it away.
     assert_eq!(token_state(&pool, outstanding.token_id).await, "Issued");
     assert_matches!(
-        login_as(&pool, NEW_USER.password).await,
+        login_as(&pool, NEW_USER_PASSWORD).await,
         Err(Error::Auth(AuthError::InvalidCredentials))
     );
     login_as(&pool, NEW_PASSWORD).await.expect("the new password");
@@ -674,12 +675,12 @@ async fn imported_and_graced_principals_change_their_passwords_the_same_way() {
     let request = LoginRequest { identity: "x@example.test", ..NEW_USER_LOGIN };
     let session = login_with_password(&pool, request, policy).await.expect("graced login");
     assert_matches!(
-        change_in(&pool, scope(0), &session.token, NEW_USER.password, NEW_PASSWORD).await,
+        change_in(&pool, scope(0), &session.token, NEW_USER_PASSWORD, NEW_PASSWORD).await,
         Err(PasswordChangeError::InvalidSession),
         "outside the grace the session is not live"
     );
     assert_matches!(
-        change_in(&pool, scope(1), &session.token, NEW_USER.password, NEW_PASSWORD).await,
+        change_in(&pool, scope(1), &session.token, NEW_USER_PASSWORD, NEW_PASSWORD).await,
         Err(PasswordChangeError::IdentityUnverified)
     );
     load_session_in_scope(&pool, &session.token, scope(1)).await.expect("the session is kept");
@@ -801,8 +802,8 @@ async fn recovery_and_change_step_around_a_rotation_in_flight_whose_successor_ne
     let live = async |token: &SessionToken| load_session_in_scope(&pool, token, scope(0)).await;
     // A rotation holding its session row no longer blocks a recovery (nor a
     // change): it is stepped around, never waited on or failed for.
-    let rotating = login_as(&pool, NEW_USER.password).await.expect("a session being rotated");
-    let other = login_as(&pool, NEW_USER.password).await.expect("another session");
+    let rotating = login_as(&pool, NEW_USER_PASSWORD).await.expect("a session being rotated");
+    let other = login_as(&pool, NEW_USER_PASSWORD).await.expect("another session");
     let issued = link(&pool, ADDRESS).await;
     let mut rotation = pool.begin().await.expect("rotation");
     sqlx::query("SELECT 1 FROM sessions WHERE token_digest = $1 FOR UPDATE")
@@ -934,7 +935,7 @@ async fn recovery_and_change_end_sessions_in_every_app_of_the_org_whatever_their
         .expect("session")
     };
 
-    let other_app = elsewhere(NEW_USER.password).await;
+    let other_app = elsewhere(NEW_USER_PASSWORD).await;
     let aliased = alias().await;
     let issued = link(&pool, ADDRESS).await;
     assert_eq!(recover(&pool, &issued, THIRD_PASSWORD).await.expect("recover"), Recover::Recovered);
@@ -1050,5 +1051,107 @@ async fn recovery_serializes_with_verification_cancellation_and_issuing_in_eithe
     )
     .await;
     assert_matches!(issued, Ok(RecoveryIssue::Issued(_)));
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_registration_without_a_password_sets_its_first_through_a_verified_recovery() {
+    let (pool, schema) = seeded_database("recoverbare").await;
+    let receipt = registered(&pool, BARE_USER).await;
+    // Unverified, it is refused like any unverified identity: verify first.
+    assert_matches!(
+        issue_recovery(&pool, scope(0), "email", ADDRESS, RecoveryTtl::default()).await,
+        Ok(RecoveryIssue::Unverified)
+    );
+    let token = issued(&pool, receipt.user_id).await;
+    assert_eq!(
+        consume_verification(&pool, scope(0), &token).await.expect("verify"),
+        Verify::Verified
+    );
+    assert_matches!(
+        login_as(&pool, NEW_PASSWORD).await,
+        Err(Error::Auth(AuthError::IdentityNotFound))
+    );
+
+    let issued = link(&pool, ADDRESS).await;
+    assert_eq!((issued.user_id, issued.identity_id), (receipt.user_id, receipt.identity_id));
+    // The policy still guards the first password, and a refusal uses nothing.
+    assert_matches!(
+        recover(&pool, &issued, "short").await,
+        Err(RecoveryError::InvalidPassword(PasswordRefusal::TooShort))
+    );
+    assert_eq!(token_state(&pool, issued.token_id).await, "Issued");
+    assert_eq!(credentials(&pool, receipt.user_id).await, Vec::<(String, bool)>::new());
+    assert_eq!(recover(&pool, &issued, NEW_PASSWORD).await.expect("recover"), Recover::Recovered);
+    assert_eq!(token_state(&pool, issued.token_id).await, "Consumed");
+    assert_eq!(credentials(&pool, receipt.user_id).await, [("Active".to_owned(), true)]);
+    let bound: Option<Uuid> =
+        sqlx::query_scalar("SELECT identity_id FROM credentials WHERE user_id = $1")
+            .bind(receipt.user_id)
+            .fetch_one(&pool)
+            .await
+            .expect("bound credential");
+    assert_eq!(bound, Some(receipt.identity_id));
+    let (kind, meta) = events_of(&pool, receipt.user_id).await.pop().expect("events");
+    assert_eq!(kind, "RecoveryComplete");
+    assert_eq!(meta["revoked_credential_id"], serde_json::Value::Null);
+    assert_eq!(meta["token_id"], serde_json::json!(issued.token_id));
+    let session = login_as(&pool, NEW_PASSWORD).await.expect("the first password logs in");
+    assert_eq!(session.user_id, receipt.user_id);
+    assert!(session.identity_verified);
+    assert_matches!(
+        login_as(&pool, THIRD_PASSWORD).await,
+        Err(Error::Auth(AuthError::InvalidCredentials))
+    );
+    // From here on it is an ordinary principal: the next recovery replaces it.
+    let again = link(&pool, ADDRESS).await;
+    assert_eq!(recover(&pool, &again, THIRD_PASSWORD).await.expect("again"), Recover::Recovered);
+    assert_eq!(
+        credentials(&pool, receipt.user_id).await,
+        [("Revoked".to_owned(), true), ("Active".to_owned(), true)]
+    );
+    login_as(&pool, THIRD_PASSWORD).await.expect("the replacement logs in");
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_first_password_is_only_for_a_principal_that_never_had_one() {
+    let (pool, schema) = seeded_database("recoverfirst").await;
+    let receipt = registered(&pool, BARE_USER).await;
+    let token = issued(&pool, receipt.user_id).await;
+    consume_verification(&pool, scope(0), &token).await.expect("verify");
+    let issued = link(&pool, ADDRESS).await;
+    // A password credential bound to another identity of the principal, even a
+    // revoked one, means this is not a first password: no link, and the link
+    // issued before completes nothing.
+    let other: Uuid = sqlx::query_scalar(
+        "INSERT INTO identities (org_id, user_id, kind, value, state)
+         VALUES ($1, $2, 'email', 'second@example.test', 'Verified') RETURNING id",
+    )
+    .bind(ORG)
+    .bind(receipt.user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("second identity");
+    let hash = hash_password(THIRD_PASSWORD).await.expect("hash");
+    sqlx::query(
+        "INSERT INTO credentials (user_id, identity_id, kind, state, secret_hash)
+         VALUES ($1, $2, 'password', 'Revoked', $3)",
+    )
+    .bind(receipt.user_id)
+    .bind(other)
+    .bind(&hash)
+    .execute(&pool)
+    .await
+    .expect("other credential");
+    assert_matches!(
+        issue_recovery(&pool, scope(0), "email", ADDRESS, RecoveryTtl::default()).await,
+        Ok(RecoveryIssue::NotFound)
+    );
+    assert_eq!(recover(&pool, &issued, NEW_PASSWORD).await.expect("refused"), Recover::Invalid);
+    assert_eq!(token_state(&pool, issued.token_id).await, "Issued");
+    assert_eq!(credentials(&pool, receipt.user_id).await, [("Revoked".to_owned(), true)]);
     cleanup(&pool, &schema).await;
 }

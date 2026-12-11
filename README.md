@@ -652,7 +652,9 @@ passwords, keys or tokens.
 
 A namespace with `register = true` lets the application's server create
 accounts, issue verification links and follow what happens to its accounts.
-Strongroom hashes the password itself (Argon2id) and never sends mail.
+Strongroom hashes the password itself (Argon2id) and never sends mail. The
+password is optional: see [Registering without a
+password](#registering-without-a-password).
 
 ```toml
 [server]
@@ -722,15 +724,16 @@ export STRONGROOM_USERS_SERVICE_KEY="srk1_$(head -c 32 /dev/urandom | base64 | t
 ### `POST /accounts/<name>/service/registrations`
 
 Body `{"external_id", "identity_kind": "email", "identity", "password"}`;
-unknown fields are refused.
+unknown fields are refused. `password` may be omitted or `null`; `""` is a
+password, which the policy refuses.
 
 | Answer | When |
 | --- | --- |
-| `201 {"user_id", "identity_id", "identity_state": "Unverified"}` | Created: a user, an `Active` account in the org, a `Granted` app grant, an unverified email identity, an active password credential, a receipt and a `Register` event, in one transaction |
-| `200` with the same body | A replay of the same `external_id` and identity (any spelling the canonical form shares, any password): nothing is written, and the password is neither checked against the policy, hashed again nor replaced. `identity_state` is the identity's current state |
+| `201 {"user_id", "identity_id", "identity_state": "Unverified"}` | Created: a user, an `Active` account in the org, a `Granted` app grant, an unverified email identity, an active password credential (only when a password is given), a receipt and a `Register` event (`meta.credential_id` is `null` without a password), in one transaction |
+| `200` with the same body | A replay of the same `external_id` and identity (any spelling the canonical form shares, any password or none): nothing is written, and the password is neither checked against the policy, hashed again nor replaced. `identity_state` is the identity's current state |
 | `409 {"error": "binding_conflict"}` | The `external_id` is bound to a different identity |
 | `409 {"error": "identity_taken"}` | Another principal holds the identity; concurrent registrations of one identity leave exactly one account |
-| `422 {"error": "invalid_password", "reason": "too_short" \| "too_long" \| "invalid"}` | The `[passwords]` policy refused it (`invalid`: a NUL character) |
+| `422 {"error": "invalid_password", "reason": "too_short" \| "too_long" \| "invalid"}` | A password was given and the `[passwords]` policy refused it (`invalid`: a NUL character) |
 | `400 {"error": "invalid registration request"}` | A malformed `external_id` (1 to 256 bytes, no surrounding spaces or controls), another identity kind, or an address that is not plausibly one |
 
 Receipts live in `registration_bindings`, apart from operator imports:
@@ -740,11 +743,40 @@ Receipts live in `registration_bindings`, apart from operator imports:
 answers before any hashing. It is meant for the application's server; do not
 pass it on to whoever is signing up (answer "check your mail" either way).
 
+#### Registering without a password
+
+Leave `password` out (or send `null`) and the account is created with its
+unverified email identity and no password credential. No password logs it
+in: a login for its address answers `401 invalid credentials` after the same
+work as for an address nobody holds, grace period or not. The person sets a
+first password through [password recovery](#password-recovery), which needs a
+verified address:
+
+1. Issue a verification link (`POST .../service/verifications`) and mail it.
+2. The person confirms it (`POST /accounts/<name>/verify`).
+3. Issue a recovery link (`POST .../service/recoveries`) and mail it, or hand
+   it to the page that just confirmed the address. Before step 2 this answers
+   `409 identity_unverified`.
+4. The person chooses the password (`POST /accounts/<name>/recovery`); the
+   `RecoveryComplete` event has `meta.revoked_credential_id: null`. The
+   password is bound to the identity and logs in from then on.
+
+A recovery link sets a first password only for an account that holds no
+password credential at all; one whose password was revoked still gets `404`.
+To know whether the address was confirmed, replay the registration (its
+`identity_state`) or read `IdentityVerify` in the event feed.
+
+Such an account is still open to squatting until it is verified: whoever
+registers an address they do not own cannot log in, but whatever the
+application bound to that `external_id` reaches the mailbox's owner once they
+verify and recover. Keep nothing on an unverified registration that the
+owner should not inherit, or cancel it instead.
+
 ### `POST /accounts/<name>/service/registrations/cancel`
 
 Body `{"external_id"}`. Withdraws a registration whose address was never
 verified, such as one made with somebody else's address: the user, its
-account, grant, identity, credential, links, sessions and receipt are deleted
+account, grant, identity, credential (if it has one), links, sessions and receipt are deleted
 in one transaction, and a `RegistrationCancel` event is written; earlier events
 are kept. Afterwards the address and the external ID can be registered again.
 The application decides when (for example, unverified sign-ups older than a
@@ -905,7 +937,7 @@ address is matched as stored (surrounding whitespace stripped, lowercased).
 | Answer | When |
 | --- | --- |
 | `201 {"token", "expires_at", "user_id"}` | A recovery link (`srr1_` + 43 base64url characters) valid for `recovery_ttl_minutes`, with a `RecoveryIssue` event. The identity's earlier unused recovery links are revoked, whichever app issued them |
-| `404 {"error": "not found"}` | No identity holds the address in this namespace, or its account is not `Active`, its app grant not `Granted`, the app not `Active`, the identity `Disabled`, or its password credential revoked. Nothing is written |
+| `404 {"error": "not found"}` | No identity holds the address in this namespace, or its account is not `Active`, its app grant not `Granted`, the app not `Active`, the identity `Disabled`, or its password credential revoked (an account with no password credential at all gets a link: see [Registering without a password](#registering-without-a-password)). Nothing is written |
 | `409 {"error": "identity_unverified"}` | Otherwise usable, but its address was never verified. Nothing is written |
 | `400 {"error": "invalid recovery request"}` | Another identity kind, or a value no identity can hold |
 | `429 {"error": "recovery issue rate limited"}` with `Retry-After` | `[recovery_issue_limits]`, charged for unknown addresses too |
@@ -951,8 +983,8 @@ preflights answered for those) and `[recovery_limits]` per client.
 
 The link is looked up first, so an unknown or expired one costs no hash work;
 then the new password must pass `[passwords]`. In one transaction Strongroom
-then consumes the link, revokes the identity's password credential and adds an
-Argon2id one, revokes every live session of the user in the org (in every app,
+then consumes the link, revokes the identity's password credential (if it
+has none at all, this sets the first one) and adds an Argon2id one, revokes every live session of the user in the org (in every app,
 whatever credential issued it; every family, one `Revoke` event each, in the
 feed of the session's app) and revokes the user's other recovery links. A
 session being rotated or logged out at that very moment is left to that

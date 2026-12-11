@@ -11,11 +11,13 @@ use strongroom_core::auth::verification::{
 use strongroom_core::config::{PasswordPolicy, PasswordRefusal, UnverifiedGrace, VerificationTtl};
 use strongroom_core::machines::identity::IdentityState;
 
+pub const NEW_USER_PASSWORD: &str = "correct horse battery";
+
 pub const NEW_USER: RegistrationRequest<'static> = RegistrationRequest {
     external_id: "app-user-7",
     identity_kind: "email",
     identity: "New.User@Example.test",
-    password: "correct horse battery",
+    password: Some(NEW_USER_PASSWORD),
 };
 
 /// The seeded namespace, admitting unverified identities for `hours`.
@@ -60,7 +62,7 @@ pub const NEW_USER_LOGIN: LoginRequest<'static> = LoginRequest {
     app_id: APP,
     identity_kind: "email",
     identity: "new.user@example.test",
-    password: NEW_USER.password,
+    password: NEW_USER_PASSWORD,
 };
 
 #[tokio::test]
@@ -110,7 +112,7 @@ async fn registration_creates_one_unverified_principal_and_replays_without_rehas
     // gets the receipt and changes nothing: no second hash, no replacement.
     let replay = RegistrationRequest {
         identity: " NEW.USER@example.TEST",
-        password: "a different password",
+        password: Some("a different password"),
         ..NEW_USER
     };
     assert_eq!(registered(&pool, replay).await, RegistrationReceipt { created: false, ..receipt });
@@ -137,7 +139,7 @@ async fn registration_creates_one_unverified_principal_and_replays_without_rehas
             "taken",
         ),
         (
-            RegistrationRequest { external_id: "app-user-10", password: "short", ..NEW_USER },
+            RegistrationRequest { external_id: "app-user-10", password: Some("short"), ..NEW_USER },
             "short",
         ),
         (
@@ -640,5 +642,98 @@ async fn a_replay_is_answered_from_its_receipt_before_the_password_policy() {
         register(&pool, scope(0), fresh, &stricter).await,
         Err(RegistrationError::InvalidPassword(PasswordRefusal::TooShort))
     );
+    cleanup(&pool, &schema).await;
+}
+
+/// `NEW_USER` without a password.
+pub const BARE_USER: RegistrationRequest<'static> =
+    RegistrationRequest { password: None, ..NEW_USER };
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_registration_without_a_password_creates_no_credential_replays_and_cancels() {
+    let (pool, schema) = seeded_database("registerbare").await;
+    let before = counts(&pool).await;
+    let receipt = registered(&pool, BARE_USER).await;
+    assert!(receipt.created);
+    assert_eq!(receipt.identity_state, IdentityState::Unverified);
+    let after = counts(&pool).await;
+    assert_eq!(
+        after,
+        [before[0] + 1, before[1] + 1, before[2], before[3] + 1, before[4] + 1, before[5]],
+        "a principal, its identity, a receipt and an event; no credential"
+    );
+    let stored: (String, String, String, Option<Uuid>, i64) = sqlx::query_as(
+        "SELECT a.state, g.state, i.state, b.credential_id,
+                (SELECT count(*) FROM credentials c WHERE c.user_id = i.user_id)
+         FROM identities i JOIN accounts a ON a.user_id = i.user_id AND a.org_id = i.org_id
+         JOIN app_grants g ON g.user_id = i.user_id AND g.app_id = $2
+         JOIN registration_bindings b ON b.identity_id = i.id WHERE i.id = $1",
+    )
+    .bind(receipt.identity_id)
+    .bind(APP)
+    .fetch_one(&pool)
+    .await
+    .expect("registered principal");
+    assert_eq!(
+        stored,
+        ("Active".to_owned(), "Granted".to_owned(), "Unverified".to_owned(), None, 0)
+    );
+    let meta: String =
+        sqlx::query_scalar("SELECT meta::text FROM events WHERE event_type = 'Register'")
+            .fetch_one(&pool)
+            .await
+            .expect("Register event");
+    assert_eq!(meta, r#"{"credential_id": null}"#);
+
+    // A replay, without a password or with one, answers the receipt and writes
+    // nothing: the digest covers the identity only.
+    for password in [None, Some("a password now"), Some("")] {
+        let replay =
+            RegistrationRequest { identity: "NEW.user@example.test", password, ..NEW_USER };
+        assert_eq!(
+            registered(&pool, replay).await,
+            RegistrationReceipt { created: false, ..receipt },
+            "{password:?}"
+        );
+    }
+    assert_eq!(counts(&pool).await, after);
+    // An empty password is a password, and the policy refuses it.
+    let empty = RegistrationRequest {
+        external_id: "app-user-8",
+        identity: "x@example.test",
+        password: Some(""),
+        ..NEW_USER
+    };
+    assert_matches!(
+        register(&pool, scope(0), empty, &PasswordPolicy::default()).await,
+        Err(RegistrationError::InvalidPassword(PasswordRefusal::TooShort))
+    );
+    assert_eq!(counts(&pool).await, after);
+
+    // No credential, so no password logs in, verified or graced: the answer
+    // and the work are an unknown identity's (a dummy verification).
+    let graced = strongroom_core::auth::login::LoginPolicy {
+        ttl: SessionTtl::from_secs(3600).expect("ttl"),
+        unverified_grace: scope(1).unverified_grace,
+    };
+    for password in [NEW_USER_PASSWORD, ""] {
+        assert_matches!(
+            login_with_password(&pool, LoginRequest { password, ..NEW_USER_LOGIN }, graced).await,
+            Err(Error::Auth(AuthError::IdentityNotFound))
+        );
+    }
+
+    let cancelled = cancel_registration(&pool, scope(0), BARE_USER.external_id)
+        .await
+        .expect("cancel a registration without a password");
+    assert_eq!((cancelled.user_id, cancelled.identity_id), (receipt.user_id, receipt.identity_id));
+    let gone = counts(&pool).await;
+    assert_eq!(gone[..4], before[..4]);
+    assert_eq!(principal(&pool, receipt.user_id).await, (false, 2, 0));
+    // The address is free again, and may now come with a password.
+    let reclaimed = registered(&pool, NEW_USER).await;
+    assert!(reclaimed.created);
+    login_with_password(&pool, NEW_USER_LOGIN, graced).await.expect("a password registration");
     cleanup(&pool, &schema).await;
 }
