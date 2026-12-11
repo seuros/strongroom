@@ -321,6 +321,14 @@ registration.created   # false for a replay of the same external_id and address
 VerificationMailer.with(user: user).confirm.deliver_later   # the user, never the token
 ```
 
+`password:` may be left out: the account is created with no password, and no
+password logs it in until the person sets a first one through a recovery link
+(`issue_recovery`), which the kernel issues only once the address is verified.
+So mail the verification link first, then the recovery link. An explicit
+`password: nil` raises `Strongroom::InvalidRequest`, so a missing form field
+never registers an account without a password by accident. See the kernel's
+[Registering without a password](../../README.md#registering-without-a-password).
+
 Issue the link where the mail is built, so the token never becomes a job
 argument (ActiveJob stores and logs those):
 

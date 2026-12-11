@@ -35,6 +35,20 @@ class ServiceClientTest < Minitest::Test
                   "password" => "correct horse battery"}, JSON.parse(request[:body]))
   end
 
+  def test_a_registration_without_a_password_leaves_the_field_out
+    c, service = registering(response(status: 201, data: receipt), response(status: 201, data: receipt))
+    assert c.register(external_id: "app-7", identity: "new@example.test").created
+    assert_equal({"external_id" => "app-7", "identity_kind" => "email", "identity" => "new@example.test"},
+      JSON.parse(service.requests.first[:body]))
+    c.register(external_id: "app-8", identity: "x@example.test", password: "")
+    assert_equal "", JSON.parse(service.requests.last[:body])["password"]
+    # An explicit nil is a missing field, not a choice: refused before any request.
+    [nil, 1234, :symbol, ["x"]].each do |password|
+      assert_raises(Strongroom::InvalidRequest) { c.register(external_id: "x", identity: "x@example.test", password: password) }
+    end
+    assert_equal 2, service.requests.size
+  end
+
   def test_kernel_refusals_become_typed_errors
     cases = {
       response(status: 409, data: {"error" => "identity_taken"}) => Strongroom::IdentityTaken,

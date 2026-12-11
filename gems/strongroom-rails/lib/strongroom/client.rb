@@ -10,6 +10,9 @@ module Strongroom
     ISSUER = /\A[a-z][a-z0-9+.-]*:[!-~]{1,255}\z/
     CURSOR = /\A[A-Za-z0-9_-]{34}\z/
     IDENTITY_STATES = %w[Unverified Verified Disabled].freeze
+    # The default of #register's `password:`, telling "left out" from `nil`.
+    NO_PASSWORD = Object.new.freeze
+    private_constant :NO_PASSWORD
     # Any kernel event type, so a consumer survives the kernel adding one; the
     # feed never carries session churn (Issue, Rotate).
     EVENT_TYPE = /\A[A-Z][A-Za-z]{0,63}\z/
@@ -396,11 +399,20 @@ module Strongroom
     # Creates an account with an unverified email identity, keyed by your own
     # `external_id`. Replaying the same external ID and identity returns the
     # original receipt (`created: false`) and changes nothing.
-    def register(external_id:, identity:, password:)
-      unless [external_id, identity, password].all? { |value| value.is_a?(String) }
+    #
+    # Leave `password:` out and the account has no password until the person
+    # sets a first one through a recovery link, which needs the address
+    # verified first. An explicit `nil` is refused, so a missing form field
+    # never silently registers an account without one; an empty string is a
+    # password, and the kernel refuses it.
+    def register(external_id:, identity:, password: NO_PASSWORD)
+      passwordless = NO_PASSWORD.equal?(password)
+      unless [external_id, identity].all? { |value| value.is_a?(String) } && (passwordless || password.is_a?(String))
         raise InvalidRequest, "registration fields must be strings"
       end
-      body = JSON.generate(external_id: external_id, identity_kind: "email", identity: identity, password: password)
+      fields = {external_id: external_id, identity_kind: "email", identity: identity}
+      fields[:password] = password unless passwordless
+      body = JSON.generate(fields)
       raise InvalidRequest, "registration request too large" if body.bytesize > 16_384
       response = service_request(:post, "registrations", body: body, statuses: [200, 201])
       values = object(response, {"user_id" => :uuid, "identity_id" => :uuid, "identity_state" => :string})
