@@ -68,7 +68,11 @@ pub struct Registration<'a> {
     pub external_id: &'a str,
     pub identity_kind: &'a str,
     pub identity: &'a str,
-    pub password: &'a str,
+    /// `None` registers without a password (the field is left out): the
+    /// account has no password until a recovery link, issued once the address
+    /// is verified, sets the first one. `Some("")` is refused by the policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<&'a str>,
 }
 redacted!(Registration { external_id, identity_kind } hides { identity, password });
 

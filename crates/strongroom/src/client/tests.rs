@@ -54,7 +54,7 @@ fn secrets_and_keys_never_show_in_debug() {
         external_id: "e",
         identity_kind: "email",
         identity: "who@SECRET.test",
-        password: "SECRET",
+        password: Some("SECRET"),
     };
     assert!(!format!("{registration:?}").contains("SECRET"));
     let request = WireRequest {
@@ -206,7 +206,7 @@ async fn calls_reach_their_paths_with_the_key_and_mirror_the_wire() {
         external_id: "app-7",
         identity_kind: "email",
         identity: "new@example.test",
-        password: "correct horse battery",
+        password: Some("correct horse battery"),
     };
     assert!(client.register(&registration).await.expect("created").created);
     assert!(!client.register(&registration).await.expect("replayed").created);
@@ -279,4 +279,20 @@ fn base_urls_and_namespaces_are_checked() {
         assert!(ServiceClient::new("http://127.0.0.1:8082", bad, key()).is_err(), "{bad}");
     }
     assert!(ServiceClient::new("http://127.0.0.1:8082", "users", key()).is_ok());
+}
+
+#[test]
+fn a_registration_without_a_password_leaves_the_field_out() {
+    let registration = Registration {
+        external_id: "app-7",
+        identity_kind: "email",
+        identity: "new@example.test",
+        password: None,
+    };
+    assert_eq!(
+        serde_json::to_value(registration).expect("json"),
+        json!({"external_id": "app-7", "identity_kind": "email", "identity": "new@example.test"})
+    );
+    let with = Registration { password: Some("correct horse battery"), ..registration };
+    assert_eq!(serde_json::to_value(with).expect("json")["password"], "correct horse battery");
 }

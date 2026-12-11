@@ -215,11 +215,20 @@ async fn postgres_sdk_covers_personal_tokens_and_the_account_routes() {
             external_id: "sdk-1",
             identity_kind: "email",
             identity: "sdk@example.test",
-            password: "correct horse battery",
+            password: Some("correct horse battery"),
         })
         .await
         .expect("register");
     assert!(registered.created);
+    let passwordless = Registration {
+        external_id: "sdk-2",
+        identity_kind: "email",
+        identity: "bare-sdk@example.test",
+        password: None,
+    };
+    let bare = client.register(&passwordless).await.expect("register without a password");
+    assert!(bare.created);
+    assert!(!client.register(&passwordless).await.expect("replay").created);
     let link = client.issue_verification(registered.user_id).await.expect("link");
     assert_eq!(link.token.prefix(), "srv1");
     assert_eq!(

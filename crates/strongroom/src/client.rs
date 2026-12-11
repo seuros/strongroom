@@ -305,11 +305,13 @@ impl<T: Transport> ServiceClient<T> {
     // Accounts.
 
     /// `POST /registrations`: `created` tells a new account from a replay.
+    /// Without a password the account has none until a recovery link sets it.
     ///
     /// # Errors
     ///
     /// The documented refusals: `identity_taken`, `binding_conflict`,
-    /// `invalid_password`, a malformed request, `429`, `503`.
+    /// `invalid_password` (only when a password is given), a malformed
+    /// request, `429`, `503`.
     pub async fn register(&self, request: &Registration<'_>) -> Result<Registered, ServiceError> {
         let body = serde_json::to_vec(request)
             .map_err(|_| ServiceError::InvalidRequest { reason: None })?;
