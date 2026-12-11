@@ -7,13 +7,14 @@ use std::task::Poll;
 
 use crate::service;
 use crate::test_support::{Captured, Headers, PendingBody, closed_pool, from_peer, request, send};
+use admission::Budget;
 use audit::LoginAudit;
 use rama::http::Method;
 use rama::http::body::Body;
 use std::net::IpAddr;
 use strongroom_core::auth::session::SessionToken;
 use strongroom_core::config::LoginLimits;
-use throttle_machines::{GcraParams, KeyedGcra};
+use throttle_machines::KeyedGcra;
 
 const CONFIG: &str = include_str!("../../tests/fixtures/config.toml");
 
@@ -298,7 +299,7 @@ fn admission_keys_follow_identity_scope_without_retaining_plaintext() {
 #[tokio::test]
 async fn global_budget_refuses_before_polling_body_and_does_not_block_logout() {
     let mut state = admission_state();
-    state.login.global = KeyedGcra::new(GcraParams::from_rate(1.0 / 3600.0, 1));
+    state.login.global = Budget::hourly(1);
     let app = service(router(state));
     let invalid = send(&app, request(Method::POST, "/auth/login", &[], "{")).await;
     assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
@@ -335,12 +336,12 @@ async fn identity_budget_refuses_before_database_even_if_app_or_password_changes
 async fn full_identity_store_fails_closed_without_resetting_existing_budget() {
     let mut state = admission_state();
     // One shard makes collision/capacity behavior deterministic in this test.
-    state.login.identities = KeyedGcra::with_hasher(
-        state.login.identities.params(),
+    state.login.identities = Budget::new(KeyedGcra::with_hasher(
+        state.login.identities.policy(),
+        std::num::NonZeroUsize::MIN,
         std::num::NonZeroUsize::MIN,
         std::hash::RandomState::new(),
-    )
-    .max_keys_per_shard(1);
+    ));
     let body: LoginBody<'_> = serde_json::from_str(LOGIN_BODY).expect("body");
     state.login.check_identity(&body).expect("first attempt");
     let state = Arc::new(state);
@@ -390,7 +391,7 @@ async fn park<F: Future + Unpin>(future: &mut F) {
 #[tokio::test]
 async fn slow_bodies_hold_reader_slots_and_cannot_starve_other_clients() {
     let mut state = admission_state();
-    state.login.clients = KeyedGcra::new(GcraParams::from_rate(1.0 / 3600.0, 3));
+    state.login.clients = Budget::hourly(3);
     let state = Arc::new(state);
     let slow = |peer: &str, polls: &Arc<AtomicUsize>| {
         let body = Body::new(PendingBody(Arc::clone(polls)));
@@ -555,7 +556,7 @@ async fn login_decisions_are_logged_and_counted_without_credentials() {
 #[tokio::test]
 async fn junk_from_one_client_does_not_spend_another_clients_budget() {
     let mut state = admission_state();
-    state.login.clients = KeyedGcra::new(GcraParams::from_rate(1.0 / 3600.0, 3));
+    state.login.clients = Budget::hourly(3);
     let app = service(router(state));
     let junk = |peer: &str| from_peer(request(Method::POST, "/auth/login", &[], "{"), ip(peer));
     let flood = statuses(&app, (0..23).map(|_| junk("198.51.100.66"))).await;
@@ -571,7 +572,7 @@ async fn forwarded_for_is_only_believed_from_trusted_proxies() {
         config.server.trusted_proxies =
             vec![strongroom_core::config::TrustedProxy::new("10.0.0.0/8").expect("block")];
     });
-    state.login.clients = KeyedGcra::new(GcraParams::from_rate(1.0 / 3600.0, 2));
+    state.login.clients = Budget::hourly(2);
     let app = service(router(state));
     let junk = |peer: &str, forwarded: &str| {
         let req = request(Method::POST, "/auth/login", &[("x-forwarded-for", forwarded)], "{");

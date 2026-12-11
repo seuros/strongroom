@@ -19,12 +19,12 @@ anyhow = "1.0.104"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "getrandom", "password-hash", "zeroize"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
 bcrypt = "0.19.3"
-breaker-machines = { version = "0.24.0", default-features = false, features = ["async"] }
+breaker-machines = { version = "0.27.2", default-features = false, features = ["async"] }
 fair-machines = "0.7.0"
 getrandom = "0.4.3"
 jiff = { version = "0.2.39", features = ["serde"] }
 jiff-sqlx = { version = "0.2.1", features = ["postgres"] }
-probabilistic-machines = "0.3.0"
+probabilistic-machines = "0.6.0"
 rama = { version = "0.4.0", features = ["http"] }
 ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 rama-http-backend = "0.4.0"
@@ -42,11 +42,11 @@ sqlx = { version = "0.9.0", default-features = false, features = [
     "tls-rustls-ring-webpki",
     "uuid",
 ] }
-state-machines = "0.34.0"
+state-machines = "0.36.2"
 subtle = "2.6.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-throttle-machines = "0.5.0"
+throttle-machines = { version = "0.6.1", features = ["std"] }
 tokio = "1.54.1"
 webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation", "conditional-ui"] }
 webauthn-authenticator-rs = { version = "0.6.2", default-features = false, features = ["softpasskey", "softtoken"] }

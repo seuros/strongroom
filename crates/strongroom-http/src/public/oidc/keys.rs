@@ -35,13 +35,12 @@ impl std::fmt::Debug for Provider {
 impl Provider {
     pub fn new(policy: OidcProvider) -> Self {
         Self {
-            breaker: AsyncCircuitBreaker::builder("oidc-jwks")
-                // Loads are spaced >= 60 s apart, so the window must span
-                // several of them or three failures can never coincide.
-                .failure_threshold(3)
-                .failure_window_secs(600.0)
-                .half_open_timeout_secs(300.0)
-                .build_async(),
+            // Loads are spaced >= 60 s apart, so the window must span several
+            // of them or three failures can never coincide.
+            breaker: AsyncCircuitBreaker::new(
+                "oidc-jwks",
+                crate::db::breaker_policy(3, Duration::from_secs(600), Duration::from_secs(300), 2),
+            ),
             policy,
             cache: Mutex::default(),
         }
@@ -72,7 +71,7 @@ impl Provider {
         if cache.attempted.is_some_and(|last| last.elapsed() < Duration::from_secs(60)) {
             return Err(ApiError::Saturated);
         }
-        let ticket = self.breaker.try_acquire().map_err(|_| ApiError::Saturated)?;
+        let ticket = self.breaker.admit().map_err(|_| ApiError::Saturated)?;
         cache.attempted = Some(Instant::now());
         let loaded = self.load().await;
         ticket.complete(loaded.as_ref().map(|_| ()).map_err(|_| ())).unwrap_or_default();

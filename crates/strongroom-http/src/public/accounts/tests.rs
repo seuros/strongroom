@@ -1,8 +1,8 @@
 use super::super::*;
+use crate::public::admission::Budget;
 use crate::service;
 use crate::test_support::{Headers, Reply, closed_pool, request, send};
 use sqlx::PgPool;
-use throttle_machines::{GcraParams, KeyedGcra};
 
 const BASE: &str = include_str!("../../../tests/fixtures/config.toml");
 const ACCOUNTS: &str = include_str!("../../../tests/fixtures/accounts.toml");
@@ -132,7 +132,7 @@ async fn namespace_preflight_uses_fixed_methods_and_exact_trusted_origins() {
 #[tokio::test]
 async fn namespace_routes_share_the_same_global_admission_budget() {
     let mut state = state();
-    state.login.global = KeyedGcra::new(GcraParams::from_rate(1.0 / 3600.0, 1));
+    state.login.global = Budget::hourly(1);
     let app = service(router(state));
     let first = send(&app, request(Method::POST, "/accounts/users/auth/login", &[], "{")).await;
     assert_eq!(first.status, StatusCode::BAD_REQUEST);

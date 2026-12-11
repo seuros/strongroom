@@ -25,9 +25,9 @@
 
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::net::IpAddr;
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fair_machines::{KeyedFair, Lane};
 use sha2::{Digest, Sha256};
@@ -35,7 +35,7 @@ use strongroom_core::config::{
     KeyedRate, LoginLimits, PasswordChangeLimits, Rate, RecoveryIssueLimits, RecoveryLimits,
     RegistrationLimits, RotationLimits, VerificationIssueLimits, VerifyLimits,
 };
-use throttle_machines::{Decision, GcraParams, KeyedGcra};
+use throttle_machines::{GcraPolicy, KeyedGcra, Refusal};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
@@ -101,11 +101,11 @@ impl Limiter {
 #[derive(Debug)]
 pub struct LoginAdmission {
     pub(super) readers: Semaphore,
-    pub(super) clients: KeyedGcra<IpAddr>,
-    pub(super) global: KeyedGcra<()>,
+    pub(super) clients: Budget<IpAddr>,
+    pub(super) global: Budget<()>,
     pub(super) workers: Semaphore,
     orgs: Orgs,
-    pub(super) identities: KeyedGcra<[u8; 32]>,
+    pub(super) identities: Budget<[u8; 32]>,
 }
 
 const ORG_LANES: usize = 64;
@@ -150,39 +150,39 @@ impl Drop for OrgSlot<'_> {
 /// server, so the budgets are router-wide and per identity, never per client.
 #[derive(Debug)]
 pub struct RegistrationAdmission {
-    global: KeyedGcra<()>,
+    global: Budget<()>,
     workers: Semaphore,
-    identities: KeyedGcra<[u8; 32]>,
+    identities: Budget<[u8; 32]>,
 }
 
 /// New verification links: router-wide, then per user (no mail-bombing).
 #[derive(Debug)]
 pub struct IssueAdmission {
-    global: KeyedGcra<()>,
-    users: KeyedGcra<Uuid>,
+    global: Budget<()>,
+    users: Budget<Uuid>,
 }
 
 /// Followed verification links on the public listener.
 #[derive(Debug)]
 pub struct VerifyAdmission {
-    clients: KeyedGcra<IpAddr>,
-    global: KeyedGcra<()>,
+    clients: Budget<IpAddr>,
+    global: Budget<()>,
 }
 
 /// New recovery links: router-wide before the body, then per identity (no
 /// mail-bombing an address, whether or not it has an account).
 #[derive(Debug)]
 pub struct RecoveryIssueAdmission {
-    global: KeyedGcra<()>,
-    identities: KeyedGcra<[u8; 32]>,
+    global: Budget<()>,
+    identities: Budget<[u8; 32]>,
 }
 
 /// Followed recovery links on the public listener: per client and router-wide,
 /// then a work slot for the hash.
 #[derive(Debug)]
 pub struct RecoveryAdmission {
-    clients: KeyedGcra<IpAddr>,
-    global: KeyedGcra<()>,
+    clients: Budget<IpAddr>,
+    global: Budget<()>,
     workers: Semaphore,
 }
 
@@ -190,8 +190,8 @@ pub struct RecoveryAdmission {
 /// application's server, so the budgets are router-wide and per user.
 #[derive(Debug)]
 pub struct PasswordChangeAdmission {
-    global: KeyedGcra<()>,
-    users: KeyedGcra<Uuid>,
+    global: Budget<()>,
+    users: Budget<Uuid>,
     workers: Semaphore,
 }
 
@@ -200,26 +200,103 @@ pub struct PasswordChangeAdmission {
 /// can ask.
 #[derive(Debug)]
 pub struct RotationAdmission {
-    clients: KeyedGcra<IpAddr>,
-    global: KeyedGcra<()>,
-    sessions: KeyedGcra<[u8; 32]>,
+    clients: Budget<IpAddr>,
+    global: Budget<()>,
+    sessions: Budget<[u8; 32]>,
 }
 
 /// One router-wide budget for a route family without a key of its own.
 #[derive(Debug)]
 pub struct RouteBudget {
     limiter: Limiter,
-    budget: KeyedGcra<()>,
+    budget: Budget<()>,
 }
 
-fn keyed<K: Hash + Eq>(key: KeyedRate) -> KeyedGcra<K> {
-    let Rate { attempts, period, burst } = key.rate;
-    let rate = f64::from(attempts.get()) / f64::from(period.get());
-    KeyedGcra::new(GcraParams::from_rate(rate, u32::from(burst.get())))
-        .max_keys_per_shard(usize::from(key.keys_per_shard.get()))
+/// A [`KeyedGcra`] on its own monotonic clock, started when it is built.
+#[derive(Debug)]
+pub struct Budget<K> {
+    gcra: KeyedGcra<K>,
+    epoch: Instant,
 }
 
-fn global(rate: Rate) -> KeyedGcra<()> {
+impl<K: Hash + Eq> Budget<K> {
+    pub(super) fn new(gcra: KeyedGcra<K>) -> Self {
+        Self { gcra, epoch: Instant::now() }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn policy(&self) -> GcraPolicy {
+        self.gcra.policy()
+    }
+
+    /// Keys tracked, recovered ones not yet swept included.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.gcra.len()
+    }
+
+    /// `burst` attempts, then one an hour: a budget a test spends at once.
+    #[cfg(test)]
+    pub(crate) fn hourly(burst: u64) -> Self {
+        let one = NonZeroU64::MIN;
+        let burst = NonZeroU64::new(burst).expect("non-zero burst");
+        Self::new(KeyedGcra::new(
+            GcraPolicy::per(Duration::from_secs(3600), one, burst).expect("policy"),
+        ))
+    }
+
+    /// [`check`](Self::check) at `now` on this budget's clock.
+    #[cfg(test)]
+    pub(super) fn check_at<Q>(&self, key: &Q, now: Duration) -> Result<(), Duration>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
+    {
+        self.gcra.check_with_retry_after(key, now).map(drop).map_err(|(_, wait)| wait)
+    }
+
+    /// Spends one admission for `key` now, or answers how long to wait.
+    fn check<Q>(&self, key: &Q) -> Result<(), Duration>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
+    {
+        match self.gcra.check_with_retry_after(key, self.epoch.elapsed()) {
+            Ok(_) => Ok(()),
+            Err((Refusal::Throttled | Refusal::Full, wait)) => Err(wait),
+            // A TAT past Duration::MAX: unreachable for configured rates. Fail
+            // closed with a short hint rather than a never.
+            Err((Refusal::Overflow, _)) => Err(Duration::from_secs(1)),
+        }
+    }
+}
+
+/// `attempts` per `period` seconds, `burst` back to back from idle.
+pub(super) fn policy(rate: Rate) -> GcraPolicy {
+    let Rate { attempts, period, burst } = rate;
+    // A non-zero period of at most 65535 s and a burst of at most 65535
+    // intervals always fit a Duration.
+    GcraPolicy::per(
+        Duration::from_secs(period.get().into()),
+        NonZeroU64::from(attempts),
+        NonZeroU64::from(burst),
+    )
+    .expect("configured rates are finite and non-zero")
+}
+
+/// The shard count the store sizing rule assumes.
+pub(super) const SHARDS: NonZeroUsize = NonZeroUsize::new(16).expect("16 is non-zero");
+
+fn keyed<K: Hash + Eq>(key: KeyedRate) -> Budget<K> {
+    Budget::new(KeyedGcra::with_hasher(
+        policy(key.rate),
+        SHARDS,
+        NonZeroUsize::from(key.keys_per_shard),
+        RandomState::new(),
+    ))
+}
+
+fn global(rate: Rate) -> Budget<()> {
     keyed(KeyedRate { rate, keys_per_shard: NonZeroU16::MIN })
 }
 
@@ -240,17 +317,8 @@ pub fn identity_key(domain: &[u8], org: Uuid, kind: &str, identity: &str) -> [u8
     hash.finalize().into()
 }
 
-fn allow(limiter: Limiter, decision: Decision<f64>) -> Result<(), ApiError> {
-    if decision.allowed {
-        Ok(())
-    } else {
-        // Configuration supplies finite, positive GCRA parameters. Still
-        // fail closed if a future implementation supplies an invalid hint.
-        Err(ApiError::Throttled(
-            limiter,
-            Duration::try_from_secs_f64(decision.retry_after).unwrap_or(Duration::from_secs(1)),
-        ))
-    }
+fn allow(limiter: Limiter, decision: Result<(), Duration>) -> Result<(), ApiError> {
+    decision.map_err(|wait| ApiError::Throttled(limiter, wait))
 }
 
 impl LoginAdmission {

@@ -2,18 +2,39 @@
 //! requests are refused at once instead of each waiting out the acquire timeout.
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use breaker_machines::AsyncCircuitBreaker;
+use breaker_machines::{AsyncCircuitBreaker, Policy, Recovery, Threshold};
 use sqlx::PgPool;
 
 use crate::metrics::Metrics;
 use crate::public::response::ApiError;
 
-const FAILURES: usize = 5;
-const WINDOW_SECS: f64 = 10.0;
-const COOLDOWN_SECS: f64 = 5.0;
+const FAILURES: u32 = 5;
+const WINDOW: Duration = Duration::from_secs(10);
+const COOLDOWN: Duration = Duration::from_secs(5);
+
+/// `failures` failed calls within `window` open the circuit; after `cooldown`
+/// (no jitter) one probe at a time runs, and `successes` successful probes
+/// close it. No failure-rate rule and no concurrency cap.
+///
+/// # Panics
+///
+/// On a zero count or window, which only a programming error supplies.
+pub(crate) fn breaker_policy(
+    failures: u32,
+    window: Duration,
+    cooldown: Duration,
+    successes: u32,
+) -> Policy {
+    let nonzero = |count| NonZeroU32::new(count).expect("a non-zero breaker count");
+    let threshold = Threshold::new(Some(nonzero(failures)), None, 0).expect("a count threshold");
+    let recovery = Recovery::new(cooldown, 0.0, nonzero(successes), NonZeroU32::MIN)
+        .expect("no jitter is valid");
+    Policy::new(threshold, window, recovery, None).expect("a non-zero window")
+}
 
 #[derive(Clone)]
 pub struct Db {
@@ -29,20 +50,17 @@ impl Db {
     #[must_use]
     pub fn new(pool: PgPool, metrics: Arc<Metrics>) -> Self {
         let (opened, closed) = (Arc::clone(&metrics), Arc::clone(&metrics));
-        let breaker = AsyncCircuitBreaker::builder("postgres")
-            .failure_threshold(FAILURES)
-            .failure_window_secs(WINDOW_SECS)
-            .half_open_timeout_secs(COOLDOWN_SECS)
-            .success_threshold(1)
-            .on_open(move |_| {
-                opened.db_open(true);
-                tracing::error!("database unreachable; refusing requests");
-            })
-            .on_close(move |_| {
-                closed.db_open(false);
-                tracing::info!("database reachable again");
-            })
-            .build_async();
+        let breaker =
+            AsyncCircuitBreaker::builder("postgres", breaker_policy(FAILURES, WINDOW, COOLDOWN, 1))
+                .on_open(move |_| {
+                    opened.db_open(true);
+                    tracing::error!("database unreachable; refusing requests");
+                })
+                .on_close(move |_| {
+                    closed.db_open(false);
+                    tracing::info!("database reachable again");
+                })
+                .build_async();
         Self { pool, breaker: Arc::new(breaker), metrics }
     }
 
@@ -59,7 +77,7 @@ impl Db {
         E: Into<ApiError>,
         Fut: Future<Output = Result<T, E>>,
     {
-        let Ok(ticket) = self.breaker.try_acquire() else {
+        let Ok(ticket) = self.breaker.admit() else {
             self.metrics.db_refused();
             return Err(ApiError::DbDown(self.retry_after()));
         };
@@ -73,10 +91,7 @@ impl Db {
     }
 
     fn retry_after(&self) -> Duration {
-        self.breaker
-            .retry_after()
-            .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
-            .unwrap_or(Duration::from_secs(1))
+        self.breaker.retry_after().unwrap_or(Duration::from_secs(1))
     }
 }
 
@@ -90,7 +105,7 @@ impl fmt::Debug for Db {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Db")
             .field("pool", &self.pool)
-            .field("breaker", &self.breaker.state_name())
+            .field("breaker", &self.breaker.state().name())
             .finish_non_exhaustive()
     }
 }

@@ -24,7 +24,7 @@ async fn unreachable_database_opens_the_circuit_and_skips_the_work() {
         .await;
     assert!(!ran.load(Ordering::Relaxed));
     let Err(ApiError::DbDown(delay)) = refused else { panic!("not refused: {refused:?}") };
-    assert!(delay > Duration::ZERO && delay <= Duration::from_secs_f64(COOLDOWN_SECS));
+    assert!(delay > Duration::ZERO && delay <= COOLDOWN);
     let rendered = db.metrics().render();
     assert!(rendered.contains("strongroom_db_breaker_open 1"));
     assert!(rendered.contains("strongroom_db_breaker_refusals_total 1"));
