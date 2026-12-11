@@ -78,6 +78,35 @@ BEGIN
 END
 $$;
 
+-- The one recovery decision over facts the caller has locked: the user row,
+-- then (if any) the password credential password_credential selects, whose
+-- state is `p_selected_state` (NULL when it selects none). An active one is
+-- replaced. A principal with none at all, of any state on any identity, gets
+-- a first one only through the identity on its passwordless receipt in the org.
+-- Everything else is refused. The caller holds the user row, so no
+-- credential is added and no receipt cancelled while it decides.
+CREATE FUNCTION {{schema}}.recovery_password_decision(
+    p_user uuid, p_org uuid, p_identity uuid, p_selected_state text
+)
+RETURNS text
+LANGUAGE SQL
+STABLE
+AS $$
+SELECT CASE
+    WHEN p_selected_state = 'Active' THEN 'replace_active'
+    WHEN p_selected_state IS NOT NULL THEN 'refuse'
+    WHEN EXISTS (
+        SELECT 1 FROM {{schema}}.credentials c
+        WHERE c.user_id = p_user AND c.kind = 'password') THEN 'refuse'
+    WHEN EXISTS (
+        SELECT 1 FROM {{schema}}.registration_bindings b
+        WHERE b.identity_id = p_identity AND b.user_id = p_user AND b.org_id = p_org
+          AND b.credential_id IS NULL)
+        THEN 'set_first'
+    ELSE 'refuse'
+END
+$$;
+
 -- Migration 012's issuing; a passwordless registrant with no password
 -- credential at all gets a link too. The account, app and grant are share-locked before the
 -- credential, as in 012; the user row, locked first, keeps any credential
@@ -131,14 +160,7 @@ BEGIN
     SELECT c.state INTO current_state FROM {{schema}}.credentials c
     WHERE c.id = {{schema}}.password_credential(holder_user, target.id)
     FOR SHARE OF c;
-    IF (FOUND AND current_state <> 'Active')
-        OR (NOT FOUND AND (EXISTS (
-                SELECT 1 FROM {{schema}}.credentials c
-                WHERE c.user_id = holder_user AND c.kind = 'password')
-            OR NOT EXISTS (
-                SELECT 1 FROM {{schema}}.registration_bindings b
-                WHERE b.org_id = p_org AND b.user_id = holder_user
-                  AND b.identity_id = target.id AND b.credential_id IS NULL))) THEN
+    IF {{schema}}.recovery_password_decision(holder_user, p_org, target.id, current_state) = 'refuse' THEN
         RETURN QUERY SELECT 'not_found'::text, NULL::uuid, NULL::uuid, NULL::uuid,
                             NULL::timestamptz;
         RETURN;
@@ -183,6 +205,7 @@ DECLARE
     holder {{schema}}.identities%ROWTYPE;
     presented {{schema}}.tokens%ROWTYPE;
     replaced {{schema}}.credentials%ROWTYPE;
+    decision text;
     permitted boolean;
     new_credential uuid;
 BEGIN
@@ -237,19 +260,13 @@ BEGIN
     SELECT c.* INTO replaced FROM {{schema}}.credentials c
     WHERE c.id = {{schema}}.password_credential(holder_user, holder.id)
     FOR UPDATE OF c;
-    IF (FOUND AND replaced.state <> 'Active')
-        OR (NOT FOUND AND (EXISTS (
-                SELECT 1 FROM {{schema}}.credentials c
-                WHERE c.user_id = holder_user AND c.kind = 'password')
-            OR NOT EXISTS (
-                SELECT 1 FROM {{schema}}.registration_bindings b
-                WHERE b.org_id = p_org AND b.user_id = holder_user
-                  AND b.identity_id = holder.id AND b.credential_id IS NULL))) THEN
+    decision := {{schema}}.recovery_password_decision(holder_user, p_org, holder.id, replaced.state);
+    IF decision = 'refuse' THEN
         RETURN QUERY SELECT 'invalid'::text, NULL::uuid, NULL::uuid, NULL::uuid;
         RETURN;
     END IF;
     -- Locks it takes itself are not skipped by the sweep below.
-    IF replaced.id IS NULL THEN
+    IF decision = 'set_first' THEN
         PERFORM 1 FROM {{schema}}.sessions s
         WHERE s.user_id = holder_user AND s.org_id = p_org
           AND s.state IN ('Issued', 'Rotated') AND s.expires_at > clock_timestamp()
@@ -261,12 +278,12 @@ BEGIN
     WHERE t.id = presented.id;
     UPDATE {{schema}}.tokens t SET state = 'Revoked', updated_at = clock_timestamp()
     WHERE t.user_id = holder_user AND t.kind = 'recovery' AND t.state = 'Issued';
-    IF replaced.id IS NOT NULL THEN
+    IF decision = 'replace_active' THEN
         UPDATE {{schema}}.credentials c SET state = 'Revoked', updated_at = clock_timestamp()
         WHERE c.id = replaced.id;
     END IF;
     INSERT INTO {{schema}}.credentials (user_id, identity_id, kind, state, secret_hash)
-    VALUES (holder_user, CASE WHEN replaced.id IS NULL THEN holder.id
+    VALUES (holder_user, CASE WHEN decision = 'set_first' THEN holder.id
                               ELSE replaced.identity_id END,
             'password', 'Active', p_hash)
     RETURNING id INTO new_credential;
@@ -297,10 +314,36 @@ BEGIN
 END
 $$;
 
--- CREATE OR REPLACE keeps their grants; this says so.
+-- CREATE OR REPLACE keeps their grants; this says so. The decision is new
+-- and private like its callers.
+REVOKE ALL ON FUNCTION {{schema}}.recovery_password_decision(uuid, uuid, uuid, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION {{schema}}.register_password_identity(
     uuid, uuid, text, text, text, text, bytea
 ) FROM PUBLIC;
 REVOKE ALL ON FUNCTION {{schema}}.issue_recovery_token(uuid, uuid, text, text, bytea, bigint)
     FROM PUBLIC;
 REVOKE ALL ON FUNCTION {{schema}}.complete_recovery(uuid, uuid, bytea, text) FROM PUBLIC;
+
+-- Both entry points are SECURITY INVOKER. Preserve existing callers across
+-- the upgrade without making the helper public or granting table privileges.
+DO $$
+DECLARE
+    caller name;
+BEGIN
+    FOR caller IN
+        SELECT DISTINCT r.rolname
+        FROM pg_catalog.pg_proc p
+        CROSS JOIN LATERAL pg_catalog.aclexplode(
+            COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
+        JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
+        WHERE p.oid IN (
+            '{{schema}}.issue_recovery_token(uuid,uuid,text,text,bytea,bigint)'::regprocedure,
+            '{{schema}}.complete_recovery(uuid,uuid,bytea,text)'::regprocedure)
+          AND a.privilege_type = 'EXECUTE'
+    LOOP
+        EXECUTE format(
+            'GRANT EXECUTE ON FUNCTION {{schema}}.recovery_password_decision(uuid,uuid,uuid,text) TO %I',
+            caller);
+    END LOOP;
+END
+$$;

@@ -415,8 +415,13 @@ fn passwordless_registration_upgrade_is_scoped_private_and_keeps_signatures_and_
         "ALTER TABLE another_project.registration_bindings ALTER COLUMN credential_id DROP NOT NULL;"
     ));
     // Replaced in place: same signatures, so callers and grants stay valid.
+    // The one new function is the shared recovery decision, private too.
     assert!(!sql.contains("DROP FUNCTION"));
-    assert!(!sql.contains("CREATE FUNCTION"));
+    assert_eq!(sql.matches("CREATE FUNCTION").count(), 1);
+    assert!(sql.contains("CREATE FUNCTION another_project.recovery_password_decision("));
+    assert!(sql.contains(
+        "REVOKE ALL ON FUNCTION another_project.recovery_password_decision(uuid, uuid, uuid, text) FROM PUBLIC;"
+    ));
     let functions = [
         ("register_password_identity", "(\n    uuid, uuid, text, text, text, text, bytea\n)"),
         ("issue_recovery_token", "(uuid, uuid, text, text, bytea, bigint)"),
@@ -429,7 +434,7 @@ fn passwordless_registration_upgrade_is_scoped_private_and_keeps_signatures_and_
             "{function}"
         );
     }
-    assert_eq!(sql.matches("FROM PUBLIC;").count(), functions.len());
+    assert_eq!(sql.matches("FROM PUBLIC;").count(), functions.len() + 1);
     for (function, arguments) in functions {
         assert!(
             sql.contains(&format!("REVOKE ALL ON FUNCTION another_project.{function}{arguments}")),
@@ -470,20 +475,36 @@ fn passwordless_registration_upgrade_is_scoped_private_and_keeps_signatures_and_
                 assert!(previous < at, "{function}: {write} before its locks");
             }
         }
-        // A first password only for a passwordless registrant with no
-        // password at all.
-        assert!(
-            body.contains("WHERE c.user_id = holder_user AND c.kind = 'password'"),
-            "{function}"
-        );
-        let identity = if function == "issue_recovery_token(" { "target.id" } else { "holder.id" };
-        assert!(body.contains(&format!("b.identity_id = {identity} AND b.credential_id IS NULL")));
+        // Both ask the one decision, after the credential lock, never
+        // deciding on their own.
+        let decided = body
+            .find("another_project.recovery_password_decision(holder_user, p_org, ")
+            .unwrap_or_else(|| panic!("{function}: decision"));
+        assert!(previous < decided, "{function}: decided before its locks");
+        assert!(!body.contains("registration_bindings"), "{function}");
+        assert!(!body.contains("c.kind = 'password')"), "{function}");
     }
+    // The decision: active replaces; any other selected state, or any password
+    // at all, refuses; none at all with a passwordless receipt sets the first.
+    let decision =
+        &sql[sql.find("FUNCTION another_project.recovery_password_decision(").unwrap()..];
+    let decision = &decision[..decision.find("\n$$;").expect("end of function")];
+    for clause in [
+        "WHEN p_selected_state = 'Active' THEN 'replace_active'",
+        "WHEN p_selected_state IS NOT NULL THEN 'refuse'",
+        "WHERE c.user_id = p_user AND c.kind = 'password') THEN 'refuse'",
+        "WHERE b.identity_id = p_identity AND b.user_id = p_user AND b.org_id = p_org",
+        "AND b.credential_id IS NULL)",
+        "ELSE 'refuse'",
+    ] {
+        assert!(decision.contains(clause), "{clause}");
+    }
+    assert!(!decision.contains("FOR "), "a pure read: the callers lock");
     // Only a first password locks sessions NOWAIT, after every waiting lock;
     // the replacement keeps 013's SKIP LOCKED sweep.
     assert_eq!(sql.matches("FOR UPDATE OF s NOWAIT").count(), 1);
     let complete = &sql[sql.find("FUNCTION another_project.complete_recovery(").unwrap()..];
-    let first = complete.find("IF replaced.id IS NULL THEN").expect("first-password branch");
+    let first = complete.find("IF decision = 'set_first' THEN").expect("first-password branch");
     let nowait = complete.find("FOR UPDATE OF s NOWAIT;").expect("nowait");
     assert!(complete.find("FOR UPDATE OF c;").expect("credential") < first);
     assert!(first < nowait && nowait < complete.find("UPDATE another_project.tokens").unwrap());

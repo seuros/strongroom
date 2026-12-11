@@ -702,7 +702,11 @@ export STRONGROOM_USERS_SERVICE_KEY="srk1_$(head -c 32 /dev/urandom | base64 | t
 - The SQL functions behind registration, cancellation, links, recovery,
   password change and account control are not executable by `PUBLIC`, like the
   import functions: a serving role that does not own the schema needs
-  `GRANT EXECUTE` on them. Strongroom's migrations grant nothing to any role.
+  `GRANT EXECUTE` on them. Migration 18 preserves existing recovery callers'
+  access by granting them `EXECUTE` on the new invoker helper. If you grant
+  recovery to a role later, also grant `EXECUTE` on
+  `recovery_password_decision(uuid, uuid, uuid, text)` and `SELECT` on
+  `registration_bindings` for the passwordless receipt lookup.
   Since schema version 13 that includes the [delegated-grant](#delegated-grants)
   functions, and in particular `revoke_user_delegated_grants`, which
   suspension, sign-out everywhere, recovery, password change and password

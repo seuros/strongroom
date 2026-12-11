@@ -3,6 +3,57 @@ use strongroom_core::auth::session::SessionToken;
 
 #[tokio::test]
 #[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn version_eighteen_preserves_a_non_owner_recovery_callers_access() {
+    let (pool, schema) = database("recoveryacl").await;
+    genuine_version(&pool, &schema, 17).await;
+    seed(&pool).await;
+    // Roll the new role, all its grants and the staged upgrade back together.
+    let mut tx = pool.begin().await.expect("begin upgrade");
+    let role = format!("{schema}_serving");
+    let sql = format!(
+        "CREATE ROLE {role} NOLOGIN;
+         GRANT {role} TO CURRENT_USER;
+         GRANT USAGE ON SCHEMA {schema} TO {role};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO {role};
+         GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {schema} TO {role};"
+    );
+    sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut *tx).await.expect("v17 serving grants");
+    let upgrade = include_str!("../../migrations/018_passwordless_registration.sql");
+    sqlx::raw_sql(AssertSqlSafe(upgrade.replace("{{schema}}", schema.as_str())))
+        .execute(&mut *tx)
+        .await
+        .expect("upgrade to v18");
+    sqlx::raw_sql(AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
+        .execute(&mut *tx)
+        .await
+        .expect("serve without ownership");
+    let digest = &[0xfd_u8; 32][..];
+    let issued: String = sqlx::query_scalar(
+        "SELECT outcome FROM issue_recovery_token($1,$2,'email','user@example.com',$3,600)",
+    )
+    .bind(ORG)
+    .bind(APP)
+    .bind(digest)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("issue after upgrade");
+    assert_eq!(issued, "issued");
+    let completed: String =
+        sqlx::query_scalar("SELECT outcome FROM complete_recovery($1,$2,$3,$4)")
+            .bind(ORG)
+            .bind(APP)
+            .bind(digest)
+            .bind(&*SEED_HASH)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("complete after upgrade");
+    assert_eq!(completed, "recovered");
+    tx.rollback().await.expect("remove test role");
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
 async fn version_fourteen_preserves_password_sessions_and_guards_pending_totp() {
     const INSERT_TOTP: &str =
         "INSERT INTO credentials (user_id, kind, state, secret_hash, encrypted_secret)
