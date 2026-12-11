@@ -470,13 +470,23 @@ fn passwordless_registration_upgrade_is_scoped_private_and_keeps_signatures_and_
                 assert!(previous < at, "{function}: {write} before its locks");
             }
         }
-        // A first password only for a principal with no password at all.
+        // A first password only for a passwordless registrant with no
+        // password at all.
         assert!(
             body.contains("WHERE c.user_id = holder_user AND c.kind = 'password'"),
             "{function}"
         );
+        let identity = if function == "issue_recovery_token(" { "target.id" } else { "holder.id" };
+        assert!(body.contains(&format!("b.identity_id = {identity} AND b.credential_id IS NULL")));
     }
+    // Only a first password locks sessions NOWAIT, after every waiting lock;
+    // the replacement keeps 013's SKIP LOCKED sweep.
+    assert_eq!(sql.matches("FOR UPDATE OF s NOWAIT").count(), 1);
     let complete = &sql[sql.find("FUNCTION another_project.complete_recovery(").unwrap()..];
+    let first = complete.find("IF replaced.id IS NULL THEN").expect("first-password branch");
+    let nowait = complete.find("FOR UPDATE OF s NOWAIT;").expect("nowait");
+    assert!(complete.find("FOR UPDATE OF c;").expect("credential") < first);
+    assert!(first < nowait && nowait < complete.find("UPDATE another_project.tokens").unwrap());
     assert!(complete.contains("PERFORM another_project.revoke_user_delegated_grants(p_org, "));
     assert!(complete.contains("t.kind = 'recovery' AND t.state = 'Issued'"));
 }

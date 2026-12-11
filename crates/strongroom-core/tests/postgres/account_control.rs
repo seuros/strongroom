@@ -72,7 +72,7 @@ async fn event_count(pool: &PgPool) -> i64 {
 }
 
 /// The 55P03 a NOWAIT lock raises, from whichever error wraps it.
-fn lock_not_available(error: &Error) -> bool {
+pub fn lock_not_available(error: &Error) -> bool {
     matches!(error, Error::Db(db) if db.as_database_error()
         .and_then(sqlx::error::DatabaseError::code)
         .is_some_and(|code| code == "55P03"))

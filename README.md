@@ -747,23 +747,37 @@ pass it on to whoever is signing up (answer "check your mail" either way).
 
 Leave `password` out (or send `null`) and the account is created with its
 unverified email identity and no password credential. No password logs it
-in: a login for its address answers `401 invalid credentials` after the same
-work as for an address nobody holds, grace period or not. The person sets a
-first password through [password recovery](#password-recovery), which needs a
-verified address:
+in: a login for its address answers `401 invalid credentials`, grace period or
+not, and pays the same dummy password verification as an address nobody holds,
+so the hash work does not tell them apart. The database lookup before it is
+not identical (the identity is found, then no credential), a difference far
+below the hash's cost but not zero. The person sets a first password through
+[password recovery](#password-recovery), which needs a verified address:
 
 1. Issue a verification link (`POST .../service/verifications`) and mail it.
 2. The person confirms it (`POST /accounts/<name>/verify`).
-3. Issue a recovery link (`POST .../service/recoveries`) and mail it, or hand
-   it to the page that just confirmed the address. Before step 2 this answers
-   `409 identity_unverified`.
+3. Issue a recovery link (`POST .../service/recoveries`) and mail it. Before
+   step 2 this answers `409 identity_unverified`.
 4. The person chooses the password (`POST /accounts/<name>/recovery`); the
    `RecoveryComplete` event has `meta.revoked_credential_id: null`. The
    password is bound to the identity and logs in from then on.
 
-A recovery link sets a first password only for an account that holds no
-password credential at all; one whose password was revoked still gets `404`.
-To know whether the address was confirmed, replay the registration (its
+**Never mint a recovery token on the strength of a verification answer
+alone.** `POST /accounts/<name>/verify` answers a link consumed earlier with
+`already_verified`, and a verified address stays verified: an integration that
+treats either as fresh proof turns an old verification URL, from a browser
+history, a forwarded mail or a log, into the power to set the password. Mail
+the recovery link separately to the registered address. Do not return it to
+the browser that started registration: even a single-use setup token issued to
+that browser does not prove that its user controls the mailbox.
+
+A recovery link sets a first password only for an account a registration
+without a password created in that org, through the verified email identity on
+its receipt, while it holds no password credential at all. A verified alias is
+not a substitute for that address. Any other account without a password (federated, passkey-only,
+provisioned by hand) gets `404`, as before: a mailbox must not add a password
+beside an identity provider. So does one whose password was revoked. To know
+whether the address was confirmed, replay the registration (its
 `identity_state`) or read `IdentityVerify` in the event feed.
 
 Such an account is still open to squatting until it is verified: whoever
@@ -937,7 +951,7 @@ address is matched as stored (surrounding whitespace stripped, lowercased).
 | Answer | When |
 | --- | --- |
 | `201 {"token", "expires_at", "user_id"}` | A recovery link (`srr1_` + 43 base64url characters) valid for `recovery_ttl_minutes`, with a `RecoveryIssue` event. The identity's earlier unused recovery links are revoked, whichever app issued them |
-| `404 {"error": "not found"}` | No identity holds the address in this namespace, or its account is not `Active`, its app grant not `Granted`, the app not `Active`, the identity `Disabled`, or its password credential revoked (an account with no password credential at all gets a link: see [Registering without a password](#registering-without-a-password)). Nothing is written |
+| `404 {"error": "not found"}` | No identity holds the address in this namespace, or its account is not `Active`, its app grant not `Granted`, the app not `Active`, the identity `Disabled`, its password credential revoked, or it has no password credential and was not registered without one (see [Registering without a password](#registering-without-a-password)). Nothing is written |
 | `409 {"error": "identity_unverified"}` | Otherwise usable, but its address was never verified. Nothing is written |
 | `400 {"error": "invalid recovery request"}` | Another identity kind, or a value no identity can hold |
 | `429 {"error": "recovery issue rate limited"}` with `Retry-After` | `[recovery_issue_limits]`, charged for unknown addresses too |
@@ -983,13 +997,20 @@ preflights answered for those) and `[recovery_limits]` per client.
 
 The link is looked up first, so an unknown or expired one costs no hash work;
 then the new password must pass `[passwords]`. In one transaction Strongroom
-then consumes the link, revokes the identity's password credential (if it
-has none at all, this sets the first one) and adds an Argon2id one, revokes every live session of the user in the org (in every app,
+then consumes the link, revokes the identity's password credential (for an
+account registered without a password that has none, this sets the first
+one) and adds an Argon2id one, revokes every live session of the user in the org (in every app,
 whatever credential issued it; every family, one `Revoke` event each, in the
 feed of the session's app) and revokes the user's other recovery links. A
 session being rotated or logged out at that very moment is left to that
 request rather than waited on: a rotation's successor inherits its session's
-credential, so one issued with the revoked password never authenticates.
+credential, so one issued with the revoked password never authenticates. If
+the session uses a credential recovery did not revoke (including another
+password, a passkey or a federated credential), its in-flight rotation can
+leave a live successor even though the answer is `recovered`.
+End such sessions afterwards with sign-out everywhere if that matters. Setting
+a [first password](#registering-without-a-password) skips no session: if one
+is busy it answers `503` and the link stays unused, so retry.
 
 | Answer | When |
 | --- | --- |

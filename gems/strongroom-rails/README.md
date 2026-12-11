@@ -324,7 +324,9 @@ VerificationMailer.with(user: user).confirm.deliver_later   # the user, never th
 `password:` may be left out: the account is created with no password, and no
 password logs it in until the person sets a first one through a recovery link
 (`issue_recovery`), which the kernel issues only once the address is verified.
-So mail the verification link first, then the recovery link. An explicit
+So mail the verification link first, then the recovery link (a separate mail:
+never issue a recovery link just because a verification answered
+`verified` or `already_verified`). An explicit
 `password: nil` raises `Strongroom::InvalidRequest`, so a missing form field
 never registers an account without a password by accident. See the kernel's
 [Registering without a password](../../README.md#registering-without-a-password).

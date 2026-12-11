@@ -1155,3 +1155,134 @@ async fn a_first_password_is_only_for_a_principal_that_never_had_one() {
     assert_eq!(credentials(&pool, receipt.user_id).await, [("Revoked".to_owned(), true)]);
     cleanup(&pool, &schema).await;
 }
+
+/// A principal in the seeded namespace with a verified email identity and no
+/// credential, made outside registration (as a federated or hand-made one is).
+async fn principal_without_password(pool: &PgPool, address: &str) -> Uuid {
+    sqlx::query_scalar(
+        "WITH member AS (INSERT INTO users DEFAULT VALUES RETURNING id),
+              account AS (INSERT INTO accounts (user_id, org_id, state)
+                          SELECT id, $1, 'Active' FROM member),
+              granted AS (INSERT INTO app_grants (user_id, app_id, state)
+                          SELECT id, $2, 'Granted' FROM member)
+         INSERT INTO identities (org_id, user_id, kind, value, state)
+         SELECT $1, id, 'email', $3, 'Verified' FROM member RETURNING user_id",
+    )
+    .bind(ORG)
+    .bind(APP)
+    .bind(address)
+    .fetch_one(pool)
+    .await
+    .expect("principal without a password")
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn only_a_passwordless_registrant_gets_a_first_password_by_recovery() {
+    let (pool, schema) = seeded_database("recoveronlyregistrants").await;
+    // Verified and usable, but no registration made it: no link, as before.
+    let outsider = principal_without_password(&pool, "federated@example.test").await;
+    assert_matches!(
+        issue_recovery(&pool, scope(0), "email", "federated@example.test", RecoveryTtl::default())
+            .await,
+        Ok(RecoveryIssue::NotFound)
+    );
+    // A link inserted behind the issuing check completes nothing either.
+    let identity: Uuid = sqlx::query_scalar("SELECT id FROM identities WHERE user_id = $1")
+        .bind(outsider)
+        .fetch_one(&pool)
+        .await
+        .expect("identity");
+    raw_link(&pool, outsider, identity, [7; 32]).await;
+    let hash = hash_password(NEW_PASSWORD).await.expect("hash");
+    assert_eq!(complete_raw(&pool, [7; 32], &hash).await, "invalid");
+    assert_eq!(credentials(&pool, outsider).await, Vec::<(String, bool)>::new());
+
+    // A passwordless registrant is allowed, until its receipt is gone.
+    let receipt = registered(&pool, BARE_USER).await;
+    let token = issued(&pool, receipt.user_id).await;
+    consume_verification(&pool, scope(0), &token).await.expect("verify");
+    raw_link(&pool, receipt.user_id, receipt.identity_id, [8; 32]).await;
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("DELETE FROM registration_bindings WHERE user_id = $1")
+        .bind(receipt.user_id)
+        .execute(&mut *tx)
+        .await
+        .expect("drop the receipt");
+    let refused: String =
+        sqlx::query_scalar("SELECT outcome FROM complete_recovery($1, $2, $3, $4)")
+            .bind(ORG)
+            .bind(APP)
+            .bind(&[8_u8; 32][..])
+            .bind(&hash)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("completion without a receipt");
+    assert_eq!(refused, "invalid");
+    let refused: String = sqlx::query_scalar(
+        "SELECT outcome FROM issue_recovery_token($1, $2, 'email', $3, $4, 600)",
+    )
+    .bind(ORG)
+    .bind(APP)
+    .bind(ADDRESS)
+    .bind(&[9_u8; 32][..])
+    .fetch_one(&mut *tx)
+    .await
+    .expect("issuing without a receipt");
+    assert_eq!(refused, "not_found");
+    tx.rollback().await.expect("keep the receipt");
+
+    let first = link(&pool, ADDRESS).await;
+    assert_eq!(recover(&pool, &first, NEW_PASSWORD).await.expect("first"), Recover::Recovered);
+    login_as(&pool, NEW_PASSWORD).await.expect("the first password logs in");
+    // From here on recovery is the ordinary replacement.
+    let next = link(&pool, ADDRESS).await;
+    assert_eq!(recover(&pool, &next, THIRD_PASSWORD).await.expect("next"), Recover::Recovered);
+    assert_eq!(
+        credentials(&pool, receipt.user_id).await,
+        [("Revoked".to_owned(), true), ("Active".to_owned(), true)]
+    );
+    login_as(&pool, THIRD_PASSWORD).await.expect("the replacement logs in");
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_first_password_never_skips_a_session_another_transaction_holds() {
+    let (pool, schema) = seeded_database("recoverfirstnowait").await;
+    let receipt = registered(&pool, BARE_USER).await;
+    let token = issued(&pool, receipt.user_id).await;
+    consume_verification(&pool, scope(0), &token).await.expect("verify");
+    // No path gives such a principal a session; make one by hand, with a
+    // credential that is not a password, to prove none survives.
+    let other: Uuid = sqlx::query_scalar(
+        "INSERT INTO credentials (user_id, identity_id, kind, state, secret_hash)
+         VALUES ($1, $2, 'federated', 'Active', '') RETURNING id",
+    )
+    .bind(receipt.user_id)
+    .bind(receipt.identity_id)
+    .fetch_one(&pool)
+    .await
+    .expect("non-password credential");
+    let session =
+        preexisting_bound_session(&pool, receipt.user_id, receipt.identity_id, other).await;
+    let issued = link(&pool, ADDRESS).await;
+    let mut held = pool.begin().await.expect("held");
+    sqlx::query("SELECT 1 FROM sessions WHERE user_id = $1 FOR UPDATE")
+        .bind(receipt.user_id)
+        .execute(&mut *held)
+        .await
+        .expect("hold the session");
+    let busy = recover(&pool, &issued, NEW_PASSWORD).await.expect_err("refused, not skipped");
+    assert_matches!(&busy, RecoveryError::Core(error) if super::account_control::lock_not_available(error));
+    assert_eq!(token_state(&pool, issued.token_id).await, "Issued", "the link is unused");
+    held.rollback().await.expect("release");
+    assert_eq!(recover(&pool, &issued, NEW_PASSWORD).await.expect("retry"), Recover::Recovered);
+    let state: String = sqlx::query_scalar("SELECT state FROM sessions WHERE token_digest = $1")
+        .bind(&session.digest().as_bytes()[..])
+        .fetch_one(&pool)
+        .await
+        .expect("session");
+    assert_eq!(state, "Revoked");
+    cleanup(&pool, &schema).await;
+}

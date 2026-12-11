@@ -4,9 +4,11 @@
 //!
 //! Only the token's digest is stored. Issuing revokes the identity's earlier
 //! recovery links. Completing one replaces the identity's password credential
-//! and revokes every session of the user in the org, in any of its apps. A
-//! principal that never had a password credential (one registered without a
-//! password) gets its first one this way.
+//! and revokes sessions across the org (see [`complete_recovery`] for concurrent
+//! rotations). A principal registered without a password, which never had a
+//! password credential, gets its first through the identity on its receipt;
+//! no other principal without a password does (a federated one must not gain
+//! a password beside its identity provider).
 //!
 //! Only a verified identity recovers. An unverified one may have been
 //! registered by anyone: recovering it would hand the mailbox's owner whatever
@@ -51,8 +53,9 @@ pub struct IssuedRecovery {
 pub enum RecoveryIssue {
     Issued(IssuedRecovery),
     /// No such identity in the namespace, or its account, grant, identity or
-    /// password credential is not usable (a principal with no password
-    /// credential at all is usable): nothing was written.
+    /// password credential is not usable (a passwordless registrant with no
+    /// password credential at all is usable; any other principal without
+    /// one is not): nothing was written.
     NotFound,
     /// The identity is usable but unverified: nothing was written.
     Unverified,
@@ -111,8 +114,9 @@ const COMPLETE_SQL: &str = "SELECT outcome FROM complete_recovery($1, $2, $3, $4
 /// for `ttl`.
 ///
 /// The identity must belong to an `Active` account with a `Granted` grant in
-/// the scope's app and either an active password credential or none at all
-/// (not even a revoked one, nor one bound to another identity), and must be
+/// the scope's app and either an active password credential or, for a
+/// principal recovering through its passwordless registration identity, none at
+/// all (not even a revoked one, nor one bound to another identity), and must be
 /// verified: an otherwise usable unverified one is [`RecoveryIssue::Unverified`].
 /// Earlier unconsumed recovery links of that identity are revoked in the same
 /// transaction, which also records a `RecoveryIssue` event.
@@ -170,8 +174,8 @@ pub async fn issue_recovery(
 /// costs no hash work, then `password` must pass `passwords` (a refusal leaves
 /// the link unused). The new password is hashed outside any transaction; the
 /// transaction then re-checks everything under locks and, in one commit,
-/// consumes the link, revokes the old password credential (a principal that
-/// never had one gets its first, bound to the identity) and adds the new one,
+/// consumes the link, revokes the old password credential (a passwordless
+/// registrant gets its first, bound to the identity) and adds the new one,
 /// revokes every live session of the user in the org (in any of its apps,
 /// whatever credential issued it) and the user's other recovery links, and
 /// records a `RecoveryComplete` event. A link whose identity is not verified
@@ -179,7 +183,10 @@ pub async fn issue_recovery(
 /// [`Recover::Invalid`]. A session another transaction is rotating or
 /// ending at that moment is left to it: a rotation's successor inherits the
 /// session's credential, so one issued with the revoked credential never
-/// authenticates.
+/// authenticates. A rotation using any credential recovery leaves active
+/// (including another password, a passkey or a federated credential) can
+/// leave a live successor. A first password skips nothing: it fails
+/// with `lock_not_available` (retry; the link is unused) instead.
 ///
 /// # Errors
 ///

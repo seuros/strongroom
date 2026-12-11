@@ -6,14 +6,19 @@
 -- an unknown one. The person sets a first password through a recovery link,
 -- which still needs a verified identity: verify the address first.
 --
--- A first password is set only for a principal that holds no password
--- credential at all, in any state, bound to any identity. A principal whose
--- password was revoked, or that has one bound to another identity, is refused
--- as before.
+-- A first password is set only through the identity on the passwordless
+-- registration receipt, while the principal holds no password credential
+-- at all, in any state, bound to any identity. Any other
+-- principal without a password (federated, passkey-only, or made by hand) is
+-- refused as before: a mailbox must not add a password beside an identity
+-- provider. So is a principal whose password was revoked, or that has one
+-- bound to another identity.
 
 ALTER TABLE {{schema}}.registration_bindings ALTER COLUMN credential_id DROP NOT NULL;
 COMMENT ON COLUMN {{schema}}.registration_bindings.credential_id IS
     'Password credential the registration created; NULL for a registration without a password.';
+CREATE INDEX registration_passwordless_identity_idx ON {{schema}}.registration_bindings
+    (identity_id, user_id, org_id) WHERE credential_id IS NULL;
 
 -- Migration 010's registration; a NULL hash creates no credential. The digest
 -- still covers the identity only, so a replay returns the receipt and writes
@@ -73,8 +78,8 @@ BEGIN
 END
 $$;
 
--- Migration 012's issuing; a principal with no password credential at all
--- gets a link too. The account, app and grant are share-locked before the
+-- Migration 012's issuing; a passwordless registrant with no password
+-- credential at all gets a link too. The account, app and grant are share-locked before the
 -- credential, as in 012; the user row, locked first, keeps any credential
 -- from being added until the link commits.
 CREATE OR REPLACE FUNCTION {{schema}}.issue_recovery_token(
@@ -127,9 +132,13 @@ BEGIN
     WHERE c.id = {{schema}}.password_credential(holder_user, target.id)
     FOR SHARE OF c;
     IF (FOUND AND current_state <> 'Active')
-        OR (NOT FOUND AND EXISTS (
-            SELECT 1 FROM {{schema}}.credentials c
-            WHERE c.user_id = holder_user AND c.kind = 'password')) THEN
+        OR (NOT FOUND AND (EXISTS (
+                SELECT 1 FROM {{schema}}.credentials c
+                WHERE c.user_id = holder_user AND c.kind = 'password')
+            OR NOT EXISTS (
+                SELECT 1 FROM {{schema}}.registration_bindings b
+                WHERE b.org_id = p_org AND b.user_id = holder_user
+                  AND b.identity_id = target.id AND b.credential_id IS NULL))) THEN
         RETURN QUERY SELECT 'not_found'::text, NULL::uuid, NULL::uuid, NULL::uuid,
                             NULL::timestamptz;
         RETURN;
@@ -155,10 +164,13 @@ BEGIN
 END
 $$;
 
--- Migration 013's completion; for a principal with no password credential at
--- all it adds the first one, bound to the identity, and revokes none
--- (`revoked_credential_id` is null on its event). Sessions, other links and
--- delegated grants end exactly as before.
+-- Migration 013's completion; for a passwordless registrant with no password
+-- credential at all it adds the first one, bound to the identity, and revokes
+-- none (`revoked_credential_id` is null on its event). Sessions, other links
+-- and delegated grants end exactly as before, except that a first password
+-- never skips a session: such a principal has no way to have one, so any it
+-- has is locked NOWAIT (lock_not_available, retryable, the link unused)
+-- rather than left to a rotation in flight.
 CREATE OR REPLACE FUNCTION {{schema}}.complete_recovery(
     p_org uuid, p_app uuid, p_digest bytea, p_hash text
 )
@@ -226,11 +238,22 @@ BEGIN
     WHERE c.id = {{schema}}.password_credential(holder_user, holder.id)
     FOR UPDATE OF c;
     IF (FOUND AND replaced.state <> 'Active')
-        OR (NOT FOUND AND EXISTS (
-            SELECT 1 FROM {{schema}}.credentials c
-            WHERE c.user_id = holder_user AND c.kind = 'password')) THEN
+        OR (NOT FOUND AND (EXISTS (
+                SELECT 1 FROM {{schema}}.credentials c
+                WHERE c.user_id = holder_user AND c.kind = 'password')
+            OR NOT EXISTS (
+                SELECT 1 FROM {{schema}}.registration_bindings b
+                WHERE b.org_id = p_org AND b.user_id = holder_user
+                  AND b.identity_id = holder.id AND b.credential_id IS NULL))) THEN
         RETURN QUERY SELECT 'invalid'::text, NULL::uuid, NULL::uuid, NULL::uuid;
         RETURN;
+    END IF;
+    -- Locks it takes itself are not skipped by the sweep below.
+    IF replaced.id IS NULL THEN
+        PERFORM 1 FROM {{schema}}.sessions s
+        WHERE s.user_id = holder_user AND s.org_id = p_org
+          AND s.state IN ('Issued', 'Rotated') AND s.expires_at > clock_timestamp()
+        FOR UPDATE OF s NOWAIT;
     END IF;
 
     UPDATE {{schema}}.tokens t
