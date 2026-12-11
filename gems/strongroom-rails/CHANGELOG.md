@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.10.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.9.0...strongroom-rails-v0.10.0) (2026-12-11)
+
+
+### Features
+
+* **strongroom-rails:** register without a password by leaving password: out ([f5ed593](https://github.com/seuros/strongroom/commit/f5ed5939fab9e631aaf22c36a940e9423154bb3c))
+
+
+### Bug Fixes
+
+* **strongroom-core:** a first password by recovery only for the registered identity ([771f646](https://github.com/seuros/strongroom/commit/771f64650b2b787d5597f7628ab800e0bd74c7c9))
+
 ## [0.9.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.8.0...strongroom-rails-v0.9.0) (2026-12-08)
 
 

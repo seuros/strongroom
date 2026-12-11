@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.13.0](https://github.com/seuros/strongroom/compare/v0.12.0...v0.13.0) (2026-12-11)
+
+
+### Features
+
+* **strongroom-core:** registration without a password; recovery sets the first one ([ca52b02](https://github.com/seuros/strongroom/commit/ca52b025d27cb9f14a5d89d60dce6582415c91e2))
+* **strongroom:** Registration.password is optional ([4fd5e25](https://github.com/seuros/strongroom/commit/4fd5e25acf417d24377df68cc3dcb486fd51d11c))
+
+
+### Bug Fixes
+
+* **release:** install cmake for the aws-lc-sys build in the native gem containers ([27618d2](https://github.com/seuros/strongroom/commit/27618d2cd1f5d6756901992a17579eb2069344c4))
+* **strongroom-core:** a first password by recovery only for the registered identity ([771f646](https://github.com/seuros/strongroom/commit/771f64650b2b787d5597f7628ab800e0bd74c7c9))
+* **strongroom-http:** allow the deprecated rustls ring provider in the OIDC key test server ([b9494e5](https://github.com/seuros/strongroom/commit/b9494e549718cacac24184d70cdfc6c4cb348849))
+* **strongroom-http:** TLS on the aws-lc provider; rustls 0.23.48 deprecates ring's for lacking post-quantum ([c05ec3b](https://github.com/seuros/strongroom/commit/c05ec3b5213e1672373006ac19d1a4b9ae9d4105))
+
 ## [0.12.0](https://github.com/seuros/strongroom/compare/v0.11.0...v0.12.0) (2026-12-10)
 
 
