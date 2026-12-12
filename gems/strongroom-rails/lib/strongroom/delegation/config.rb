@@ -24,7 +24,12 @@ module Strongroom
       # {resource => [scope]}, what an omitted or empty scope means; without
       # one, a resource allowing exactly one scope defaults to it and any
       # other refuses the request with `invalid_scope`.
-      def initialize(issuer:, resources:, scopes_supported:, resource_scopes: {}, resource_default_scopes: {})
+      # `client_id_metadata_documents`: advertise them in discovery, for a
+      # namespace whose Strongroom has `client_id_metadata_documents = true`.
+      # Nothing else changes here: a URL-form `client_id` goes to Strongroom
+      # like any other, and Strongroom fetches the document.
+      def initialize(issuer:, resources:, scopes_supported:, resource_scopes: {}, resource_default_scopes: {},
+        client_id_metadata_documents: false)
         unless Resource.canonical?(issuer)
           raise ConfigurationError, "the issuer must be a canonical https URI without query or fragment"
         end
@@ -40,6 +45,7 @@ module Strongroom
         @scopes_supported = scopes_supported.map { it.dup.freeze }.freeze
         @allowed = @resources.to_h { [it, @scopes_supported] }
         @defaults = {}
+        @client_id_metadata_documents = client_id_metadata_documents == true
         narrow(resource_scopes)
         defaults(resource_default_scopes)
         @allowed.freeze
@@ -70,6 +76,7 @@ module Strongroom
          "grant_types_supported" => %w[authorization_code refresh_token],
          "code_challenge_methods_supported" => [PKCE::S256], "token_endpoint_auth_methods_supported" => ["none"],
          "authorization_response_iss_parameter_supported" => true}
+          .merge(@client_id_metadata_documents ? {"client_id_metadata_document_supported" => true} : {})
       end
 
       # RFC 9728 protected resource metadata for one of the resources; nil for

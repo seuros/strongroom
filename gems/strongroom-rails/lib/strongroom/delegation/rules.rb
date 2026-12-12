@@ -124,6 +124,49 @@ module Strongroom
       end
     end
 
+    # Client identifiers in their URL form: OAuth Client ID Metadata Documents
+    # (draft-ietf-oauth-client-id-metadata-document). A registered client has
+    # a UUID; a client that publishes a metadata document is identified by
+    # that document's URL. Strongroom fetches and judges the document: an
+    # adapter only tells the two forms apart, under the same rules.
+    module ClientID
+      MAX_BYTES = 512
+      LABEL = /[a-z0-9](?:[a-z0-9-]*[a-z0-9])?/
+      HOST = /\A(?:#{LABEL}(?:\.#{LABEL})*|\[[0-9a-f:.]+\])\z/
+      # What a URL parser would percent-encode or rewrite in a path.
+      UNWRITTEN = /["<>`{}^\\|]/
+
+      module_function
+
+      # Whether `value` is a URL-form client identifier: `https` with a host
+      # and a path; no userinfo, query or fragment; no `.` or `..` segment,
+      # however it is percent-encoded; and already in normal form, because it
+      # is compared as a string.
+      def url?(value)
+        return false unless value.is_a?(String) && (1..MAX_BYTES).cover?(value.bytesize) &&
+          Delegation.visible_ascii?(value) && value.start_with?("https://")
+        rest = value.delete_prefix("https://")
+        return false if rest.match?(/[#?]/)
+        authority, slash, path = rest.partition("/")
+        return false if slash.empty? || authority.include?("@") || path.match?(UNWRITTEN)
+        host, port = authority.match(/\A(.*?)(?::(\d*))?\z/).captures
+        return false unless host.match?(HOST) && port?(port) && !numeric?(host)
+        path.split("/", -1).none? { %w[. ..].include?(it.gsub(/%2e/i, ".")) }
+      end
+
+      # No port, or one a parser would keep as written.
+      def port?(port) = port.nil? || (port.match?(/\A[1-9]\d{0,4}\z/) && port != "443" && port.to_i <= 65_535)
+
+      # A host a parser would read as an IPv4 address and rewrite, unless it
+      # is already the dotted quad it would write.
+      def numeric?(host)
+        last = host.split(".").last.to_s
+        return false unless last.match?(/\A(?:\d+|0x\h*)\z/i)
+        quad = host.split(".")
+        !(quad.size == 4 && quad.all? { it.match?(/\A(?:0|[1-9]\d{0,2})\z/) && it.to_i <= 255 })
+      end
+    end
+
     # Resource indicators (RFC 8707) in their one canonical spelling: absolute
     # `https` with a host, no userinfo, query or fragment, lower-case host, no
     # default port, no trailing slash after the host, no dot segments.

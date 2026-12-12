@@ -64,6 +64,17 @@ class ConformanceTest < Minitest::Test
     end
   end
 
+  def test_url_form_client_identifiers
+    vectors = Conformance.load("metadata_documents")
+    refute_empty vectors["client_ids"]
+    vectors["client_ids"].each do |entry|
+      assert_equal entry["valid"], D::ClientID.url?(entry["client_id"]), "client_id #{entry["client_id"].inspect}"
+    end
+    # `documents` is for whoever judges a fetched document: Strongroom, through
+    # the Rust SDK's rules. This adapter never sees one.
+    refute_empty vectors["documents"]
+  end
+
   def test_registration_request_validation
     cases = Conformance.load("registration")["cases"]
     refute_empty cases

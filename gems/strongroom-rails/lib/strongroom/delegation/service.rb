@@ -7,7 +7,7 @@ module Strongroom
   module Delegation
     UUID_V7 = /\A[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/
     LIST_CURSOR = /\A[A-Za-z0-9_-]{1,128}\z/
-    ORIGINS = %w[dynamic preregistered].freeze
+    ORIGINS = %w[dynamic preregistered metadata_document].freeze
 
     # A fresh UUIDv7 for a disconnect: mint one per member click and reuse it
     # only to retry that click. Strongroom accepts it for 60 minutes.

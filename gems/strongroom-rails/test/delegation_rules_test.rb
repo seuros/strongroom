@@ -78,6 +78,9 @@ class DelegationRulesTest < Minitest::Test
                   "grant_types_supported" => %w[authorization_code refresh_token],
                   "code_challenge_methods_supported" => ["S256"], "token_endpoint_auth_methods_supported" => ["none"],
                   "authorization_response_iss_parameter_supported" => true}, server)
+    # Advertised only when the application says Strongroom accepts them.
+    advertising = config(client_id_metadata_documents: true).authorization_server_metadata
+    assert_equal server.merge("client_id_metadata_document_supported" => true), advertising
     assert_equal({"resource" => RESOURCE, "authorization_servers" => [ISSUER], "scopes_supported" => %w[mcp read],
                   "bearer_methods_supported" => ["header"]}, config.protected_resource_metadata(RESOURCE))
     assert_nil config.protected_resource_metadata("https://other.test")
