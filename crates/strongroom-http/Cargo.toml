@@ -14,6 +14,8 @@ keywords = ["authentication", "http", "session", "cookie", "login"]
 categories = ["authentication", "web-programming::http-server"]
 
 [dependencies]
+# The shared OAuth rules: what a client metadata document must say.
+strongroom = { workspace = true, features = ["oauth"] }
 strongroom-core.workspace = true
 breaker-machines.workspace = true
 fair-machines.workspace = true

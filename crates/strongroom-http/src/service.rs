@@ -900,6 +900,7 @@ const fn reason(refused: Option<&ApiError>) -> &'static str {
 }
 
 mod delegation;
+mod documents;
 
 #[cfg(test)]
 mod tests;

@@ -19,12 +19,14 @@ use rama::http::service::web::response::IntoResponse;
 use rama::http::{Request, Response, StatusCode};
 use rama::net::uri::QueryRef;
 use serde::{Deserialize, Serialize};
+use strongroom::client_id::validate_client_id_url;
 use strongroom_core::auth::delegation::{
-    AuthorizationRefusal, AuthorizationRefused, AuthorizationRequest, Client, ClientOrigin,
-    CodeIssue, CodeRequest, DisconnectRequest, Disconnection, Exchange, ExchangeRequest,
-    GrantSummary, Introspection, IssuedGrant, ListCursor, ListLimit, Refresh, RefreshRequest,
-    Registration, check_authorization, client, disconnect, exchange_code, introspect, issue_code,
-    list_grants, refresh_grant, register_client,
+    Admission, AuthorizationRefusal, AuthorizationRefused, AuthorizationRequest, Client,
+    ClientOrigin, CodeIssue, CodeRequest, DisconnectRequest, Disconnection, Exchange,
+    ExchangeRequest, GrantSummary, Introspection, IssuedGrant, ListCursor, ListLimit, Refresh,
+    RefreshRequest, Registration, admit_metadata_client, check_authorization, client, disconnect,
+    exchange_code, introspect, issue_code, list_grants, metadata_client, refresh_grant,
+    register_client,
 };
 use strongroom_core::auth::personal_token::{
     PersonalTokenExtension, PersonalTokenIssue, PersonalTokenRequest, PersonalTokenRevocation,
@@ -35,7 +37,9 @@ use strongroom_core::auth::session::{SessionScope, SessionToken};
 use strongroom_core::config::{Config, DelegationConfig};
 use uuid::Uuid;
 
+use super::documents::{Documents, Refusal};
 use super::{ServiceAccount, ServiceState, parsed_as};
+use crate::fetch::Fetcher;
 use crate::metrics::DelegationOutcome;
 use crate::public::admission::{Limiter, RouteBudget};
 use crate::public::response::{ApiError, json, private};
@@ -48,6 +52,9 @@ pub(super) struct Delegation {
     clients: RouteBudget,
     /// Every other delegation route, together.
     requests: RouteBudget,
+    /// Client metadata documents already resolved. A new one is fetched
+    /// under `clients`: it admits a client, as a registration does.
+    documents: Documents,
 }
 
 impl Delegation {
@@ -62,6 +69,7 @@ impl Delegation {
                 Limiter::DelegationGlobal,
                 config.delegation_limits.global(),
             ),
+            documents: Documents::new(Fetcher::for_service()),
         }
     }
 }
@@ -131,6 +139,12 @@ const INVALID_SCOPE: ApiError = ApiError::Rejected(StatusCode::BAD_REQUEST, "inv
 const INVALID_CLIENT: ApiError = ApiError::Rejected(StatusCode::UNAUTHORIZED, "invalid_client");
 const UNKNOWN_CLIENT: ApiError =
     ApiError::Reasoned(StatusCode::BAD_REQUEST, "invalid_request", "unknown_client");
+/// A client metadata document could not be fetched, or does not describe the
+/// client. Never redirectable: an adapter shows a local error page.
+const METADATA_UNAVAILABLE: ApiError =
+    ApiError::Reasoned(StatusCode::BAD_REQUEST, "invalid_request", "client_metadata_unavailable");
+const METADATA_INVALID: ApiError =
+    ApiError::Reasoned(StatusCode::BAD_REQUEST, "invalid_request", "client_metadata_invalid");
 const INVALID_SESSION: ApiError = ApiError::Rejected(StatusCode::UNAUTHORIZED, "invalid_session");
 const NOT_FOUND: ApiError = ApiError::Rejected(StatusCode::NOT_FOUND, "not_found");
 const REGISTRATION_CLOSED: ApiError =
@@ -170,6 +184,7 @@ struct Context<'a> {
     db: &'a crate::Db,
     scope: SessionScope,
     policy: &'a DelegationConfig,
+    delegation: &'a Delegation,
 }
 
 async fn answer(
@@ -179,7 +194,8 @@ async fn answer(
     route: Route,
     req: Request,
 ) -> Result<Response, ApiError> {
-    let ctx = Context { db: &state.db, scope: account.scope, policy: &delegation.policy };
+    let ctx =
+        Context { db: &state.db, scope: account.scope, policy: &delegation.policy, delegation };
     match route {
         Route::RegisterClient | Route::GetClient | Route::CheckAuthorization => {
             clients(ctx, route, req).await
@@ -196,7 +212,7 @@ async fn answer(
 
 /// Client registration, lookup and the authorization check.
 async fn clients(ctx: Context<'_>, route: Route, req: Request) -> Result<Response, ApiError> {
-    let Context { db, scope, policy } = ctx;
+    let Context { db, scope, policy, .. } = ctx;
     match route {
         Route::RegisterClient => {
             // Any `origin` (or other RFC 7591 metadata) in the body is ignored:
@@ -236,7 +252,10 @@ async fn clients(ctx: Context<'_>, route: Route, req: Request) -> Result<Respons
         Route::CheckAuthorization => {
             let body: CheckBody = parsed_as(req, INVALID_REQUEST).await?;
             // A malformed client ID is an unknown client: never redirectable.
-            let client_id = client_id(&body.client_id).ok_or(UNKNOWN_CLIENT)?;
+            let client_id = match client_id(&body.client_id) {
+                Some(client_id) => client_id,
+                None => document_client(ctx, &body.client_id).await?,
+            };
             // Every resource given goes to the check, which validates the
             // client and its redirect URI before it counts them.
             let resources = body.resource.as_slice();
@@ -259,21 +278,87 @@ async fn clients(ctx: Context<'_>, route: Route, req: Request) -> Result<Respons
                     },
                     None,
                 )),
-                Err(refused) => Err(authorization_refusal(refused)),
+                Err(refused) => {
+                    // The document's client is gone (pruned, or retired since):
+                    // what was remembered about its URL is stale.
+                    if refused.refusal == AuthorizationRefusal::UnknownClient {
+                        ctx.delegation.documents.forget(&body.client_id);
+                    }
+                    Err(authorization_refusal(refused))
+                }
             }
         }
         _ => Err(NOT_FOUND),
     }
 }
 
+/// The client a URL-form identifier names at the authorization endpoint,
+/// fetching and admitting its metadata document when it is not fresh.
+///
+/// Every refusal is local, never redirectable: nothing about the client is
+/// established yet. The namespace must accept documents and the identifier
+/// must be one under the shared rules, or the client is simply unknown.
+async fn document_client(ctx: Context<'_>, raw: &str) -> Result<Uuid, ApiError> {
+    let Context { db, scope, policy, delegation } = ctx;
+    if !policy.client_id_metadata_documents || validate_client_id_url(raw).is_err() {
+        return Err(UNKNOWN_CLIENT);
+    }
+    if let Some(client) = delegation.documents.known(raw) {
+        return Ok(client);
+    }
+    // A fetch admits a client, as a registration does: the same budget.
+    delegation.clients.admit()?;
+    let (metadata, fresh) = delegation.documents.fetch(raw).await.map_err(|refusal| {
+        let (reason, code) = match refusal {
+            Refusal::Unavailable(error) => (METADATA_UNAVAILABLE, error.to_string()),
+            Refusal::Invalid(error) => (METADATA_INVALID, error.code().to_owned()),
+        };
+        tracing::info!(reason = code, "client metadata document refused");
+        reason
+    })?;
+    let admitted = db
+        .run(|pool| {
+            admit_metadata_client(
+                pool,
+                scope,
+                policy,
+                raw,
+                &metadata.client_name,
+                &metadata.redirect_uris,
+            )
+        })
+        .await?;
+    match admitted {
+        Admission::Admitted(client) => {
+            delegation.documents.remember(raw, client, fresh);
+            Ok(client)
+        }
+        Admission::QuotaExceeded => Err(CLIENT_QUOTA),
+        Admission::Retired | Admission::Closed => Err(UNKNOWN_CLIENT),
+    }
+}
+
+/// The client a wire `client_id` names where nothing may be fetched: a
+/// registered client's UUID, or the client a URL was admitted as.
+async fn known_client(ctx: Context<'_>, raw: &str) -> Result<Option<Uuid>, ApiError> {
+    if let Some(client) = client_id(raw) {
+        return Ok(Some(client));
+    }
+    if !ctx.policy.client_id_metadata_documents || validate_client_id_url(raw).is_err() {
+        return Ok(None);
+    }
+    let scope = ctx.scope;
+    ctx.db.run(|pool| metadata_client(pool, scope, raw)).await
+}
+
 /// Codes, and the grants they and refresh tokens issue.
 async fn tokens(ctx: Context<'_>, route: Route, req: Request) -> Result<Response, ApiError> {
-    let Context { db, scope, policy } = ctx;
+    let Context { db, scope, policy, .. } = ctx;
     match route {
         Route::IssueCode => {
             let body: CodeBody = parsed_as(req, INVALID_REQUEST).await?;
             let session = session(&body.session_token)?;
-            let client_id = client_id(&body.client_id).ok_or(INVALID_CLIENT)?;
+            let client_id = known_client(ctx, &body.client_id).await?.ok_or(INVALID_CLIENT)?;
             let request = CodeRequest {
                 session: &session,
                 client_id,
@@ -297,7 +382,7 @@ async fn tokens(ctx: Context<'_>, route: Route, req: Request) -> Result<Response
             let body: ExchangeBody = parsed_as(req, INVALID_REQUEST).await?;
             let resources = body.resource.as_slice();
             let request = ExchangeRequest {
-                client_id: client_id(&body.client_id).ok_or(INVALID_CLIENT)?,
+                client_id: known_client(ctx, &body.client_id).await?.ok_or(INVALID_CLIENT)?,
                 code: &body.code,
                 code_verifier: &body.code_verifier,
                 redirect_uri: body.redirect_uri.as_deref(),
@@ -313,7 +398,7 @@ async fn tokens(ctx: Context<'_>, route: Route, req: Request) -> Result<Response
             let body: RefreshBody = parsed_as(req, INVALID_REQUEST).await?;
             let resources = body.resource.as_slice();
             let request = RefreshRequest {
-                client_id: client_id(&body.client_id).ok_or(INVALID_CLIENT)?,
+                client_id: known_client(ctx, &body.client_id).await?.ok_or(INVALID_CLIENT)?,
                 refresh_token: &body.refresh_token,
                 scope: body.scope.as_deref(),
                 resources: &resources,
@@ -332,7 +417,7 @@ async fn tokens(ctx: Context<'_>, route: Route, req: Request) -> Result<Response
 
 /// Introspection, a member's grants, and disconnects.
 async fn members(ctx: Context<'_>, route: Route, req: Request) -> Result<Response, ApiError> {
-    let Context { db, scope, policy } = ctx;
+    let Context { db, scope, policy, .. } = ctx;
     match route {
         Route::Introspect => {
             let body: IntrospectionBody = parsed_as(req, INVALID_REQUEST).await?;
@@ -372,7 +457,7 @@ async fn members(ctx: Context<'_>, route: Route, req: Request) -> Result<Respons
 
 /// Personal access tokens.
 async fn personal(ctx: Context<'_>, route: Route, req: Request) -> Result<Response, ApiError> {
-    let Context { db, scope, policy } = ctx;
+    let Context { db, scope, policy, .. } = ctx;
     match route {
         Route::CreatePersonalToken => {
             let body: PersonalTokenBody = parsed_as(req, INVALID_REQUEST).await?;
@@ -451,7 +536,7 @@ async fn personal(ctx: Context<'_>, route: Route, req: Request) -> Result<Respon
     }
 }
 
-/// A client ID as the wire carries it: anything but a UUID is no client.
+/// A registered client's ID as the wire carries it: a UUID.
 fn client_id(raw: &str) -> Option<Uuid> {
     Uuid::try_parse(raw).ok()
 }

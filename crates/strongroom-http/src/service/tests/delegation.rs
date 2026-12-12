@@ -763,3 +763,199 @@ async fn postgres_client_lookup_and_authorization_check_through_the_rpc() {
 
     drop_schema(pool, &config).await;
 }
+
+/// An HTTPS server on loopback answering every request with the current
+/// reply: `(status, content type, body)`.
+struct DocumentServer {
+    origin: String,
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+    reply: Arc<std::sync::Mutex<(u16, &'static str, String)>>,
+}
+
+impl DocumentServer {
+    async fn start() -> Self {
+        use rama::tls::rustls::dep::tokio_rustls;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let acceptor =
+            tokio_rustls::TlsAcceptor::from(Arc::clone(&crate::test_support::pki().server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let origin = format!("https://{}", listener.local_addr().expect("addr"));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reply = Arc::new(std::sync::Mutex::new((404, "application/json", String::new())));
+        let (count, current) = (Arc::clone(&hits), Arc::clone(&reply));
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, count, current) =
+                    (acceptor.clone(), Arc::clone(&count), Arc::clone(&current));
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                    let mut head = Vec::new();
+                    let mut buf = [0; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 16_384 {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (status, content_type, body) = current.lock().expect("reply").clone();
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\n\
+                         connection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if tls.write_all(response.as_bytes()).await.is_ok() {
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        Self { origin, hits, reply }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.origin)
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn serve(&self, status: u16, content_type: &'static str, body: &serde_json::Value) {
+        *self.reply.lock().expect("reply") = (status, content_type, body.to_string());
+    }
+}
+
+fn document(client_id: &str) -> serde_json::Value {
+    json!({
+        "client_id": client_id, "client_name": "Document Client", "redirect_uris": [REDIRECT],
+        "token_endpoint_auth_method": "none",
+    })
+}
+
+fn check(client_id: &str) -> Request {
+    post(
+        "/authorizations/check",
+        &json!({
+            "client_id": client_id, "response_type": "code", "redirect_uri": REDIRECT,
+            "resource": RESOURCE, "code_challenge": CHALLENGE, "code_challenge_method": "S256",
+            "scope": "read write",
+        }),
+    )
+}
+
+fn local_refusal(reason: &str) -> (StatusCode, serde_json::Value) {
+    (StatusCode::BAD_REQUEST, json!({"error": "invalid_request", "reason": reason}))
+}
+
+/// Needs both PostgreSQL and the throwaway CA of the HTTPS tests:
+///
+/// ```sh
+/// rm -f target/oidc-test-ca.pem
+/// SSL_CERT_FILE=$PWD/target/oidc-test-ca.pem \
+///   cargo test -p strongroom-http https_ -- --ignored
+/// ```
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 and SSL_CERT_FILE pointing at a writable path"]
+async fn https_a_metadata_document_is_a_client_through_the_rpc() {
+    crate::fetch::UNGUARDED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let server = DocumentServer::start().await;
+    let mut config = delegating("client_id_metadata_documents = true\n");
+    let pool = prepared(&mut config).await;
+    let Apps { public, service } = apps(&pool, &config);
+    let session = session_token(&public).await;
+
+    // The first sight of the URL fetches its document and admits its client.
+    let client_id = server.url("/oauth/client.json");
+    server.serve(200, "application/json", &document(&client_id));
+    let approved = answered(&service, check(&client_id), StatusCode::OK).await;
+    assert_eq!(
+        approved,
+        json!({"redirect_uri": REDIRECT, "client_name": "Document Client",
+               "client_origin": "metadata_document"})
+    );
+    assert_eq!(server.hits(), 1);
+    // The second is answered from what was learned.
+    answered(&service, check(&client_id), StatusCode::OK).await;
+    assert_eq!(server.hits(), 1);
+
+    // From here the URL is the client's identifier on every route.
+    let code_request = json!({
+        "session_token": session, "client_id": client_id, "redirect_uri": REDIRECT,
+        "resource": [RESOURCE], "code_challenge": CHALLENGE, "approved_scope": "read write",
+    });
+    let issued = answered(&service, post("/codes", &code_request), StatusCode::CREATED).await;
+    let exchange = json!({"client_id": client_id, "code": issued["code"], "code_verifier": VERIFIER,
+                          "redirect_uri": REDIRECT, "resource": RESOURCE});
+    let grant = answered(&service, post("/exchanges", &exchange), StatusCode::OK).await;
+    let introspected = answered(
+        &service,
+        post(
+            "/introspections",
+            &json!({"access_token": grant["access_token"], "resource": RESOURCE}),
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(introspected["active"], true);
+    let refreshed = answered(
+        &service,
+        post(
+            "/refreshes",
+            &json!({"client_id": client_id, "refresh_token": grant["refresh_token"]}),
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(refreshed["access_token"].as_str().is_some_and(|token| token.starts_with("srd1_")));
+    assert_eq!(server.hits(), 1, "tokens fetch nothing");
+
+    // A document that is not about the URL it was fetched from is no client.
+    let other = server.url("/other.json");
+    let refused = send(&service, check(&other)).await;
+    assert_eq!((refused.status, body(&refused)), local_refusal("client_metadata_invalid"));
+    // Nor is one that is not JSON, or not there.
+    server.serve(200, "text/html", &document(&other));
+    let refused = send(&service, check(&other)).await;
+    assert_eq!((refused.status, body(&refused)), local_refusal("client_metadata_unavailable"));
+    server.serve(404, "application/json", &json!({}));
+    let refused = send(&service, check(&other)).await;
+    assert_eq!((refused.status, body(&refused)), local_refusal("client_metadata_unavailable"));
+    // Failures are not remembered: a document that appears is found.
+    server.serve(200, "application/json", &document(&other));
+    answered(&service, check(&other), StatusCode::OK).await;
+
+    // A URL no document was admitted under names no client at the token routes.
+    let unknown = server.url("/never-seen.json");
+    let before = server.hits();
+    let refused = send(
+        &service,
+        post(
+            "/exchanges",
+            &json!({"client_id": unknown, "code": "sra1_x", "code_verifier": VERIFIER}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (refused.status, body(&refused)),
+        (StatusCode::UNAUTHORIZED, json!({"error": "invalid_client"}))
+    );
+    // Identifiers the rules refuse are unknown clients, without a fetch.
+    for bad in [format!("{client_id}?v=2"), client_id.replacen("https://", "http://", 1)] {
+        let refused = send(&service, check(&bad)).await;
+        assert_eq!((refused.status, body(&refused)), local_refusal("unknown_client"), "{bad}");
+    }
+    assert_eq!(server.hits(), before);
+
+    // A namespace that did not ask for documents fetches nothing.
+    let mut closed = delegating("");
+    closed.database = config.database.clone();
+    let Apps { service: closed, .. } = apps(&pool, &closed);
+    let refused = send(&closed, check(&client_id)).await;
+    assert_eq!((refused.status, body(&refused)), local_refusal("unknown_client"));
+    let refused = send(&closed, post("/codes", &code_request)).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(server.hits(), before);
+    drop_schema(pool, &config).await;
+}

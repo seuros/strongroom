@@ -2,15 +2,19 @@
 
 use std::convert::Infallible;
 use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
 
+use base64ct::{Base64, Encoding as _};
 use rama::Service;
 use rama::bytes::Bytes;
+use rama::crypto::dep::rcgen;
 use rama::extensions::ExtensionsRef as _;
 use rama::http::body::util::BodyExt;
 use rama::http::body::{Frame, StreamingBody};
 use rama::http::{Body, HeaderMap, Method, Request, Response, StatusCode};
 use rama::net::address::SocketAddress;
 use rama::net::stream::SocketInfo;
+use rama::tls::rustls::dep::rustls;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
@@ -136,4 +140,61 @@ impl StreamingBody for PendingBody {
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::task::Poll::Pending
     }
+}
+
+pub struct Pki {
+    pub server: Arc<rustls::ServerConfig>,
+}
+
+/// A throwaway CA and a 127.0.0.1 leaf. The CA is appended to `SSL_CERT_FILE`
+/// before any TLS client exists, so rama's process-wide trust store holds it.
+pub fn pki() -> &'static Pki {
+    static PKI: OnceLock<Pki> = OnceLock::new();
+    PKI.get_or_init(|| {
+        let path = std::env::var_os("SSL_CERT_FILE")
+            .expect("set SSL_CERT_FILE to a writable path for the HTTPS JWKS tests");
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("CA");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages =
+            vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::CrlSign];
+        let ca_key = rcgen::KeyPair::generate().expect("CA key");
+        let ca_cert = ca_params.self_signed(&ca_key).expect("CA certificate");
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+        let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .expect("leaf")
+            .signed_by(&leaf_key, &issuer)
+            .expect("leaf certificate");
+        let encoded = Base64::encode_string(ca_cert.der());
+        let lines: Vec<&str> = encoded
+            .as_bytes()
+            .chunks(64)
+            .map(|chunk| std::str::from_utf8(chunk).expect("base64"))
+            .collect();
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            lines.join("\n")
+        );
+        // Append: a file seeded with the system roots keeps serving the rest
+        // of the process (and anything else sharing the variable).
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .expect("open SSL_CERT_FILE"),
+            pem.as_bytes(),
+        )
+        .expect("write SSL_CERT_FILE");
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into());
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf.der().clone()], key)
+        .expect("server config");
+        Pki { server: Arc::new(server) }
+    })
 }

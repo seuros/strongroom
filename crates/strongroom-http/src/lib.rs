@@ -30,6 +30,7 @@ pub use rama::graceful::{Shutdown, ShutdownGuard, WeakShutdownGuard};
 
 pub mod admin;
 pub mod db;
+mod fetch;
 pub mod metrics;
 pub mod public;
 pub mod service;
