@@ -241,6 +241,8 @@ allowed_origins = []
 # [accounts.users.delegation]
 # resources = ["https://rog.usaid.com/mcp"] # canonical https URIs, 1 to 16
 # dynamic_registration = true         # default; RFC 7591 registration, budgeted
+# client_id_metadata_documents = true # default false; clients named by the URL of
+#                                     # a metadata document, which Strongroom fetches
 # access_ttl_seconds = 3600           # default, 60 to 86400
 # refresh_ttl_days = 30               # default, 1 to 400; sliding: each refresh renews
 #                                     # it; spent refresh tokens are kept this long

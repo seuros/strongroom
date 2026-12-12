@@ -377,7 +377,7 @@ static REFRESH_TOKENS: LazyLock<StageSql> = LazyLock::new(|| {
 });
 
 /// Clients no code or grant references: retired ones of any origin (the
-/// retirement sweep is done with them); dynamic ones idle past
+/// retirement sweep is done with them); dynamic and metadata-document ones idle past
 /// `provisional_idle_hours`, and also past `client_idle_days` once their
 /// activity moved after registration (they were used).
 static CLIENTS: LazyLock<StageSql> = LazyLock::new(|| {
@@ -389,7 +389,7 @@ static CLIENTS: LazyLock<StageSql> = LazyLock::new(|| {
         eligible: "NOT EXISTS (SELECT 1 FROM delegated_codes c WHERE c.client_id = x.id)
             AND NOT EXISTS (SELECT 1 FROM delegated_grants g WHERE g.client_id = x.id)
             AND (x.retired_at IS NOT NULL
-                 OR (x.origin = 'dynamic'
+                 OR (x.origin IN ('dynamic', 'metadata_document')
                      AND x.last_activity_at < clock_timestamp() - PROVISIONAL
                      -- Never used: a bump only lands an hour or more after the
                      -- last activity, so an exact timestamp equality is not needed.

@@ -11,11 +11,11 @@ use strongroom_core::auth::account_control::{
     reinstate_account, revoke_user_sessions, suspend_account,
 };
 use strongroom_core::auth::delegation::{
-    AuthorizationCode, ClientOrigin, CodeIssue, CodeRequest, DelegationError, DisconnectRequest,
-    Disconnection, Exchange, ExchangeRequest, Introspection, IssuedGrant, ListLimit, Refresh,
-    RefreshRequest, Registration, Retirement, check_authorization, client as find_client,
-    disconnect, exchange_code, introspect, issue_code, list_grants, refresh_grant, register_client,
-    retire_client,
+    Admission, AuthorizationCode, ClientOrigin, CodeIssue, CodeRequest, DelegationError,
+    DisconnectRequest, Disconnection, Exchange, ExchangeRequest, Introspection, IssuedGrant,
+    ListLimit, Refresh, RefreshRequest, Registration, Retirement, admit_metadata_client,
+    check_authorization, client as find_client, disconnect, exchange_code, introspect, issue_code,
+    list_grants, metadata_client, refresh_grant, register_client, retire_client,
 };
 use strongroom_core::auth::password_change::{PasswordChange, change_password};
 use strongroom_core::auth::personal_token::{
@@ -1822,5 +1822,120 @@ async fn receipts_sharing_an_operation_id_are_pruned_by_their_whole_key() {
         .expect("left");
     assert_eq!(left, [OTHER_APP], "the locked receipt stays, the other is gone");
     holder.rollback().await.expect("release");
+    cleanup(&pool, &schema).await;
+}
+
+const DOCUMENT_URL: &str = "https://app.example.test/oauth/client.json";
+
+async fn admit(
+    pool: &PgPool,
+    policy: &DelegationConfig,
+    url: &str,
+    redirects: &[&str],
+) -> Admission {
+    let redirects: Vec<String> = redirects.iter().map(|&uri| uri.to_owned()).collect();
+    admit_metadata_client(pool, scope(0), policy, url, "Example", &redirects).await.expect("admit")
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_metadata_document_names_one_client_that_follows_its_document() {
+    let (pool, schema) = seeded_database("dlg_cimd").await;
+    let closed = policy();
+    let open = DelegationConfig { client_id_metadata_documents: true, ..policy() };
+
+    // Off unless the namespace asks for it, and nothing is written.
+    assert_eq!(admit(&pool, &closed, DOCUMENT_URL, &[REDIRECT]).await, Admission::Closed);
+    assert_eq!(metadata_client(&pool, scope(0), DOCUMENT_URL).await.expect("lookup"), None);
+
+    let Admission::Admitted(client_id) = admit(&pool, &open, DOCUMENT_URL, &[REDIRECT]).await
+    else {
+        panic!("a first document is admitted");
+    };
+    let stored = find_client(&pool, scope(0), client_id).await.expect("client").expect("stored");
+    assert_eq!(stored.origin, ClientOrigin::MetadataDocument);
+    assert_eq!(stored.redirect_uris, [REDIRECT]);
+    assert_eq!(
+        metadata_client(&pool, scope(0), DOCUMENT_URL).await.expect("lookup"),
+        Some(client_id)
+    );
+    // Another app of the org does not know the URL.
+    assert_eq!(metadata_client(&pool, other_scope(), DOCUMENT_URL).await.expect("lookup"), None);
+
+    // The same URL is the same client, and a changed document changes it.
+    let moved = "https://app.example.test/callback";
+    assert_eq!(
+        admit(&pool, &open, DOCUMENT_URL, &[REDIRECT, moved]).await,
+        Admission::Admitted(client_id)
+    );
+    let stored = find_client(&pool, scope(0), client_id).await.expect("client").expect("stored");
+    assert_eq!(stored.redirect_uris, [REDIRECT, moved]);
+    let registered = delegation_events(&pool)
+        .await
+        .into_iter()
+        .filter(|(event, ..)| event == "DelegationClientRegister")
+        .count();
+    assert_eq!(registered, 1, "one client, one registration");
+
+    // It is a client like any other from here on.
+    let session = issue(&pool).await;
+    let grant = mint_grant(&pool, &session.token, client_id).await;
+    assert_eq!(grant.client_id, client_id);
+
+    // Rules the shared code refuses never reach the database.
+    for (url, redirects) in [
+        ("http://app.example.test/client.json", vec![REDIRECT]),
+        ("https://app.example.test/client.json?v=1", vec![REDIRECT]),
+        (DOCUMENT_URL, vec![]),
+        (DOCUMENT_URL, vec!["http://app.example.test/cb"]),
+    ] {
+        let redirects: Vec<String> = redirects.into_iter().map(str::to_owned).collect();
+        assert!(matches!(
+            admit_metadata_client(&pool, scope(0), &open, url, "Example", &redirects).await,
+            Err(DelegationError::InvalidRequest)
+        ));
+    }
+
+    // Retiring the client keeps its URL out.
+    assert_eq!(
+        retire_client(&pool, scope(0), client_id).await.expect("retire"),
+        Retirement::Retired
+    );
+    assert_eq!(admit(&pool, &open, DOCUMENT_URL, &[REDIRECT]).await, Admission::Retired);
+    assert_eq!(find_client(&pool, scope(0), client_id).await.expect("client"), None);
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn metadata_document_clients_have_a_budget_of_their_own() {
+    let (pool, schema) = seeded_database("dlg_cimd_caps").await;
+    let tight = DelegationConfig {
+        client_id_metadata_documents: true,
+        max_provisional_clients: 2,
+        max_dynamic_clients: 2,
+        ..policy()
+    };
+    for n in 0..2 {
+        let url = format!("https://app{n}.example.test/client.json");
+        assert!(matches!(admit(&pool, &tight, &url, &[REDIRECT]).await, Admission::Admitted(_)));
+    }
+    let third = "https://app2.example.test/client.json";
+    assert_eq!(admit(&pool, &tight, third, &[REDIRECT]).await, Admission::QuotaExceeded);
+    // A known URL is not a new client: it is admitted with the budget full.
+    let first = "https://app0.example.test/client.json";
+    assert!(matches!(admit(&pool, &tight, first, &[REDIRECT]).await, Admission::Admitted(_)));
+    // Dynamic registration draws on its own count.
+    let dynamic = register_client(
+        &pool,
+        scope(0),
+        &tight,
+        ClientOrigin::Dynamic,
+        "Dynamic",
+        &[REDIRECT.to_owned()],
+    )
+    .await
+    .expect("register");
+    assert!(matches!(dynamic, Registration::Registered(_)));
     cleanup(&pool, &schema).await;
 }

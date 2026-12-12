@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
+use strongroom::client_id::validate_client_id_url;
 use strongroom::pkce;
 use strongroom::redirect::{find_redirect_uri, validate_redirect_uri};
 use strongroom::scope::validate_scope;
@@ -134,6 +135,9 @@ pub enum ClientOrigin {
     Dynamic,
     /// Added by the operator.
     Preregistered,
+    /// Described by the metadata document its identifier is the URL of: its
+    /// name is the document's own claim, its host is what the fetch proved.
+    MetadataDocument,
 }
 
 impl ClientOrigin {
@@ -142,6 +146,7 @@ impl ClientOrigin {
         match self {
             Self::Dynamic => "dynamic",
             Self::Preregistered => "preregistered",
+            Self::MetadataDocument => "metadata_document",
         }
     }
 
@@ -149,6 +154,7 @@ impl ClientOrigin {
         match origin {
             "dynamic" => Ok(Self::Dynamic),
             "preregistered" => Ok(Self::Preregistered),
+            "metadata_document" => Ok(Self::MetadataDocument),
             other => Err(unexpected("delegated client origin", other).into()),
         }
     }
@@ -267,6 +273,104 @@ pub async fn register_client(
         ("provisional_full" | "dynamic_full", _) => Ok(Registration::QuotaExceeded),
         (other, _) => Err(unexpected("register_delegated_client", other).into()),
     }
+}
+
+/// What admitting a metadata document's client did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// The client the URL names, new or known, described as the document
+    /// describes it now.
+    Admitted(Uuid),
+    /// The app's budget for metadata-document clients is full (429).
+    QuotaExceeded,
+    /// The operator retired this URL's client.
+    Retired,
+    /// `client_id_metadata_documents` is off for the namespace.
+    Closed,
+}
+
+const ADMIT_SQL: &str =
+    "SELECT outcome, client_id FROM admit_metadata_client($1, $2, $3, $4, $5, $6, $7)";
+
+const METADATA_CLIENT_SQL: &str = "\
+SELECT id FROM delegated_clients WHERE metadata_url = $1 AND org_id = $2 AND app_id = $3";
+
+/// Admits the client a fetched metadata document describes.
+///
+/// `client_id` is the document's URL and `name` and `redirect_uris` what the
+/// validated document says. A URL seen before keeps its client, brought up to
+/// date; a new one becomes a client under the namespace's budgets, with one
+/// `DelegationClientRegister` event. The caller fetched and validated the
+/// document: nothing here reaches the network.
+///
+/// # Errors
+///
+/// [`DelegationError::InvalidRequest`] for an identifier, a name or redirect
+/// URIs the shared rules refuse; [`DelegationError::Busy`] or
+/// [`DelegationError::Core`] otherwise.
+pub async fn admit_metadata_client(
+    pool: &PgPool,
+    scope: SessionScope,
+    policy: &DelegationConfig,
+    client_id: &str,
+    name: &str,
+    redirect_uris: &[String],
+) -> Result<Admission, DelegationError> {
+    let distinct =
+        redirect_uris.iter().enumerate().all(|(index, uri)| !redirect_uris[..index].contains(uri));
+    (validate_client_id_url(client_id).is_ok()
+        && valid_name(name)
+        && (1..=MAX_REDIRECT_URIS).contains(&redirect_uris.len())
+        && distinct
+        && redirect_uris.iter().all(|uri| validate_redirect_uri(uri).is_ok()))
+    .ok_or(DelegationError::InvalidRequest)?;
+    if !policy.client_id_metadata_documents {
+        return Ok(Admission::Closed);
+    }
+    let max_provisional = i32::try_from(policy.max_provisional_clients).unwrap_or(i32::MAX);
+    let max_dynamic = i32::try_from(policy.max_dynamic_clients).unwrap_or(i32::MAX);
+    let mut tx = begin(pool).await?;
+    let (outcome, admitted): (String, Option<Uuid>) = sqlx::query_as(ADMIT_SQL)
+        .bind(scope.org_id)
+        .bind(scope.app_id)
+        .bind(client_id)
+        .bind(name)
+        .bind(redirect_uris)
+        .bind(max_provisional)
+        .bind(max_dynamic)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    match (outcome.as_str(), admitted) {
+        ("admitted", Some(client)) => Ok(Admission::Admitted(client)),
+        ("retired", _) => Ok(Admission::Retired),
+        ("provisional_full" | "dynamic_full", _) => Ok(Admission::QuotaExceeded),
+        (other, _) => Err(unexpected("admit_metadata_client", other).into()),
+    }
+}
+
+/// The client a URL-form identifier names in `scope`'s namespace.
+///
+/// `None` unless a document was admitted under the URL. This is where a token
+/// request, which fetches nothing, finds its client. Retired ones are
+/// included; every use of the client refuses those itself.
+///
+/// # Errors
+///
+/// [`DelegationError::Core`] on query failure.
+pub async fn metadata_client(
+    pool: &PgPool,
+    scope: SessionScope,
+    client_id: &str,
+) -> Result<Option<Uuid>, DelegationError> {
+    sqlx::query_scalar(METADATA_CLIENT_SQL)
+        .bind(client_id)
+        .bind(scope.org_id)
+        .bind(scope.app_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(db)
 }
 
 /// The client `client_id` of `scope`'s namespace, unless unknown, foreign or

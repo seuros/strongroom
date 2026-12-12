@@ -20,6 +20,11 @@ pub struct DelegationConfig {
     /// operator works either way.
     #[serde(default = "defaults::yes")]
     pub dynamic_registration: bool,
+    /// Accept clients identified by the URL of a metadata document they
+    /// publish. Off unless asked for: it has Strongroom fetch URLs that
+    /// strangers name.
+    #[serde(default)]
+    pub client_id_metadata_documents: bool,
     /// Lifetime of an access token, 60 to 86400 seconds.
     #[serde(default = "defaults::access_ttl")]
     pub access_ttl_seconds: u32,
@@ -110,6 +115,7 @@ impl DelegationConfig {
         Self {
             resources: resources.into_iter().collect(),
             dynamic_registration: true,
+            client_id_metadata_documents: false,
             access_ttl_seconds: defaults::access_ttl(),
             refresh_ttl_days: defaults::thirty(),
             min_refresh_interval_seconds: defaults::min_refresh_interval(),
