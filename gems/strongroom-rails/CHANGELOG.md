@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.10.0...strongroom-rails-v0.11.0) (2026-12-12)
+
+
+### Features
+
+* support opt-in username registration for account namespaces ([dcb2f59](https://github.com/seuros/strongroom/commit/dcb2f59811f59977c7a85e6adc375c0500f8898f))
+
 ## [0.10.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.9.0...strongroom-rails-v0.10.0) (2026-12-11)
 
 
