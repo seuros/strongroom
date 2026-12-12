@@ -196,3 +196,41 @@ fn namespaces_cannot_share_a_service_key() {
     let error = config.accounts.service_keys(shared).expect_err("one key, two namespaces");
     assert!(error.to_string().contains("same key as another namespace"), "{error}");
 }
+
+#[test]
+fn registration_kinds_default_to_email_and_are_a_closed_set() {
+    let kinds = |fragment: &str| {
+        config(&ACCOUNTS.replace("register = true", fragment))
+            .map(|config| config.accounts.get("users").expect("users").register_kinds)
+    };
+    let accepted = |kinds: RegisterKinds| {
+        ["email", "username", "phone", "Email", ""].map(|k| kinds.accepts(k))
+    };
+    assert_eq!(
+        accepted(kinds("register = true").expect("default")),
+        [true, false, false, false, false]
+    );
+    assert_eq!(
+        accepted(kinds("register = true\nregister_kinds = [\"username\"]").expect("usernames")),
+        [false, true, false, false, false]
+    );
+    assert_eq!(
+        accepted(
+            kinds("register = true\nregister_kinds = [\"username\", \"email\"]").expect("both")
+        ),
+        [true, true, false, false, false]
+    );
+    for refused in [
+        "register = true\nregister_kinds = []",
+        "register = true\nregister_kinds = [\"phone\"]",
+        "register = true\nregister_kinds = [\"Username\"]",
+        "register = true\nregister_kinds = [\"username\", \"username\"]",
+        "register = true\nregister_kinds = \"username\"",
+        // Nothing serves the kinds of a namespace that does not register.
+        "register = false\nregister_kinds = [\"username\"]",
+    ] {
+        assert!(kinds(refused).is_err(), "{refused}");
+    }
+    // Restating the default is not a request to register.
+    assert!(kinds("register = false\nregister_kinds = [\"email\"]").is_ok());
+}

@@ -79,3 +79,38 @@ fn debug_and_errors_never_show_the_password() {
     let refusal = RegistrationError::InvalidPassword(PasswordRefusal::TooShort);
     assert_eq!(refusal.to_string(), "password refused: password is too short");
 }
+
+#[test]
+fn usernames_are_registered_as_given_with_a_password_or_refused() {
+    const NAMED: RegistrationRequest<'static> = RegistrationRequest {
+        external_id: "user-43",
+        identity_kind: "username",
+        identity: "mac-mini-2012",
+        password: Some("correct horse battery"),
+    };
+    assert_eq!(NAMED.validate_username().expect("valid"), "mac-mini-2012");
+    for request in [
+        RegistrationRequest { external_id: "", ..NAMED },
+        RegistrationRequest { identity_kind: "email", ..NAMED },
+        RegistrationRequest { identity_kind: "Username", ..NAMED },
+        RegistrationRequest { identity_kind: "phone", ..NAMED },
+        // No recovery link reaches a username: without a password it could never log in.
+        RegistrationRequest { password: None, ..NAMED },
+        // Never folded or trimmed into another principal's name.
+        RegistrationRequest { identity: "Mac-Mini-2012", ..NAMED },
+        RegistrationRequest { identity: " mac-mini-2012", ..NAMED },
+        RegistrationRequest { identity: "ab", ..NAMED },
+        RegistrationRequest { identity: "user@example.test", ..NAMED },
+    ] {
+        assert_matches!(
+            request.validate_username(),
+            Err(RegistrationError::InvalidRequest),
+            "{request:?}"
+        );
+    }
+    // The two entry points never accept each other's kind.
+    assert_matches!(NAMED.validate(), Err(RegistrationError::InvalidRequest));
+    assert_matches!(VALID.validate_username(), Err(RegistrationError::InvalidRequest));
+    // An empty password is a password: the policy refuses it, not the shape.
+    assert!(RegistrationRequest { password: Some(""), ..NAMED }.validate_username().is_ok());
+}

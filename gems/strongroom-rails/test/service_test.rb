@@ -35,6 +35,15 @@ class ServiceClientTest < Minitest::Test
                   "password" => "correct horse battery"}, JSON.parse(request[:body]))
   end
 
+  def test_username_registration_requires_a_password_and_sends_the_kind
+    c, service = registering(response(status: 201, data: receipt("Verified")))
+    fields = {external_id: "app-7", identity_kind: "username", identity: "alice"}
+    assert_raises(Strongroom::InvalidRequest) { c.register(**fields) }
+    assert_empty service.requests
+    assert_equal "Verified", c.register(**fields, password: "correct horse battery").identity_state
+    assert_equal "username", JSON.parse(service.requests.first[:body])["identity_kind"]
+  end
+
   def test_a_registration_without_a_password_leaves_the_field_out
     c, service = registering(response(status: 201, data: receipt), response(status: 201, data: receipt))
     assert c.register(external_id: "app-7", identity: "new@example.test").created

@@ -299,6 +299,27 @@ async fn registrations_are_validated_at_the_boundary() {
 }
 
 #[tokio::test]
+async fn invalid_username_does_not_spend_the_valid_names_budget() {
+    let app = served(state_with(|config| {
+        let accounts =
+            ACCOUNTS.replace("register = true", "register = true\nregister_kinds = [\"username\"]");
+        *config = format!("{BASE}\n{accounts}").parse().expect("username namespace");
+        config.registration_limits.identity_burst = 1.try_into().expect("nonzero");
+    }));
+    let path = "/accounts/users/service/registrations";
+    let named =
+        REGISTRATION.replace("\"email\"", "\"username\"").replace("New.User@example.test", "alice");
+    for (body, status) in [
+        (named.replace("alice", " alice "), StatusCode::BAD_REQUEST),
+        (named.replace("app-user-7", ""), StatusCode::BAD_REQUEST),
+        (named.replace("\"correct horse battery\"", "null"), StatusCode::BAD_REQUEST),
+        (named, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        assert_eq!(send(&app, call(Method::POST, path, &[], body)).await.status, status);
+    }
+}
+
+#[tokio::test]
 async fn registration_and_issue_budgets_refuse_with_their_own_messages() {
     let state = state_with(|config| {
         config.registration_limits.global_burst = 2.try_into().expect("nonzero");

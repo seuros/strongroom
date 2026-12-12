@@ -23,7 +23,7 @@ pub use webauthn::PasskeyConfig;
 mod passwords;
 mod tokens;
 pub use accounts::{
-    AccountConfig, AccountsConfig, AdapterTable, EnvName, RecoveryTtl, ServiceKeys,
+    AccountConfig, AccountsConfig, AdapterTable, EnvName, RecoveryTtl, RegisterKinds, ServiceKeys,
     UnverifiedGrace, VerificationTtl,
 };
 pub use browser::{BrowserConfig, BrowserOrigin};

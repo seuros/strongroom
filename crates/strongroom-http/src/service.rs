@@ -31,7 +31,7 @@ use strongroom_core::auth::events::{Event, EventCursor, EventLimit, list_events}
 use strongroom_core::auth::provision::{ImportFields, ProvisionRequest, provision_password};
 use strongroom_core::auth::recovery::{RecoveryIssue, issue_recovery};
 use strongroom_core::auth::registration::{
-    RegistrationReceipt, RegistrationRequest, cancel_registration, register,
+    RegistrationReceipt, RegistrationRequest, cancel_registration, register, register_username,
 };
 use strongroom_core::auth::replacement::{
     PasswordReplacement, ReplacementFields, ReplacementOutcome, replace_password,
@@ -39,7 +39,9 @@ use strongroom_core::auth::replacement::{
 use strongroom_core::auth::service_key::ServiceKeyDigest;
 use strongroom_core::auth::session::SessionScope;
 use strongroom_core::auth::verification::{Issue, issue_verification};
-use strongroom_core::config::{Config, PasswordPolicy, RecoveryTtl, ServiceKeys, VerificationTtl};
+use strongroom_core::config::{
+    Config, PasswordPolicy, RecoveryTtl, RegisterKinds, ServiceKeys, VerificationTtl,
+};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -76,6 +78,7 @@ struct ServiceAccount {
     scope: SessionScope,
     key: ServiceKeyDigest,
     register: bool,
+    register_kinds: RegisterKinds,
     import: bool,
     verification_ttl: VerificationTtl,
     recovery_ttl: RecoveryTtl,
@@ -123,6 +126,7 @@ impl ServiceState {
                     scope: account.scope(),
                     key,
                     register: account.register,
+                    register_kinds: account.register_kinds,
                     import: account.import,
                     verification_ttl: account.verification_ttl_hours,
                     recovery_ttl: account.recovery_ttl_minutes,
@@ -463,10 +467,16 @@ async fn registration(
     account.registration.admit()?;
     let bytes = read_body(req).await?;
     let body: RegistrationBody<'_> = decode(&bytes)?;
-    // Keyed by the identity the database would store, so spellings share it.
-    let identity =
-        strongroom_core::domain::identity::canonical(&body.identity_kind, &body.identity)
-            .map_err(|_| ApiError::INVALID_REGISTRATION)?;
+    // Refuse unsupported kinds before charging the per-identity budget.
+    account.register_kinds.accepts(&body.identity_kind).ok_or(ApiError::INVALID_REGISTRATION)?;
+    let username = body.identity_kind == strongroom_core::domain::identity::USERNAME_KIND;
+    let request = RegistrationRequest {
+        external_id: &body.external_id,
+        identity_kind: &body.identity_kind,
+        identity: &body.identity,
+        password: body.password.as_ref().map(|value| value.0.as_ref()),
+    };
+    let identity = request.canonical_identity()?;
     let key = identity_key(
         b"strongroom:registration-admission:v1:",
         account.scope.org_id,
@@ -474,13 +484,11 @@ async fn registration(
         &identity,
     );
     let _worker = account.registration.work(&key)?;
-    let request = RegistrationRequest {
-        external_id: &body.external_id,
-        identity_kind: &body.identity_kind,
-        identity: &identity,
-        password: body.password.as_ref().map(|value| value.0.as_ref()),
+    let receipt = if username {
+        state.db.run(|db| register_username(db, account.scope, request, &state.passwords)).await?
+    } else {
+        state.db.run(|db| register(db, account.scope, request, &state.passwords)).await?
     };
-    let receipt = state.db.run(|db| register(db, account.scope, request, &state.passwords)).await?;
     let status = if receipt.created { StatusCode::CREATED } else { StatusCode::OK };
     Ok(json(status, RegistrationResponse::from(&receipt), None))
 }

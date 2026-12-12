@@ -1,6 +1,7 @@
 use super::*;
 use strongroom_core::auth::registration::{
     RegistrationError, RegistrationReceipt, RegistrationRequest, cancel_registration, register,
+    register_username,
 };
 use strongroom_core::auth::session::{
     SessionScope, load_session_in_scope, rotate_session_in_scope,
@@ -735,5 +736,170 @@ async fn a_registration_without_a_password_creates_no_credential_replays_and_can
     let reclaimed = registered(&pool, NEW_USER).await;
     assert!(reclaimed.created);
     login_with_password(&pool, NEW_USER_LOGIN, graced).await.expect("a password registration");
+    cleanup(&pool, &schema).await;
+}
+
+const NAMED_USER: RegistrationRequest<'static> = RegistrationRequest {
+    external_id: "app-user-30",
+    identity_kind: "username",
+    identity: "mac-mini-2012",
+    password: Some(NEW_USER_PASSWORD),
+};
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_username_registers_verified_logs_in_without_grace_and_cannot_be_cancelled() {
+    let (pool, schema) = seeded_database("username").await;
+    let policy = PasswordPolicy::default();
+    let before = counts(&pool).await;
+    let receipt = register_username(&pool, scope(0), NAMED_USER, &policy).await.expect("username");
+    assert!(receipt.created);
+    assert_eq!(receipt.identity_state, IdentityState::Verified);
+    let after = counts(&pool).await;
+    assert_eq!(
+        after,
+        [before[0] + 1, before[1] + 1, before[2] + 1, before[3] + 1, before[4] + 1, before[5]]
+    );
+    let stored: (String, String, String, String) = sqlx::query_as(
+        "SELECT i.kind, i.value, i.state, c.secret_hash
+         FROM identities i JOIN credentials c ON c.identity_id = i.id WHERE i.id = $1",
+    )
+    .bind(receipt.identity_id)
+    .fetch_one(&pool)
+    .await
+    .expect("registered username");
+    assert_eq!(
+        (stored.0.as_str(), stored.1.as_str(), stored.2.as_str()),
+        ("username", "mac-mini-2012", "Verified")
+    );
+    assert!(stored.3.starts_with("$argon2id$v=19$") && !stored.3.contains("correct horse"));
+
+    // Strict login, no grace: the identity is verified from the start and stays so.
+    let session_ttl = SessionTtl::from_secs(3600).expect("ttl");
+    let login = LoginRequest {
+        org_id: ORG,
+        app_id: APP,
+        identity_kind: "username",
+        identity: "mac-mini-2012",
+        password: NEW_USER_PASSWORD,
+    };
+    let session = login_with_password(&pool, login, session_ttl).await.expect("login");
+    assert_eq!(session.user_id, receipt.user_id);
+    assert!(session.identity_verified);
+    sqlx::query(
+        "UPDATE identities SET created_at = clock_timestamp() - interval '10 years' WHERE id = $1",
+    )
+    .bind(receipt.identity_id)
+    .execute(&pool)
+    .await
+    .expect("age the identity");
+    login_with_password(&pool, login, session_ttl).await.expect("login long after any grace");
+    // Names are bytes: another case is another, unregistered, name.
+    assert!(
+        login_with_password(
+            &pool,
+            LoginRequest { identity: "Mac-Mini-2012", ..login },
+            session_ttl
+        )
+        .await
+        .is_err()
+    );
+
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_registered_username_replays_conflicts_and_is_never_withdrawn() {
+    let (pool, schema) = seeded_database("usernamereplay").await;
+    let policy = PasswordPolicy::default();
+    let receipt = register_username(&pool, scope(0), NAMED_USER, &policy).await.expect("username");
+    // A replay returns the receipt and writes nothing, whatever its password.
+    let replay = RegistrationRequest { password: Some("a different password"), ..NAMED_USER };
+    assert_eq!(
+        register_username(&pool, scope(0), replay, &policy).await.expect("replay"),
+        RegistrationReceipt { created: false, ..receipt }
+    );
+    let settled = counts(&pool).await;
+    for (request, expected) in [
+        (RegistrationRequest { identity: "other-name", ..NAMED_USER }, "binding"),
+        (RegistrationRequest { external_id: "app-user-31", ..NAMED_USER }, "taken"),
+        (
+            RegistrationRequest {
+                external_id: "app-user-32",
+                identity: "short-pw",
+                password: Some("short"),
+                ..NAMED_USER
+            },
+            "password",
+        ),
+        (
+            RegistrationRequest { external_id: "app-user-33", identity: "Upper", ..NAMED_USER },
+            "invalid",
+        ),
+        (
+            RegistrationRequest {
+                external_id: "app-user-34",
+                identity: "no-password",
+                password: None,
+                ..NAMED_USER
+            },
+            "invalid",
+        ),
+    ] {
+        let request = RegistrationRequest { identity_kind: "username", ..request };
+        let refusal =
+            register_username(&pool, scope(0), request, &policy).await.expect_err(expected);
+        match expected {
+            "binding" => assert_matches!(refusal, RegistrationError::BindingConflict),
+            "taken" => assert_matches!(refusal, RegistrationError::IdentityTaken),
+            "password" => assert_matches!(refusal, RegistrationError::InvalidPassword(_)),
+            _ => assert_matches!(refusal, RegistrationError::InvalidRequest),
+        }
+    }
+    // The email entry point still refuses the kind.
+    assert_matches!(
+        register(
+            &pool,
+            scope(0),
+            RegistrationRequest { external_id: "app-user-35", ..NAMED_USER },
+            &policy
+        )
+        .await,
+        Err(RegistrationError::InvalidRequest)
+    );
+    assert_eq!(counts(&pool).await, settled);
+
+    // Nothing to verify, nothing to cancel: the name is its registrant's.
+    assert_matches!(
+        issue_verification(&pool, scope(0), receipt.user_id, ttl()).await.expect("issue"),
+        Issue::NotFound
+    );
+    assert_matches!(
+        cancel_registration(&pool, scope(0), NAMED_USER.external_id).await,
+        Err(RegistrationError::AlreadyVerified)
+    );
+    assert_eq!(counts(&pool).await, settled);
+
+    // The database also enforces the username contract for direct callers.
+    for (name, hash) in [("no-hash", None), ("empty-hash", Some("")), ("Upper", Some("hash"))] {
+        let direct = sqlx::query(
+            "SELECT * FROM register_password_identity($1, $2, 'app-user-36', 'username', $3, $4, $5)",
+        )
+        .bind(ORG)
+        .bind(APP)
+        .bind(name)
+        .bind(hash)
+        .bind(&[7_u8; 32][..])
+        .fetch_one(&pool)
+        .await
+        .expect_err("invalid username registration");
+        assert_eq!(
+            direct.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref(),
+            Some("P1013")
+        );
+    }
+    // An email registered beside it is unverified, exactly as before.
+    assert_eq!(registered(&pool, NEW_USER).await.identity_state, IdentityState::Unverified);
     cleanup(&pool, &schema).await;
 }

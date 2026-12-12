@@ -31,6 +31,10 @@ pub struct AccountConfig {
     /// listener, and link confirmation on the public one. Needs `service_key_env`.
     #[serde(default)]
     pub register: bool,
+    /// The identity kinds `register` creates accounts for: `email`,
+    /// `username`, or both. Leaving `email` out refuses addresses.
+    #[serde(default)]
+    pub register_kinds: RegisterKinds,
     /// Imports of pre-hashed accounts and replacements of their passwords on
     /// the service listener, as `strongroom-admin provision` and
     /// `replace-password` do them. Needs `service_key_env`.
@@ -70,6 +74,54 @@ pub struct AdapterTable(SchemaName);
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct EnvName(String);
+
+/// The identity kinds a registering namespace accepts. `["email"]` when
+/// omitted, which is what registration was before usernames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "Vec<String>")]
+pub struct RegisterKinds {
+    email: bool,
+    username: bool,
+}
+
+impl RegisterKinds {
+    /// Whether a registration of `kind` is served at all.
+    #[must_use]
+    pub fn accepts(self, kind: &str) -> bool {
+        match kind {
+            crate::domain::identity::EMAIL_KIND => self.email,
+            crate::domain::identity::USERNAME_KIND => self.username,
+            _ => false,
+        }
+    }
+}
+
+impl Default for RegisterKinds {
+    fn default() -> Self {
+        Self { email: true, username: false }
+    }
+}
+
+impl TryFrom<Vec<String>> for RegisterKinds {
+    type Error = ConfigError;
+
+    fn try_from(kinds: Vec<String>) -> Result<Self, Self::Error> {
+        let refused = || {
+            invalid("accounts.register_kinds", "must list `email`, `username` or both, each once")
+        };
+        let mut found = Self { email: false, username: false };
+        for kind in &kinds {
+            let seen = match kind.as_str() {
+                crate::domain::identity::EMAIL_KIND => &mut found.email,
+                crate::domain::identity::USERNAME_KIND => &mut found.username,
+                _ => return Err(refused()),
+            };
+            (!std::mem::replace(seen, true)).ok_or_else(refused)?;
+        }
+        (found.email || found.username).ok_or_else(refused)?;
+        Ok(found)
+    }
+}
 
 /// Hours a verification link stays valid: 1 to 720 (30 days).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -358,6 +410,8 @@ impl AccountsConfig {
             }
             (!account.register || account.service_key_env.is_some())
                 .ok_or(invalid("accounts.register", "needs `service_key_env`"))?;
+            (account.register_kinds == RegisterKinds::default() || account.register)
+                .ok_or(invalid("accounts.register_kinds", "needs `register`"))?;
             (!account.import || account.service_key_env.is_some())
                 .ok_or(invalid("accounts.import", "needs `service_key_env`"))?;
             if let Some(delegation) = &account.delegation {

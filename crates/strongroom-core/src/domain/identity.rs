@@ -10,6 +10,9 @@ pub struct Identity {
 
 /// Identity kind whose values are case-insensitive, as mail addresses are used.
 pub const EMAIL_KIND: &str = "email";
+/// Identity kind for a name its holder chose. There is nothing to verify: the
+/// first registrant owns it.
+pub const USERNAME_KIND: &str = "username";
 /// Longest accepted value, matching the provisioning document's identity bound.
 pub const MAX_VALUE_BYTES: usize = 1024;
 
@@ -41,6 +44,22 @@ pub fn canonical(kind: &str, value: &str) -> Result<String, IdentityError> {
         && !canonical.chars().any(char::is_control))
     .ok_or(IdentityError::Invalid)?;
     Ok(canonical)
+}
+
+/// Whether `value` can be registered as a username: 3 to 32 bytes of ASCII
+/// lowercase letters, digits, `_` and `-`, starting with a letter or digit.
+///
+/// Usernames keep their bytes ([`canonical`] folds no case), so a grammar
+/// without uppercase is what keeps `Alice` and `alice` from being two
+/// principals. Imported usernames predate this rule and are not held to it.
+#[must_use]
+pub fn registrable_username(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (3..=32).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
 /// The ASCII whitespace Ruby's `String#strip` removes, NUL included.

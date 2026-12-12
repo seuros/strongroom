@@ -396,21 +396,23 @@ module Strongroom
       Subject.new(issuer: issuer, namespace: namespace, org_id: org_id, app_id: app_id, user_id: session.user_id)
     end
 
-    # Creates an account with an unverified email identity, keyed by your own
+    # Creates an account with an unverified email identity or, where enabled,
+    # a verified username with a password. The account is keyed by your own
     # `external_id`. Replaying the same external ID and identity returns the
     # original receipt (`created: false`) and changes nothing.
     #
-    # Leave `password:` out and the account has no password until the person
+    # For email, leave `password:` out and the account has no password until the person
     # sets a first one through a recovery link, which needs the address
     # verified first. An explicit `nil` is refused, so a missing form field
     # never silently registers an account without one; an empty string is a
     # password, and the kernel refuses it.
-    def register(external_id:, identity:, password: NO_PASSWORD)
+    def register(external_id:, identity:, identity_kind: "email", password: NO_PASSWORD)
       passwordless = NO_PASSWORD.equal?(password)
-      unless [external_id, identity].all? { |value| value.is_a?(String) } && (passwordless || password.is_a?(String))
+      unless [external_id, identity, identity_kind].all? { |value| value.is_a?(String) } && (passwordless || password.is_a?(String))
         raise InvalidRequest, "registration fields must be strings"
       end
-      fields = {external_id: external_id, identity_kind: "email", identity: identity}
+      raise InvalidRequest, "username registration requires a password" if identity_kind == "username" && passwordless
+      fields = {external_id: external_id, identity_kind: identity_kind, identity: identity}
       fields[:password] = password unless passwordless
       body = JSON.generate(fields)
       raise InvalidRequest, "registration request too large" if body.bytesize > 16_384

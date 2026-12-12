@@ -505,6 +505,7 @@ routes.
 | `table` | required | Your application's table for these accounts; metadata only, never queried |
 | `org_id`, `app_id` | required | Existing org and app the namespace is bound to |
 | `register` | `false` | Serve registration, verification links and link confirmation; needs `service_key_env` |
+| `register_kinds` | `["email"]` | Identity kinds registration creates accounts for: `email`, `username`, or both. Including `username` requires `register = true`. See [Registering a username](#registering-a-username) |
 | `import` | `false` | Serve imports of pre-hashed accounts and replacements of their passwords; needs `service_key_env` |
 | `service_key_env` | none | Environment variable holding the namespace's service key; enables its service routes (the event feed, recovery links and account control) and recovery completion |
 | `verification_ttl_hours` | `72` | Lifetime of a verification link, 1 to 720 |
@@ -620,7 +621,7 @@ completions under `strongroom::recovery`, with no identity, password or token.
 
 | Method | Path | Does |
 | --- | --- | --- |
-| `POST` | `/accounts/<name>/service/registrations` | Creates an account with an unverified email identity (registering namespaces) |
+| `POST` | `/accounts/<name>/service/registrations` | Creates an account with an unverified email identity, or a username where the namespace lists the kind (registering namespaces) |
 | `POST` | `/accounts/<name>/service/registrations/cancel` | Deletes a registration whose address was never verified (registering namespaces) |
 | `POST` | `/accounts/<name>/service/verifications` | Issues a verification link (registering namespaces) |
 | `POST` | `/accounts/<name>/service/recoveries` | Issues a password recovery link |
@@ -727,7 +728,7 @@ export STRONGROOM_USERS_SERVICE_KEY="srk1_$(head -c 32 /dev/urandom | base64 | t
 
 ### `POST /accounts/<name>/service/registrations`
 
-Body `{"external_id", "identity_kind": "email", "identity", "password"}`;
+For email registration, the body is `{"external_id", "identity_kind": "email", "identity", "password"}`;
 unknown fields are refused. `password` may be omitted or `null`; `""` is a
 password, which the policy refuses.
 
@@ -738,7 +739,7 @@ password, which the policy refuses.
 | `409 {"error": "binding_conflict"}` | The `external_id` is bound to a different identity |
 | `409 {"error": "identity_taken"}` | Another principal holds the identity; concurrent registrations of one identity leave exactly one account |
 | `422 {"error": "invalid_password", "reason": "too_short" \| "too_long" \| "invalid"}` | A password was given and the `[passwords]` policy refused it (`invalid`: a NUL character) |
-| `400 {"error": "invalid registration request"}` | A malformed `external_id` (1 to 256 bytes, no surrounding spaces or controls), another identity kind, or an address that is not plausibly one |
+| `400 {"error": "invalid registration request"}` | A malformed `external_id` (1 to 256 bytes, no surrounding spaces or controls), an identity kind the namespace's `register_kinds` does not list, or an address that is not plausibly one |
 
 Receipts live in `registration_bindings`, apart from operator imports:
 `strongroom-admin replace-password` does not reach registered accounts.
@@ -789,6 +790,47 @@ registers an address they do not own cannot log in, but whatever the
 application bound to that `external_id` reaches the mailbox's owner once they
 verify and recover. Keep nothing on an unverified registration that the
 owner should not inherit, or cancel it instead.
+
+#### Registering a username
+
+A namespace whose `register_kinds` lists `username` also takes
+`{"external_id", "identity_kind": "username", "identity", "password"}`: an
+account with a name its holder chose and no address at all. Listing only
+`username` refuses addresses on the registration endpoint; it does not
+restrict imports or change existing identities.
+
+```toml
+[accounts.members]
+register = true
+register_kinds = ["username"]
+```
+
+With the Rails client, pass `identity_kind: "username"` to both `register`
+and `login`; omitting it still selects email.
+
+- **The name** is 3 to 32 bytes of ASCII lowercase letters, digits, `_` and
+  `-`, starting with a letter or digit; anything else answers `400`. It is
+  stored and compared as bytes, never folded: lowercase what the person
+  typed before registering and before logging in if `Alice` should mean
+  `alice`. Imported usernames are not held to this grammar.
+- **A password is required.** Omitting it answers `400`: no link could ever
+  set a first one.
+- **The identity is `Verified` from the start** (`201` says so), since there
+  is nothing a link could confirm. It logs in at once, whatever
+  `unverified_grace_hours` is, and `identity_verified` is `true`.
+- **It cannot be cancelled.** `registrations/cancel` answers
+  `409 already_verified`: the name belongs to whoever registered it first.
+  Suspend the account instead.
+- **There is no recovery.** Recovery links are for verified addresses, and
+  this account has none. `strongroom-admin replace-password` works only on
+  imported accounts. Someone who forgets the password needs another login
+  method already enrolled, such as a passkey. Say so where people sign up.
+- Replay, `binding_conflict`, `identity_taken` and `invalid_password` answer
+  as above. `identity_taken` is how the application learns a name is in use,
+  and here it has to tell the person.
+
+Upgrading needs schema version 19 (`strongroom-admin migrate`), which
+replaces one function and touches no table.
 
 ### `POST /accounts/<name>/service/registrations/cancel`
 

@@ -44,3 +44,32 @@ fn empty_oversized_and_control_bearing_values_are_refused() {
     assert_eq!(canonical(EMAIL_KIND, &grows), Err(IdentityError::Invalid));
     assert_eq!(canonical("username", &grows).as_deref(), Ok(grows.as_str()));
 }
+
+#[test]
+fn registrable_usernames_are_short_lowercase_ascii_names() {
+    for name in ["abc", "seuros", "a-b_c", "0day", "x".repeat(32).as_str(), "mac-mini-2012"] {
+        assert!(registrable_username(name), "{name:?}");
+    }
+    for name in [
+        "",
+        "ab",
+        "x".repeat(33).as_str(),
+        "Seuros",
+        "SEUROS",
+        "-abc",
+        "_abc",
+        "a b",
+        " abc",
+        "abc ",
+        "a.b",
+        "a@b",
+        "user@example.test",
+        "a/b",
+        "ab\n",
+        "ab\0",
+        "åbc",
+        "аbc", // Cyrillic а
+    ] {
+        assert!(!registrable_username(name), "{name:?}");
+    }
+}

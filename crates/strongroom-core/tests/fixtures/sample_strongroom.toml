@@ -224,6 +224,7 @@ allowed_origins = []
 # [accounts.users]
 # table = "users"
 # register = true
+# register_kinds = ["email"]   # default; "username" registers a name and a password, no address
 # import = false               # default
 # org_id = "00000000-0000-7000-8000-000000000001"
 # app_id = "00000000-0000-7000-8000-000000000002"

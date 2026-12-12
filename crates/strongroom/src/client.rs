@@ -305,7 +305,7 @@ impl<T: Transport> ServiceClient<T> {
     // Accounts.
 
     /// `POST /registrations`: `created` tells a new account from a replay.
-    /// Without a password the account has none until a recovery link sets it.
+    /// Email registrations may omit the password; usernames require one.
     ///
     /// # Errors
     ///

@@ -40,10 +40,10 @@ module Strongroom
 
       # Self-service registration through the kernel's service API. Only a
       # namespace configured with `register: true` (here and in the kernel) may.
-      # `password:` may be left out: see Strongroom::Client#register.
-      def register_account(external_id:, identity:, **password)
+      # Email registrations may omit `password:`; usernames require one.
+      def register_account(external_id:, identity:, **options)
         registering!
-        client.register(external_id: external_id, identity: identity, **password)
+        client.register(external_id: external_id, identity: identity, **options)
       end
 
       # Withdraws a registration whose address was never verified.

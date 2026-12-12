@@ -991,3 +991,86 @@ async fn postgres_imported_passwords_are_replaced_only_while_the_importer_owns_t
     assert!(!text.contains("$2a$") && !text.contains("argon2"), "{text}");
     drop_schema(pool, &config).await;
 }
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_usernames_register_only_where_the_namespace_lists_the_kind() {
+    let named = |external_id: &str, identity: &str| {
+        json!({
+            "external_id": external_id, "identity_kind": "username",
+            "identity": identity, "password": "correct horse battery",
+        })
+        .to_string()
+    };
+    let registrations = "/accounts/users/service/registrations";
+    let invalid = json!({ "error": "invalid registration request" });
+
+    // The default namespace registers addresses only.
+    let mut config = config();
+    let pool = prepared(&mut config).await;
+    let Apps { service, .. } = apps(&pool, &config);
+    let refused =
+        send(&service, call(Method::POST, registrations, &[], named("app-1", "mac-mini"))).await;
+    assert_eq!((refused.status, body(&refused)), (StatusCode::BAD_REQUEST, invalid.clone()));
+    drop_schema(pool, &config).await;
+
+    // A namespace listing only `username` takes names and refuses addresses.
+    let accounts =
+        ACCOUNTS.replace("register = true", "register = true\nregister_kinds = [\"username\"]");
+    let mut config: Config = format!("{BASE}\n{accounts}").parse().expect("username namespace");
+    let pool = prepared(&mut config).await;
+    let Apps { public, service } = apps(&pool, &config);
+    let created =
+        send(&service, call(Method::POST, registrations, &[], named("app-1", "mac-mini"))).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    assert_eq!(body(&created)["identity_state"], "Verified");
+    let replayed =
+        send(&service, call(Method::POST, registrations, &[], named("app-1", "mac-mini"))).await;
+    assert_eq!((replayed.status, body(&replayed)), (StatusCode::OK, body(&created)));
+    for (payload, status) in [
+        (named("app-2", "mac-mini"), StatusCode::CONFLICT),
+        (named("app-3", "Mac-Mini"), StatusCode::BAD_REQUEST),
+        (named("app-7", " padded-name "), StatusCode::BAD_REQUEST),
+        (named("app-4", "ab"), StatusCode::BAD_REQUEST),
+        (registration("app-5", "new@example.test", "correct horse battery"), StatusCode::BAD_REQUEST),
+        (
+            json!({ "external_id": "app-6", "identity_kind": "username", "identity": "no-password" })
+                .to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let reply = send(&service, call(Method::POST, registrations, &[], payload.clone())).await;
+        assert_eq!(reply.status, status, "{payload}: {}", reply.text());
+    }
+    // It logs in on the public listener at once, verified, with no grace configured.
+    let login = json!({ "identity_kind": "username", "identity": "mac-mini", "password": "correct horse battery" });
+    let session =
+        send(&public, request(Method::POST, "/accounts/users/auth/login", &[], login.to_string()))
+            .await;
+    assert_eq!(session.status, StatusCode::OK, "{}", session.text());
+    assert_eq!(me(&public, &bearer(&session)).await["identity_verified"], true);
+    // No link reaches a username, and its registration is not withdrawn.
+    let cancel = send(
+        &service,
+        call(
+            Method::POST,
+            "/accounts/users/service/registrations/cancel",
+            &[],
+            json!({ "external_id": "app-1" }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(cancel.status, StatusCode::CONFLICT, "{}", cancel.text());
+    let recovery = send(
+        &service,
+        call(
+            Method::POST,
+            "/accounts/users/service/recoveries",
+            &[],
+            json!({ "identity_kind": "username", "identity": "mac-mini" }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(recovery.status, StatusCode::BAD_REQUEST, "{}", recovery.text());
+    drop_schema(pool, &config).await;
+}

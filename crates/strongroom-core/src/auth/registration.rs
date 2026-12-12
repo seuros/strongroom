@@ -4,6 +4,11 @@
 //! One new principal per external ID, with an unverified email identity and,
 //! optionally, a password the kernel hashes itself.
 //!
+//! A namespace may also register usernames ([`register_username`]): a name the
+//! registrant chose and a password, with no address. There is nothing to
+//! verify, so the identity is `Verified` from the start; there is also nothing
+//! to recover it by, and nothing to cancel.
+//!
 //! Without a password the principal has no password credential, so no password
 //! logs it in; a recovery link, once the address is verified, sets the first.
 //!
@@ -23,7 +28,7 @@ use uuid::Uuid;
 use super::password::hash_password;
 use super::session::SessionScope;
 use crate::config::{PasswordPolicy, PasswordRefusal};
-use crate::domain::identity::{EMAIL_KIND, canonical};
+use crate::domain::identity::{EMAIL_KIND, USERNAME_KIND, canonical, registrable_username};
 use crate::machines::identity::IdentityState;
 
 /// One registration, borrowed from the service request.
@@ -51,8 +56,9 @@ pub struct RegistrationReceipt {
 /// Why a registration was refused. Messages never carry the request.
 #[derive(Debug, Error)]
 pub enum RegistrationError {
-    /// A malformed external ID, an identity kind other than `email`, or an
-    /// identity that is not a plausible mail address.
+    /// A malformed external ID, an identity kind the entry point does not
+    /// register, an identity that is not a plausible mail address or a
+    /// registrable username, or a username without a password.
     #[error("invalid registration request")]
     InvalidRequest,
     #[error("password refused: {0}")]
@@ -131,7 +137,55 @@ pub async fn register(
     passwords: &PasswordPolicy,
 ) -> Result<RegistrationReceipt, RegistrationError> {
     let identity = request.validate()?;
+    create(pool, scope, request, identity, passwords).await
+}
+
+/// Registers one principal in `scope` under a username it chose, with a
+/// password. Otherwise as [`register`]: the same receipt, replay and conflicts.
+///
+/// The identity is `Verified` on creation, because a username proves nothing
+/// that a link could confirm, and an unverified identity stops logging in once
+/// its grace ends. So [`cancel_registration`] refuses it, and no recovery link
+/// reaches it. The operator's `replace-password` only applies to imports.
+///
+/// The name must satisfy
+/// [`registrable_username`],
+/// and is not folded: an application that wants `Alice` to mean `alice`
+/// lowercases before it registers and before it logs in.
+///
+/// # Errors
+///
+/// As [`register`]; [`RegistrationError::InvalidRequest`] also for a missing
+/// password.
+pub async fn register_username(
+    pool: &PgPool,
+    scope: SessionScope,
+    request: RegistrationRequest<'_>,
+    passwords: &PasswordPolicy,
+) -> Result<RegistrationReceipt, RegistrationError> {
+    let identity = request.validate_username()?;
+    create(pool, scope, request, identity, passwords).await
+}
+
+/// The registration itself, for a request whose identity is already canonical
+/// and valid for its kind.
+async fn create(
+    pool: &PgPool,
+    scope: SessionScope,
+    request: RegistrationRequest<'_>,
+    identity: String,
+    passwords: &PasswordPolicy,
+) -> Result<RegistrationReceipt, RegistrationError> {
     let digest = request_digest(request.identity_kind, &identity);
+    // Check ownership first: if a concurrent retry has made the identity
+    // visible, the subsequent receipt lookup must see its binding too.
+    let taken: bool = sqlx::query_scalar(IDENTITY_TAKEN_SQL)
+        .bind(scope.org_id)
+        .bind(request.identity_kind)
+        .bind(&identity)
+        .fetch_one(pool)
+        .await
+        .map_err(crate::Error::from)?;
     let receipt: Option<Receipt> = sqlx::query_as(RECEIPT_SQL)
         .bind(scope.org_id)
         .bind(scope.app_id)
@@ -145,13 +199,6 @@ pub async fn register(
     if let Some(password) = request.password {
         passwords.check(password).map_err(RegistrationError::InvalidPassword)?;
     }
-    let taken: bool = sqlx::query_scalar(IDENTITY_TAKEN_SQL)
-        .bind(scope.org_id)
-        .bind(request.identity_kind)
-        .bind(&identity)
-        .fetch_one(pool)
-        .await
-        .map_err(crate::Error::from)?;
     (!taken).ok_or(RegistrationError::IdentityTaken)?;
 
     let hash = match request.password {
@@ -232,6 +279,19 @@ fn valid_external_id(external_id: &str) -> bool {
 }
 
 impl RegistrationRequest<'_> {
+    /// Validate the registration fields and return the per-identity admission key's value.
+    /// Namespace policy and password strength are checked separately.
+    ///
+    /// # Errors
+    /// Returns [`RegistrationError::InvalidRequest`] for malformed registration fields.
+    pub fn canonical_identity(&self) -> Result<String, RegistrationError> {
+        match self.identity_kind {
+            USERNAME_KIND => self.validate_username(),
+            EMAIL_KIND => self.validate(),
+            _ => Err(RegistrationError::InvalidRequest),
+        }
+    }
+
     /// The canonical identity, after checking every field but the password.
     fn validate(&self) -> Result<String, RegistrationError> {
         (valid_external_id(self.external_id) && self.identity_kind == EMAIL_KIND)
@@ -240,6 +300,17 @@ impl RegistrationRequest<'_> {
             .map_err(|_| RegistrationError::InvalidRequest)?;
         plausible_email(&identity).ok_or(RegistrationError::InvalidRequest)?;
         Ok(identity)
+    }
+
+    /// The username, after checking every field but the password's strength.
+    /// It is compared as given: surrounding whitespace is refused, not trimmed.
+    fn validate_username(&self) -> Result<String, RegistrationError> {
+        (valid_external_id(self.external_id)
+            && self.identity_kind == USERNAME_KIND
+            && self.password.is_some()
+            && registrable_username(self.identity))
+        .ok_or(RegistrationError::InvalidRequest)?;
+        Ok(self.identity.to_owned())
     }
 }
 
@@ -284,6 +355,7 @@ fn classify(error: sqlx::Error) -> RegistrationError {
         match db.code().as_deref() {
             Some("P1001") => return RegistrationError::InvalidScope,
             Some("P1005") => return RegistrationError::BindingConflict,
+            Some("P1013") => return RegistrationError::InvalidRequest,
             _ if super::identity_taken(db) => return RegistrationError::IdentityTaken,
             _ => {}
         }
