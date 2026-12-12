@@ -34,6 +34,29 @@ RFC 7591 request validation (before anything reaches Strongroom).
   host) or `{ "error": "invalid_client_metadata" | "invalid_redirect_uri" }`
   (status 400).
 
+## `metadata_documents.json`
+
+Client ID Metadata Documents (draft-ietf-oauth-client-id-metadata-document):
+which client identifiers are document URLs, and what a fetched document must
+say. Fetching is Strongroom's own business; an adapter only needs these rules
+to tell a URL-form identifier from a registered client's UUID.
+
+- `client_ids[]`: `{ "client_id": string, "valid": bool }`. Whether the string
+  is a URL-form client identifier: `https` with a host and a path; no
+  userinfo, fragment or query; no `.` or `..` path segment, however it is
+  percent-encoded; at most 512 bytes of visible ASCII; and already in normal
+  form (lower-case scheme and host, no default or empty port), because it is
+  compared as a string.
+- `documents[]`: `{ "name", "client_id": string, "body": any JSON, "expect" }`.
+  The body fetched from `client_id`. `expect` is either
+  `{ "client_name": string, "redirect_uris": [string] }` (accepted: a missing
+  `client_name` becomes the identifier's host) or `{ "error" }`, one of
+  `not_json` (not a JSON object), `client_id_mismatch` (`client_id` missing or
+  not the URL byte for byte), `shared_secret` (`client_secret` or
+  `client_secret_expires_at` present), `profile` (anything `registration.json`
+  would refuse) and `too_large` (over 5120 bytes; no vector, a runner checks it
+  with its own padding).
+
 ## `authorization.json`
 
 `GET /oauth/authorize`: parsing, Strongroom's check, and the decision.

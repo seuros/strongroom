@@ -7,7 +7,7 @@
 //!
 //! | Module | Feature | What |
 //! | --- | --- | --- |
-//! | [`redirect`], [`pkce`], [`resource`], [`scope`], [`secret`] | always | The shared rules, pure functions both sides apply |
+//! | [`client_id`], [`redirect`], [`pkce`], [`resource`], [`scope`], [`secret`] | always | The shared rules, pure functions both sides apply |
 //! | `client` | `client` (default) | The typed service-API client, over a pluggable transport |
 //! | `oauth` | `oauth` (default) | The framework-neutral OAuth 2.1 adapter: discovery, registration, authorization, transactions, tokens, bearer challenges |
 //! | `jwt` | `jwt` | Offline verification of audience tokens against the published JWK set |
@@ -34,6 +34,7 @@
 
 #[cfg(feature = "client")]
 pub mod client;
+pub mod client_id;
 #[cfg(feature = "jwt")]
 pub mod jwt;
 #[cfg(feature = "client")]

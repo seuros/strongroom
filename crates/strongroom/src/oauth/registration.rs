@@ -30,6 +30,16 @@ pub fn validate(body: &[u8]) -> Result<ClientMetadata, OAuthError> {
     let Ok(Value::Object(metadata)) = serde_json::from_slice::<Value>(body) else {
         return Err(INVALID_METADATA.described("the body must be a JSON object"));
     };
+    profile(&metadata, |redirect_uris| default_name(&redirect_uris[0]))
+}
+
+/// The profile every client's metadata meets, however the client is known: a
+/// registration request and a Client ID Metadata Document alike. `unnamed`
+/// labels a client that gives no `client_name`, from its redirect URIs.
+pub(super) fn profile(
+    metadata: &serde_json::Map<String, Value>,
+    unnamed: impl FnOnce(&[String]) -> String,
+) -> Result<ClientMetadata, OAuthError> {
     match metadata.get("token_endpoint_auth_method") {
         Some(Value::String(method)) if method == "none" => {}
         _ => {
@@ -69,7 +79,7 @@ pub fn validate(body: &[u8]) -> Result<ClientMetadata, OAuthError> {
         ));
     }
     let client_name = match metadata.get("client_name") {
-        None => default_name(&redirect_uris[0]),
+        None => unnamed(&redirect_uris),
         Some(Value::String(name)) if valid_name(name) => name.clone(),
         Some(_) => {
             return Err(INVALID_METADATA
@@ -80,7 +90,7 @@ pub fn validate(body: &[u8]) -> Result<ClientMetadata, OAuthError> {
 }
 
 /// 1 to 80 characters, none a control: what Strongroom stores.
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     (1..=80).contains(&name.chars().count()) && !name.chars().any(char::is_control)
 }
 

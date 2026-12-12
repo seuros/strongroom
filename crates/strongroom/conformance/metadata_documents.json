@@ -1,0 +1,303 @@
+{
+  "version": 1,
+  "client_ids": [
+    {
+      "client_id": "https://app.example.test/oauth/client.json",
+      "valid": true
+    },
+    {
+      "client_id": "https://app.example.test:8443/client",
+      "valid": true
+    },
+    {
+      "client_id": "https://app.example.test/",
+      "valid": true
+    },
+    {
+      "client_id": "https://app.example.test",
+      "valid": false
+    },
+    {
+      "client_id": "http://app.example.test/client.json",
+      "valid": false
+    },
+    {
+      "client_id": "https://user@app.example.test/client.json",
+      "valid": false
+    },
+    {
+      "client_id": "https://app.example.test/client.json#x",
+      "valid": false
+    },
+    {
+      "client_id": "https://app.example.test/client.json?v=1",
+      "valid": false
+    },
+    {
+      "client_id": "https://app.example.test/a/../client.json",
+      "valid": false
+    },
+    {
+      "client_id": "https://app.example.test/a/%2E%2e/client.json",
+      "valid": false
+    },
+    {
+      "client_id": "https://APP.example.test/client.json",
+      "valid": false
+    },
+    {
+      "client_id": "https://app.example.test:443/client.json",
+      "valid": false
+    },
+    {
+      "client_id": "https://app.example.test/client json",
+      "valid": false
+    },
+    {
+      "client_id": "0190a6c2-7b3e-7c5e-9d2b-3f1e2a4b5c6d",
+      "valid": false
+    },
+    {
+      "client_id": "",
+      "valid": false
+    }
+  ],
+  "documents": [
+    {
+      "name": "complete document",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_id": "https://app.example.test/oauth/client.json",
+        "client_name": "Example",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ],
+        "token_endpoint_auth_method": "none",
+        "grant_types": [
+          "authorization_code",
+          "refresh_token"
+        ],
+        "response_types": [
+          "code"
+        ],
+        "client_uri": "https://app.example.test",
+        "logo_uri": "https://app.example.test/logo.png"
+      },
+      "expect": {
+        "client_name": "Example",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ]
+      }
+    },
+    {
+      "name": "no client_name: labelled by the identifier's host",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_id": "https://app.example.test/oauth/client.json",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ],
+        "token_endpoint_auth_method": "none"
+      },
+      "expect": {
+        "client_name": "app.example.test",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ]
+      }
+    },
+    {
+      "name": "client_id missing",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_name": "Example",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ],
+        "token_endpoint_auth_method": "none"
+      },
+      "expect": {
+        "error": "client_id_mismatch"
+      }
+    },
+    {
+      "name": "client_id of another host",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_id": "https://evil.example.test/oauth/client.json",
+        "client_name": "Example",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ],
+        "token_endpoint_auth_method": "none"
+      },
+      "expect": {
+        "error": "client_id_mismatch"
+      }
+    },
+    {
+      "name": "client_id differing by a trailing slash",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_id": "https://app.example.test/oauth/client.json/",
+        "client_name": "Example",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ],
+        "token_endpoint_auth_method": "none"
+      },
+      "expect": {
+        "error": "client_id_mismatch"
+      }
+    },
+    {
+      "name": "client_id not a string",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_id": 7,
+        "client_name": "Example",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ],
+        "token_endpoint_auth_method": "none"
+      },
+      "expect": {
+        "error": "client_id_mismatch"
+      }
+    },
+    {
+      "name": "a client secret",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_id": "https://app.example.test/oauth/client.json",
+        "client_name": "Example",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ],
+        "token_endpoint_auth_method": "none",
+        "client_secret": "s3cret"
+      },
+      "expect": {
+        "error": "shared_secret"
+      }
+    },
+    {
+      "name": "a client secret expiry",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_id": "https://app.example.test/oauth/client.json",
+        "client_name": "Example",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ],
+        "token_endpoint_auth_method": "none",
+        "client_secret_expires_at": 0
+      },
+      "expect": {
+        "error": "shared_secret"
+      }
+    },
+    {
+      "name": "no token_endpoint_auth_method",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_id": "https://app.example.test/oauth/client.json",
+        "client_name": "Example",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ]
+      },
+      "expect": {
+        "error": "profile"
+      }
+    },
+    {
+      "name": "a shared-secret auth method",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_id": "https://app.example.test/oauth/client.json",
+        "client_name": "Example",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ],
+        "token_endpoint_auth_method": "client_secret_post"
+      },
+      "expect": {
+        "error": "profile"
+      }
+    },
+    {
+      "name": "private_key_jwt is outside the profile",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_id": "https://app.example.test/oauth/client.json",
+        "client_name": "Example",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ],
+        "token_endpoint_auth_method": "private_key_jwt"
+      },
+      "expect": {
+        "error": "profile"
+      }
+    },
+    {
+      "name": "a grant type outside the profile",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_id": "https://app.example.test/oauth/client.json",
+        "client_name": "Example",
+        "redirect_uris": [
+          "https://app.example.test/cb"
+        ],
+        "token_endpoint_auth_method": "none",
+        "grant_types": [
+          "authorization_code",
+          "client_credentials"
+        ]
+      },
+      "expect": {
+        "error": "profile"
+      }
+    },
+    {
+      "name": "no redirect_uris",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_id": "https://app.example.test/oauth/client.json",
+        "client_name": "Example",
+        "token_endpoint_auth_method": "none"
+      },
+      "expect": {
+        "error": "profile"
+      }
+    },
+    {
+      "name": "a plain http redirect URI",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": {
+        "client_id": "https://app.example.test/oauth/client.json",
+        "client_name": "Example",
+        "redirect_uris": [
+          "http://app.example.test/cb"
+        ],
+        "token_endpoint_auth_method": "none"
+      },
+      "expect": {
+        "error": "profile"
+      }
+    },
+    {
+      "name": "not an object",
+      "client_id": "https://app.example.test/oauth/client.json",
+      "body": [
+        "client_id",
+        "https://app.example.test/oauth/client.json"
+      ],
+      "expect": {
+        "error": "not_json"
+      }
+    }
+  ]
+}

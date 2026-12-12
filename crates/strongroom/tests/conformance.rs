@@ -13,11 +13,12 @@ use strongroom::client::{
     GrantTokens, Method, ServiceClient, ServiceError, ServiceKey, Transport, TransportError,
     WireRequest, WireResponse,
 };
+use strongroom::client_id::validate_client_id_url;
 use strongroom::oauth::authorize::{self, Decision, ValidatedAuthorization};
 use strongroom::oauth::transaction::{
     AuthorizationTransaction, MemoryTransactionStore, TransactionId, TransactionStore,
 };
-use strongroom::oauth::{OAuthConfig, bearer, registration, token};
+use strongroom::oauth::{OAuthConfig, bearer, metadata_document, registration, token};
 use strongroom::redirect::{redirect_uri_matches, validate_redirect_uri};
 
 fn vectors(name: &str) -> Value {
@@ -113,6 +114,35 @@ fn registration() {
         if let Some(error) = case["expect"].get("error").and_then(Value::as_str) {
             let refused = result.expect_err(name);
             assert_eq!((refused.status, refused.error), (400, error), "{name}");
+        } else {
+            let metadata = result.expect(name);
+            assert_eq!(
+                metadata.client_name,
+                case["expect"]["client_name"].as_str().expect("name"),
+                "{name}"
+            );
+            assert_eq!(metadata.redirect_uris, strings(&case["expect"]["redirect_uris"]), "{name}");
+        }
+    }
+}
+
+#[test]
+fn metadata_documents() {
+    let vectors = vectors("metadata_documents.json");
+    for case in vectors["client_ids"].as_array().expect("client_ids") {
+        let client_id = case["client_id"].as_str().expect("client_id");
+        assert_eq!(
+            validate_client_id_url(client_id).is_ok(),
+            case["valid"].as_bool().expect("valid"),
+            "{client_id}"
+        );
+    }
+    for case in vectors["documents"].as_array().expect("documents") {
+        let name = case["name"].as_str().expect("name");
+        let client_id = case["client_id"].as_str().expect("client_id");
+        let result = metadata_document::validate(client_id, case["body"].to_string().as_bytes());
+        if let Some(error) = case["expect"].get("error").and_then(Value::as_str) {
+            assert_eq!(result.expect_err(name).code(), error, "{name}");
         } else {
             let metadata = result.expect(name);
             assert_eq!(

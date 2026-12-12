@@ -22,6 +22,7 @@ use serde_json::json;
 
 pub mod authorize;
 pub mod bearer;
+pub mod metadata_document;
 pub mod registration;
 pub mod token;
 pub mod transaction;
