@@ -47,6 +47,8 @@ pub struct OAuthConfig {
     /// For each resource, in order, what an omitted or empty scope means,
     /// when configured.
     resource_defaults: Vec<Option<Vec<String>>>,
+    /// Whether discovery says clients may be named by a metadata document.
+    client_id_metadata_documents: bool,
 }
 
 /// Why a configuration was refused.
@@ -88,7 +90,28 @@ impl OAuthConfig {
             .map_err(|_| ConfigError::Scopes)?;
         let resource_scopes = vec![scopes_supported.clone(); resources.len()];
         let resource_defaults = vec![None; resources.len()];
-        Ok(Self { issuer, resources, scopes_supported, resource_scopes, resource_defaults })
+        Ok(Self {
+            issuer,
+            resources,
+            scopes_supported,
+            resource_scopes,
+            resource_defaults,
+            client_id_metadata_documents: false,
+        })
+    }
+
+    /// Advertises Client ID Metadata Documents in discovery
+    /// (`client_id_metadata_document_supported`), for a namespace whose
+    /// Strongroom has `client_id_metadata_documents = true`.
+    ///
+    /// The application decides nothing else about them: a URL-form
+    /// `client_id` goes to Strongroom like any other, and Strongroom fetches
+    /// the document. Advertise it only where Strongroom accepts them, or
+    /// clients that believe the discovery document are refused as unknown.
+    #[must_use]
+    pub const fn with_client_id_metadata_documents(mut self) -> Self {
+        self.client_id_metadata_documents = true;
+        self
     }
 
     /// Restricts what a client may ask for `resource` to `scopes`, a subset
@@ -196,7 +219,7 @@ impl OAuthConfig {
     /// RFC 8414 authorization server metadata.
     #[must_use]
     pub fn authorization_server_metadata(&self) -> serde_json::Value {
-        json!({
+        let mut metadata = json!({
             "issuer": self.issuer,
             "authorization_endpoint": self.endpoint(AUTHORIZE_PATH),
             "token_endpoint": self.endpoint(TOKEN_PATH),
@@ -207,7 +230,11 @@ impl OAuthConfig {
             "code_challenge_methods_supported": [crate::pkce::S256],
             "token_endpoint_auth_methods_supported": ["none"],
             "authorization_response_iss_parameter_supported": true,
-        })
+        });
+        if self.client_id_metadata_documents {
+            metadata["client_id_metadata_document_supported"] = json!(true);
+        }
+        metadata
     }
 
     /// RFC 9728 protected resource metadata for one of the resources; `None`

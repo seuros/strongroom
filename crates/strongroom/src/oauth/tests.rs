@@ -60,6 +60,13 @@ fn configuration_is_canonical_and_documents_follow_it() {
     assert_eq!(server["grant_types_supported"], json!(["authorization_code", "refresh_token"]));
     assert_eq!(server["response_types_supported"], json!(["code"]));
     assert_eq!(server["authorization_response_iss_parameter_supported"], true);
+    // Advertised only when the application says Strongroom accepts them.
+    assert!(server.get("client_id_metadata_document_supported").is_none());
+    let advertising = config.clone().with_client_id_metadata_documents();
+    assert_eq!(
+        advertising.authorization_server_metadata()["client_id_metadata_document_supported"],
+        true
+    );
     let resource = config.protected_resource_metadata(RESOURCE).expect("listed");
     assert_eq!(resource["resource"], RESOURCE);
     assert_eq!(resource["authorization_servers"], json!([ISSUER]));

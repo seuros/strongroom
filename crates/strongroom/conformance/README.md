@@ -38,8 +38,10 @@ RFC 7591 request validation (before anything reaches Strongroom).
 
 Client ID Metadata Documents (draft-ietf-oauth-client-id-metadata-document):
 which client identifiers are document URLs, and what a fetched document must
-say. Fetching is Strongroom's own business; an adapter only needs these rules
-to tell a URL-form identifier from a registered client's UUID.
+say. Every adapter runs `client_ids`. Fetching and judging a document is
+Strongroom's own business, so `documents` is run by whatever holds those
+rules: the Rust SDK, which Strongroom itself uses. An adapter that never sees
+a document only checks the list is there.
 
 - `client_ids[]`: `{ "client_id": string, "valid": bool }`. Whether the string
   is a URL-form client identifier: `https` with a host and a path; no

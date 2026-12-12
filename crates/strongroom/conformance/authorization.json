@@ -705,6 +705,67 @@
           "client_origin": "dynamic"
         }
       }
+    },
+    {
+      "name": "a URL-form client_id goes to Strongroom as it came, and its origin reaches consent",
+      "query": "response_type=code&client_id=https%3A%2F%2Fapp.example.test%2Foauth%2Fclient.json&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=mcp&state=xyz",
+      "check": {
+        "status": 200,
+        "body": {
+          "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+          "client_name": "Example",
+          "client_origin": "metadata_document"
+        }
+      },
+      "check_request": {
+        "client_id": "https://app.example.test/oauth/client.json",
+        "response_type": "code",
+        "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+        "resource": "https://rog.usaid.com/mcp",
+        "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        "code_challenge_method": "S256",
+        "scope": "mcp"
+      },
+      "expect": {
+        "consent": {
+          "client_id": "https://app.example.test/oauth/client.json",
+          "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+          "resource": "https://rog.usaid.com/mcp",
+          "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+          "scope": "mcp",
+          "state": "xyz",
+          "client_name": "Example",
+          "client_origin": "metadata_document"
+        }
+      }
+    },
+    {
+      "name": "a metadata document that cannot be fetched: a local error page, never a redirect",
+      "query": "response_type=code&client_id=https%3A%2F%2Fapp.example.test%2Foauth%2Fclient.json&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=mcp&state=xyz",
+      "check": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "reason": "client_metadata_unavailable"
+        }
+      },
+      "expect": {
+        "local_error": "invalid_request"
+      }
+    },
+    {
+      "name": "a metadata document that does not describe the client: a local error page",
+      "query": "response_type=code&client_id=https%3A%2F%2Fapp.example.test%2Foauth%2Fclient.json&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=mcp&state=xyz",
+      "check": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "reason": "client_metadata_invalid"
+        }
+      },
+      "expect": {
+        "local_error": "invalid_request"
+      }
     }
   ]
 }

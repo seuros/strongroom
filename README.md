@@ -1286,8 +1286,10 @@ for the application; the application serves the protocol.
 The profile: authorization code with PKCE `S256` only, public clients only
 (`token_endpoint_auth_method: "none"`), RFC 7591 dynamic registration (open,
 budgeted) and operator preregistration, one RFC 8707 resource per grant, and
-opaque bearer tokens checked by introspection on every request. Client ID
-Metadata Documents are not supported.
+opaque bearer tokens checked by introspection on every request. A namespace
+may also accept [Client ID Metadata Documents](#client-id-metadata-documents):
+clients named by the URL of a document they publish, with nothing registered
+beforehand.
 
 | Secret | Prefix | Lifetime (default) |
 | --- | --- | --- |
@@ -1302,6 +1304,7 @@ Metadata Documents are not supported.
 [accounts.users.delegation]
 resources = ["https://rog.usaid.com/mcp"]
 dynamic_registration = true
+client_id_metadata_documents = false
 access_ttl_seconds = 3600
 refresh_ttl_days = 30            # sliding: each refresh renews it; spent tokens kept this long
 min_refresh_interval_seconds = 60
@@ -1320,6 +1323,7 @@ revoked_retention_days = 30
 | --- | --- | --- |
 | `resources` | required | 1 to 16 canonical resource URIs a grant or personal token may name: absolute `https`, lower-case scheme and host, no default port, no userinfo, query or fragment, no trailing slash after the host |
 | `dynamic_registration` | `true` | Open RFC 7591 registration through the service API; `false` leaves preregistration only |
+| `client_id_metadata_documents` | `false` | Accept a `client_id` that is the `https` URL of a client metadata document, which Strongroom fetches. See [Client ID Metadata Documents](#client-id-metadata-documents) |
 | `access_ttl_seconds` | `3600` | Access token lifetime, 60 to 86400 |
 | `refresh_ttl_days` | `30` | Refresh window, 1 to 400; each refresh renews it, and spent refresh tokens are kept this long for reuse detection |
 | `min_refresh_interval_seconds` | `60` | Shortest interval between two refreshes of one grant, 1 to 3600; a faster one answers `429` |
@@ -1405,7 +1409,7 @@ personal token.
 | `400` | `invalid_target` | Another resource, several, or one the namespace does not list |
 | `400` | `invalid_scope` | A refresh asking for more than the approved scope |
 | `400` | `invalid_request` | A malformed body, no `resource` where one is needed, or a disconnect `operation_id` that is not a UUIDv7 within the last 60 minutes |
-| `401` | `invalid_client` | A malformed, unknown or retired client, or a redirect URI it did not register (`/codes`) |
+| `401` | `invalid_client` | A malformed, unknown or retired client, a URL no metadata document was admitted under, or a redirect URI it did not register (`/codes`) |
 | `401` | `invalid_session` | A session token that is malformed, not live in the namespace, or whose access is gone |
 | `403` | `registration_closed` | `POST /clients` with `dynamic_registration = false` |
 | `404` | `not_found` | An unknown client, or a personal token that is not the member's active, unexpired one (renewal, rotation) |
@@ -1435,6 +1439,60 @@ of the namespace, and its pending codes. `operation_id` is a UUIDv7 the
 application mints per member click and reuses only for retries of that click:
 a retry returns the recorded result and revokes nothing, so it can never end a
 connection made in between.
+
+### Client ID Metadata Documents
+
+With `client_id_metadata_documents = true`, a client needs no registration: its
+`client_id` is the `https` URL of a JSON document describing it
+([draft-ietf-oauth-client-id-metadata-document](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/)),
+which is what current MCP clients send when the authorization server's
+discovery document says `client_id_metadata_document_supported`. The
+application advertises it (`OAuthConfig::with_client_id_metadata_documents` in
+the SDK, `client_id_metadata_documents: true` in `strongroom-rails`) and
+otherwise does nothing new: it forwards the `client_id` it was given, and
+Strongroom fetches the document.
+
+The identifier: `https`, a host and a path; no userinfo, query or fragment; no
+`.` or `..` path segment; at most 512 bytes; and already in normal form
+(lower-case host, no default port), because it is compared as a string.
+
+The document, at most 5 KiB of JSON: its `client_id` is the URL it was fetched
+from, byte for byte; it holds no `client_secret`; and it otherwise meets the
+registration profile (`token_endpoint_auth_method: "none"`, one to five
+redirect URIs, `authorization_code` and `refresh_token`, `code`). A document
+without a `client_name` is labelled by its URL's host.
+
+The fetch, because the URL comes from a stranger:
+
+- `https` only, to public addresses only. Loopback, private, link-local,
+  shared, multicast, documentation and reserved ranges are refused, and so are
+  the IPv6 forms that carry such an IPv4 address. The check is applied to the
+  resolver's answer, so a name cannot resolve to something else when the
+  connection is made, and to a literal address in the URL.
+- No redirect is followed and no proxy is used. Any answer but `200` with a
+  JSON content type fails.
+- Three seconds for the whole fetch, and one fetch draws on the
+  client-registration budget (`delegation_client_limits`).
+
+A document is fetched at the authorization check, on the first sight of its URL
+and again when what was learned goes stale: its `Cache-Control: max-age`,
+kept between one minute and one day, five minutes without one. Failed fetches
+and invalid documents are never remembered. The token endpoint fetches nothing:
+it finds the client the URL was admitted as.
+
+Inside Strongroom such a client is a client like any other, with origin
+`metadata_document`: grants, refresh, introspection, disconnects, retirement
+and prune treat it as they treat a dynamic one. They count against
+`max_provisional_clients` and `max_dynamic_clients` in a count of their own.
+Retiring one keeps its URL out until prune forgets the row. A changed document
+changes the client's name and redirect URIs at the next fetch; grants already
+issued stay.
+
+At `/authorizations/check`, two more local refusals (never redirectable, like
+`unknown_client`): `client_metadata_unavailable` when the document could not be
+fetched, and `client_metadata_invalid` when it does not describe the client. A
+URL in a namespace that does not accept documents, or one the rules refuse, is
+an `unknown_client`.
 
 ### Personal access tokens
 
