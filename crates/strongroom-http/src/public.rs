@@ -35,7 +35,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::{Limits, ServeError, ShutdownGuard};
+use crate::{Limits, ServeError, WeakScope};
 
 mod accounts;
 pub(crate) mod admission;
@@ -429,7 +429,7 @@ impl Endpoint {
     }
 }
 
-/// Serves [`router`] on `listener` until `guard`'s shutdown, then drains.
+/// Serves [`router`] on `listener` until `scope` is cancelled, then drains.
 ///
 /// # Errors
 ///
@@ -438,10 +438,10 @@ pub async fn serve(
     listener: TcpListener,
     state: PublicState,
     limits: Limits,
-    guard: ShutdownGuard,
+    scope: WeakScope,
 ) -> Result<(), ServeError> {
     let metrics = state.metrics();
-    crate::serve(listener, crate::service(router(state)), limits, guard, metrics).await
+    crate::serve(listener, crate::service(router(state)), limits, scope, metrics).await
 }
 
 /// A JSON error with `Retry-After: 1`, for refusals made outside a handler.

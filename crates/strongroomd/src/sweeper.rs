@@ -8,7 +8,7 @@ use std::time::Duration;
 use sqlx::PgPool;
 use strongroom_core::config::{RetentionConfig, SchemaName};
 use strongroom_core::db::prune::{DelegationRetention, PruneLock, PruneReport};
-use strongroom_http::{ServeError, WeakShutdownGuard};
+use strongroom_http::{ServeError, WeakScope};
 use tokio::time::{Instant, MissedTickBehavior};
 
 /// Rounds of one sweep. A larger backlog drains over the next intervals
@@ -31,19 +31,22 @@ pub async fn run(
     retention: RetentionConfig,
     delegation: DelegationRetention,
     every: Duration,
-    guard: WeakShutdownGuard,
+    scope: WeakScope,
 ) -> Result<(), ServeError> {
     let batch = u32::from(retention.prune_batch.get());
     let mut ticks = tokio::time::interval_at(Instant::now() + every.min(FIRST_SWEEP), every);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            () = guard.cancelled() => return Ok(()),
+            () = scope.cancelled() => return Ok(()),
             _ = ticks.tick() => {}
         }
-        // Shutdown waits for the round under way, never for the next tick.
-        let _sweeping = guard.clone().upgrade();
-        match sweep(&pool, &schema, retention, &delegation, batch, &guard).await {
+        // Shutdown waits for the round under way, never for the next tick. A
+        // scope that takes no hold has drained already: nothing would wait.
+        let Ok(_sweeping) = scope.try_hold() else {
+            return Ok(());
+        };
+        match sweep(&pool, &schema, retention, &delegation, batch, &scope).await {
             Ok(Some(swept)) if !swept.is_empty() => tracing::info!(
                 expired = swept.expired,
                 sessions = swept.sessions,
@@ -78,12 +81,12 @@ async fn sweep(
     retention: RetentionConfig,
     delegation: &DelegationRetention,
     batch: u32,
-    guard: &WeakShutdownGuard,
+    scope: &WeakScope,
 ) -> Result<Option<PruneReport>, sqlx::Error> {
     let Some(mut lock) = PruneLock::try_acquire(pool, schema).await? else {
         return Ok(None);
     };
-    let stopping = guard.shutdown_signal_triggered();
+    let stopping = scope.cancelled();
     tokio::pin!(stopping);
     let mut total = PruneReport::default();
     for _ in 0..MAX_ROUNDS {

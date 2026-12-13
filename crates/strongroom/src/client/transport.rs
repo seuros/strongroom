@@ -4,10 +4,10 @@ use std::fmt;
 use std::time::Duration;
 
 use rama::Service as _;
+use rama::graceful::WeakScope;
 use rama::http::body::CollectOptions;
 use rama::http::body::util::BodyExt as _;
 use rama::http::{Body, Request};
-use rama::rt::Executor;
 use rama_http_backend::client::http_connect;
 
 use super::SERVICE_KEY_HEADER;
@@ -160,10 +160,13 @@ impl HttpTransport {
         let stream = tokio::net::TcpStream::connect(&self.authority)
             .await
             .map_err(|_| TransportError::Connect)?;
-        let connected =
-            http_connect::<_, _, Body>(rama::tcp::TcpStream::new(stream), http, Executor::new())
-                .await
-                .map_err(|_| TransportError::Connect)?;
+        let connected = http_connect::<_, _, Body>(
+            rama::tcp::TcpStream::new(stream),
+            http,
+            WeakScope::detached(),
+        )
+        .await
+        .map_err(|_| TransportError::Connect)?;
         let response =
             connected.conn.serve(connected.input).await.map_err(|_| TransportError::Answer)?;
         let (parts, body) = response.into_parts();

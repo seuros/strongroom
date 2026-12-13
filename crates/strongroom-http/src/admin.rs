@@ -21,7 +21,7 @@ use tokio::net::TcpListener;
 
 use crate::metrics::Metrics;
 use crate::public::response::private;
-use crate::{Limits, ServeError, ShutdownGuard};
+use crate::{Limits, ServeError, WeakScope};
 
 /// What readiness checks: the serving pool and the schema it must find.
 #[derive(Debug, Clone)]
@@ -51,7 +51,7 @@ pub fn router(state: AdminState) -> Router {
         .with_get("/admin/metrics", Exposition(state))
 }
 
-/// Serves [`router`] on `listener` until `guard`'s shutdown, then drains.
+/// Serves [`router`] on `listener` until `scope` is cancelled, then drains.
 ///
 /// # Errors
 ///
@@ -59,10 +59,10 @@ pub fn router(state: AdminState) -> Router {
 pub async fn serve(
     listener: TcpListener,
     state: AdminState,
-    guard: ShutdownGuard,
+    scope: WeakScope,
 ) -> Result<(), ServeError> {
     let metrics = Arc::clone(&state.metrics);
-    crate::serve(listener, crate::service(router(state)), Limits::ADMIN, guard, metrics).await
+    crate::serve(listener, crate::service(router(state)), Limits::ADMIN, scope, metrics).await
 }
 
 #[derive(Debug, Clone, Copy)]

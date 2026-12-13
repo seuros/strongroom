@@ -5,7 +5,7 @@
 //! the event feed, for the application's server) and [`admin`] (health). All
 //! are served over HTTP/1.1 with the same transport limits: a connection cap, a
 //! header/idle timeout and a whole-request deadline. Serving stops accepting on
-//! the shutdown signal; the [`Shutdown`] then waits for open connections.
+//! the shutdown signal; the [`Scope`] then waits for open connections.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -14,10 +14,12 @@ use std::time::Duration;
 
 use rama::Service;
 use rama::error::BoxError;
+use rama::http::core::server::conn::{HeaderReadTimeout, IdleTimeout};
+use rama::http::header::DATE;
+use rama::http::headers::{DateNow, HeaderMapExt as _};
 use rama::http::layer::error_handling::ErrorHandler;
 use rama::http::service::web::Router;
 use rama::http::{Request, Response, StatusCode};
-use rama::rt::Executor;
 use rama_http_backend::server::HttpServer;
 use strongroom_core::config::ServerConfig;
 use tokio::net::TcpListener;
@@ -26,7 +28,7 @@ use tokio::sync::Semaphore;
 use metrics::Metrics;
 
 pub use db::Db;
-pub use rama::graceful::{Shutdown, ShutdownGuard, WeakShutdownGuard};
+pub use rama::graceful::{Scope, WeakScope};
 
 pub mod admin;
 pub mod db;
@@ -74,6 +76,13 @@ impl Limits {
     };
 }
 
+/// Request heads keep the bounds the transport had before rama 0.5 raised its
+/// defaults (4096 fields, 1 MiB): at most this many header fields...
+const MAX_HEADERS: usize = 100;
+
+/// ...in at most this many bytes, request line included. Beyond either, `431`.
+const MAX_HEAD_BYTES: usize = 8192 + 4096 * 100;
+
 /// Binds `addr` up front, so startup fails before anything is served.
 ///
 /// # Errors
@@ -91,13 +100,14 @@ where
     Arc::new(ErrorHandler::new(router))
 }
 
-/// Accepts on `listener` until `guard`'s shutdown signal. Open connections hold
-/// guards of their own: the [`Shutdown`] waits for them to finish their request.
+/// Accepts on `listener` until `scope` is cancelled. The listener holds the scope
+/// while it accepts and every open connection holds it too: joining the [`Scope`]
+/// waits for them to finish their request.
 async fn serve<S>(
     listener: TcpListener,
     service: S,
     limits: Limits,
-    guard: ShutdownGuard,
+    scope: WeakScope,
     metrics: Arc<Metrics>,
 ) -> Result<(), ServeError>
 where
@@ -107,9 +117,23 @@ where
         addr: SocketAddr::from(([0, 0, 0, 0], 0)),
         source: source.into(),
     })?;
-    let executor = Executor::graceful(guard);
-    let mut http = HttpServer::new_http1(executor.clone());
-    http.http1_mut().set_header_read_timeout(limits.header_timeout);
+    let mut http = HttpServer::new_http1(scope.clone());
+    http.http1_mut()
+        // One fixed deadline for a request head, as before the adaptive default:
+        // no rate rule, cut at the configured timeout.
+        .set_header_read_timeout(HeaderReadTimeout {
+            grace: limits.header_timeout,
+            min_rate: 0,
+            ceiling: limits.header_timeout,
+        })
+        // The same budget closes a connection that sends nothing, before its
+        // first request and between requests.
+        .set_idle_timeout(IdleTimeout {
+            first_request: limits.header_timeout,
+            idle: limits.header_timeout,
+        })
+        .set_max_headers(MAX_HEADERS)
+        .set_max_header_size(MAX_HEAD_BYTES);
     let service =
         Deadline { inner: service, timeout: limits.request_timeout, metrics: Arc::clone(&metrics) };
     let connections = ConnectionCap {
@@ -117,7 +141,7 @@ where
         slots: Arc::new(Semaphore::new(limits.max_connections)),
         metrics,
     };
-    rama::tcp::server::TcpListener::from_tokio_tcp_listener(listener, executor)
+    rama::tcp::server::TcpListener::from_tokio_tcp_listener(listener, scope)
         .serve(connections)
         .await;
     tracing::debug!(%addr, "listener stopped accepting");
@@ -166,12 +190,19 @@ where
     type Error = Infallible;
 
     async fn serve(&self, req: Request) -> Result<Response, Infallible> {
-        if let Ok(served) = tokio::time::timeout(self.timeout, self.inner.serve(req)).await {
-            return served;
+        let mut response = match tokio::time::timeout(self.timeout, self.inner.serve(req)).await {
+            Ok(Ok(served)) => served,
+            Err(_elapsed) => {
+                self.metrics.request_timeout();
+                tracing::warn!(timeout = ?self.timeout, "request deadline exceeded");
+                public::unavailable(StatusCode::SERVICE_UNAVAILABLE, "request timed out")
+            }
+        };
+        // The server no longer dates responses itself.
+        if !response.headers().contains_key(DATE) {
+            response.headers_mut().typed_insert(DateNow::new());
         }
-        self.metrics.request_timeout();
-        tracing::warn!(timeout = ?self.timeout, "request deadline exceeded");
-        Ok(public::unavailable(StatusCode::SERVICE_UNAVAILABLE, "request timed out"))
+        Ok(response)
     }
 }
 

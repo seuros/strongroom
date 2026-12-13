@@ -21,7 +21,7 @@ breaker-machines.workspace = true
 fair-machines.workspace = true
 jiff.workspace = true
 probabilistic-machines.workspace = true
-rama = { workspace = true, features = ["net", "tcp", "dns", "rustls", "ring", "aws-lc", "http-backend"] }
+rama = { workspace = true, features = ["net", "tcp", "dns", "rustls", "ring", "http-backend"] }
 rama-http-backend.workspace = true
 serde.workspace = true
 serde_json.workspace = true

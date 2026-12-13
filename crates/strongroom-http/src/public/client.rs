@@ -47,7 +47,7 @@ impl ClientResolver {
         let peer = req
             .extensions()
             .get_ref::<SocketInfo>()
-            .map(|info| info.peer_addr().ip_addr.to_canonical());
+            .map(|info| info.peer_addr().ip_addr().to_canonical());
         let ip = peer.map(|peer| {
             if self.trusts(peer) { self.forwarded(req.headers()).unwrap_or(peer) } else { peer }
         });

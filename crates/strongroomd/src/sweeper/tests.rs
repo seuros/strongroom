@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sqlx::AssertSqlSafe;
 use strongroom_core::config::DatabaseConfig;
 use strongroom_core::db::{migrations, pool};
-use strongroom_http::Shutdown;
+use strongroom_http::Scope;
 
 async fn database(label: &str) -> (PgPool, SchemaName) {
     let url = std::env::var("STRONGROOM_TEST_DATABASE_URL").expect("disposable database URL");
@@ -29,11 +29,7 @@ async fn old_events(pool: &PgPool, count: i64) {
 }
 
 /// A sweep, once the lock another sweep just dropped is free again.
-async fn sweep_when_free(
-    pool: &PgPool,
-    schema: &SchemaName,
-    guard: &WeakShutdownGuard,
-) -> PruneReport {
+async fn sweep_when_free(pool: &PgPool, schema: &SchemaName, scope: &WeakScope) -> PruneReport {
     for _ in 0..250 {
         if let Some(swept) = sweep(
             pool,
@@ -41,7 +37,7 @@ async fn sweep_when_free(
             RetentionConfig::default(),
             &DelegationRetention::default(),
             2,
-            guard,
+            scope,
         )
         .await
         .expect("sweep")
@@ -58,11 +54,11 @@ async fn sweep_when_free(
 async fn a_sweep_drains_its_backlog_alone_and_stops_between_rounds_on_shutdown() {
     let (pool, schema) = database("drain").await;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let shutdown = Shutdown::new(async {
+    let root = Scope::new().with_signal(async {
         // A dropped sender is a shutdown too.
         stopped.await.ok();
     });
-    let guard = shutdown.guard_weak();
+    let scope = root.clone_weak();
     old_events(&pool, 5).await;
 
     // Another daemon is sweeping: this one skips the interval.
@@ -73,18 +69,18 @@ async fn a_sweep_drains_its_backlog_alone_and_stops_between_rounds_on_shutdown()
         RetentionConfig::default(),
         &DelegationRetention::default(),
         2,
-        &guard,
+        &scope,
     )
     .await;
     assert_eq!(skipped.expect("sweep"), None);
     drop(held);
     // Rounds of two until one comes in short: the whole backlog.
-    assert_eq!(sweep_when_free(&pool, &schema, &guard).await.events, 5);
+    assert_eq!(sweep_when_free(&pool, &schema, &scope).await.events, 5);
 
     old_events(&pool, 5).await;
     stop.send(()).expect("signal shutdown");
-    guard.shutdown_signal_triggered().await;
-    let swept = sweep_when_free(&pool, &schema, &guard).await;
+    scope.cancelled().await;
+    let swept = sweep_when_free(&pool, &schema, &scope).await;
     assert_eq!(swept.events, 2, "the round under way finishes, the next never starts");
     sqlx::raw_sql(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)

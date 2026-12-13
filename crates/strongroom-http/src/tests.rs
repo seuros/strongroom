@@ -29,7 +29,7 @@ impl Service<Request> for Gate {
 struct Running {
     addr: SocketAddr,
     gate: Gate,
-    shutdown: Shutdown,
+    scope: Scope,
     trigger: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<(), ServeError>>,
 }
@@ -40,12 +40,12 @@ async fn start(limits: Limits) -> Running {
     let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.expect("bind loopback");
     let addr = listener.local_addr().expect("bound address");
     let (trigger, signal) = oneshot::channel::<()>();
-    let shutdown = Shutdown::new(async move {
+    let scope = Scope::new().with_signal(async move {
         let _closed_or_sent = signal.await;
     });
     let metrics = Arc::new(Metrics::default());
-    let task = tokio::spawn(serve(listener, service(router), limits, shutdown.guard(), metrics));
-    Running { addr, gate, shutdown, trigger, task }
+    let task = tokio::spawn(serve(listener, service(router), limits, scope.clone_weak(), metrics));
+    Running { addr, gate, scope, trigger, task }
 }
 
 async fn send(addr: SocketAddr, path: &str) -> TcpStream {
@@ -103,6 +103,57 @@ async fn idle_connections_close_after_the_header_timeout() {
 }
 
 #[tokio::test]
+async fn responses_are_dated_by_the_adapter() {
+    let server = start(LONG).await;
+    let answer = drain(send(server.addr, "/ok").await).await.to_ascii_lowercase();
+    assert!(answer.starts_with("http/1.1 200"), "{answer}");
+    assert_eq!(answer.matches("\r\ndate: ").count(), 1, "one Date header: {answer}");
+    assert!(!answer.contains("\r\nserver:"), "no Server header: {answer}");
+    server.task.abort();
+}
+
+/// A request head of `fields` header fields, `Host` and `Connection` included.
+fn head_with(fields: usize) -> String {
+    use std::fmt::Write as _;
+
+    let mut head = String::from("GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    for index in 2..fields {
+        write!(head, "X-Filler-{index}: 1\r\n").expect("formatting into a String cannot fail");
+    }
+    head.push_str("\r\n");
+    head
+}
+
+#[tokio::test]
+async fn request_heads_keep_their_field_and_size_bounds() {
+    let server = start(LONG).await;
+    let ask = async |head: String| {
+        let mut stream = TcpStream::connect(server.addr).await.expect("connect");
+        stream.write_all(head.as_bytes()).await.expect("request");
+        drain(stream).await
+    };
+    let at_the_bound = ask(head_with(MAX_HEADERS)).await;
+    assert!(at_the_bound.starts_with("HTTP/1.1 200"), "{at_the_bound}");
+    let one_more = ask(head_with(MAX_HEADERS + 1)).await;
+    assert!(one_more.starts_with("HTTP/1.1 431"), "{one_more}");
+
+    let oversized = format!(
+        "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Filler: {}\r\n\r\n",
+        "a".repeat(MAX_HEAD_BYTES),
+    );
+    let mut stream = TcpStream::connect(server.addr).await.expect("connect");
+    // The server may answer and close before the whole head is written.
+    let _refused_midway = stream.write_all(oversized.as_bytes()).await;
+    let mut answer = [0_u8; 12];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut answer))
+        .await
+        .expect("answered within the deadline")
+        .expect("status line");
+    assert_eq!(&answer, b"HTTP/1.1 431");
+    server.task.abort();
+}
+
+#[tokio::test]
 async fn shutdown_stops_accepting_and_drains_in_flight_requests() {
     let server = start(LONG).await;
     let parked = send(server.addr, "/slow").await;
@@ -118,13 +169,13 @@ async fn shutdown_stops_accepting_and_drains_in_flight_requests() {
     assert!(stopped.is_ok(), "the listener closes on the signal");
     assert_matches!(server.task.await, Ok(Ok(())));
 
-    let drained = tokio::spawn(server.shutdown.shutdown_with_limit(Duration::from_secs(5)));
+    let drained = tokio::spawn(tokio::time::timeout(Duration::from_secs(5), server.scope.join()));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!drained.is_finished(), "shutdown waits for the in-flight request");
     server.gate.release.notify_one();
     assert!(drain(parked).await.ends_with("released"), "in-flight request completes");
     let drained = drained.await.expect("shutdown task");
-    assert!(drained.is_ok(), "every connection finished inside the grace period");
+    assert_matches!(drained, Ok(Ok(_)), "every connection finished inside the grace period");
 }
 
 #[tokio::test(start_paused = true)]

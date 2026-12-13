@@ -16,7 +16,7 @@ use strongroom::oauth::{OAuthConfig, bearer, registration, token};
 
 use super::delegation::{CHALLENGE, REDIRECT, RESOURCE, VERIFIER, delegating, session_token};
 use super::postgres::{Apps, apps, drop_schema, prepared};
-use crate::Shutdown;
+use crate::Scope;
 
 const USER: &str = "00000000-0000-7000-8000-000000000003";
 
@@ -39,12 +39,12 @@ async fn listen(state: ServiceState, config: &Config) -> Listener {
         crate::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0))).await.expect("bind");
     let addr = listener.local_addr().expect("address");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let shutdown = Shutdown::new(async move {
+    let scope = Scope::new().with_signal(async move {
         let _stopped_or_dropped = stopped.await;
     });
     let limits = crate::Limits::public(&config.server);
     tokio::spawn(async move {
-        serve(listener, state, limits, shutdown.guard()).await.expect("service listener");
+        serve(listener, state, limits, scope.clone_weak()).await.expect("service listener");
     });
     Listener { base: format!("http://{addr}"), stop: Some(stop) }
 }

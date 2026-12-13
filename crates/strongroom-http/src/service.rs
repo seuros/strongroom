@@ -55,7 +55,7 @@ use crate::public::admission::{
 };
 use crate::public::response::{ApiError, json};
 use crate::public::{decode, read_body};
-use crate::{Limits, ServeError, ShutdownGuard};
+use crate::{Limits, ServeError, WeakScope};
 
 /// The header a service request authenticates with.
 pub const SERVICE_KEY_HEADER: &str = "x-strongroom-service-key";
@@ -203,7 +203,7 @@ pub fn router(state: ServiceState) -> Router {
     router
 }
 
-/// Serves [`router`] on `listener` until `guard`'s shutdown, then drains.
+/// Serves [`router`] on `listener` until `scope` is cancelled, then drains.
 ///
 /// # Errors
 ///
@@ -212,10 +212,10 @@ pub async fn serve(
     listener: TcpListener,
     state: ServiceState,
     limits: Limits,
-    guard: ShutdownGuard,
+    scope: WeakScope,
 ) -> Result<(), ServeError> {
     let metrics = Arc::clone(&state.metrics);
-    crate::serve(listener, crate::service(router(state)), limits, guard, metrics).await
+    crate::serve(listener, crate::service(router(state)), limits, scope, metrics).await
 }
 
 #[derive(Clone, Copy, Debug)]

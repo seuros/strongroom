@@ -21,7 +21,7 @@ use strongroom_core::db::prune;
 use strongroom_http::admin::AdminState;
 use strongroom_http::public::PublicState;
 use strongroom_http::service::ServiceState;
-use strongroom_http::{Limits, ServeError, Shutdown};
+use strongroom_http::{Limits, Scope, ServeError};
 use tokio::task::JoinSet;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
@@ -140,7 +140,7 @@ pub async fn run_public(boot: Boot) -> anyhow::Result<()> {
         Some((addr, state)) => Some((strongroom_http::bind(addr).await?, state)),
         None => None,
     };
-    let shutdown = Shutdown::new(termination().context("installing signal handlers")?);
+    let scope = Scope::new().with_signal(termination().context("installing signal handlers")?);
     tracing::info!(
         listen = %config.server.listen,
         admin = %config.server.admin_listen,
@@ -149,10 +149,10 @@ pub async fn run_public(boot: Boot) -> anyhow::Result<()> {
     );
     let limits = Limits::public(&config.server);
     let mut servers = JoinSet::new();
-    servers.spawn(strongroom_http::public::serve(listener, state, limits, shutdown.guard()));
-    servers.spawn(strongroom_http::admin::serve(admin, health, shutdown.guard()));
+    servers.spawn(strongroom_http::public::serve(listener, state, limits, scope.clone_weak()));
+    servers.spawn(strongroom_http::admin::serve(admin, health, scope.clone_weak()));
     if let Some((listener, state)) = service {
-        servers.spawn(strongroom_http::service::serve(listener, state, limits, shutdown.guard()));
+        servers.spawn(strongroom_http::service::serve(listener, state, limits, scope.clone_weak()));
     }
     if let Some(every) = config.retention.prune_interval() {
         tracing::info!(?every, "sweeping retired sessions, links and events");
@@ -162,11 +162,11 @@ pub async fn run_public(boot: Boot) -> anyhow::Result<()> {
             config.retention,
             prune::DelegationRetention::from_accounts(&config.accounts),
             every,
-            shutdown.guard_weak(),
+            scope.clone_weak(),
         ));
     }
     let grace = Duration::from_secs(config.server.shutdown_grace_seconds.get().into());
-    let served = drain(shutdown, servers, grace).await;
+    let served = drain(scope, servers, grace).await;
     if tokio::time::timeout(POOL_CLOSE_TIMEOUT, pool.close()).await.is_err() {
         tracing::warn!("database connections still busy at exit");
     }
@@ -239,17 +239,22 @@ async fn prune(config: &Config, limit: u32) -> anyhow::Result<()> {
 /// Waits for SIGTERM/SIGINT and then up to `grace` for open requests. A listener
 /// that stops before the signal is a failure.
 async fn drain(
-    shutdown: Shutdown,
+    scope: Scope,
     mut servers: JoinSet<Result<(), ServeError>>,
     grace: Duration,
 ) -> anyhow::Result<()> {
-    let drained = shutdown.shutdown_with_limit(grace);
+    // The grace bounds this wait only. The scope gets no hard phase: requests
+    // still open when it is over run on until the process exits.
+    let drained = async move {
+        scope.cancelled().await;
+        tokio::time::timeout(grace, scope.join()).await
+    };
     tokio::pin!(drained);
     loop {
         tokio::select! {
             outcome = &mut drained => {
-                if let Ok(elapsed) = outcome {
-                    tracing::info!(?elapsed, "drained; shutting down");
+                if let Ok(Ok(joined)) = outcome {
+                    tracing::info!(elapsed = ?joined.elapsed(), "drained; shutting down");
                 } else {
                     tracing::warn!(?grace, "grace period over with requests still open");
                 }

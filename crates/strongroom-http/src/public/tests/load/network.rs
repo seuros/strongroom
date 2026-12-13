@@ -2,8 +2,8 @@
 //! header timeout, request deadline, graceful drain), with a bounded test client.
 
 use super::*;
-use crate::{Limits, Shutdown};
-use rama::rt::Executor;
+use crate::{Limits, Scope};
+use rama::graceful::WeakScope;
 use rama_http_backend::client::http_connect;
 use sqlx::PgPool;
 use std::net::SocketAddr;
@@ -27,14 +27,14 @@ impl Server {
         let listener = crate::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.expect("bind");
         let addr = listener.local_addr().expect("bound address");
         let (stop, signal) = oneshot::channel::<()>();
-        let shutdown = Shutdown::new(async move {
+        let scope = Scope::new().with_signal(async move {
             let _stopped_or_dropped = signal.await;
         });
         let service = crate::service(shared_router(&state));
         let limits = Limits::public(&config.server);
         tokio::spawn(async move {
             let metrics = state.metrics();
-            let served = crate::serve(listener, service, limits, shutdown.guard(), metrics).await;
+            let served = crate::serve(listener, service, limits, scope.clone_weak(), metrics).await;
             served.expect("load server");
         });
         Self { addr, stop: Some(stop) }
@@ -88,10 +88,13 @@ pub(super) async fn call(addr: SocketAddr, body: String, index: usize) -> (u16, 
             ],
             body,
         );
-        let connected =
-            http_connect::<_, _, Body>(rama::tcp::TcpStream::new(stream), request, Executor::new())
-                .await
-                .expect("HTTP handshake");
+        let connected = http_connect::<_, _, Body>(
+            rama::tcp::TcpStream::new(stream),
+            request,
+            WeakScope::detached(),
+        )
+        .await
+        .expect("HTTP handshake");
         // Rama handles HTTP response framing. Waiting for TCP EOF instead can
         // misclassify an early 503 followed by an unread-request-body reset.
         let response = connected.conn.serve(connected.input).await.expect("HTTP response");

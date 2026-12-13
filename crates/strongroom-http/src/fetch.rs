@@ -16,10 +16,10 @@ use rama::Service as _;
 use rama::dns::client::GlobalDnsResolver;
 use rama::dns::client::resolver::DnsAddressResolver;
 use rama::futures::{Stream, StreamExt as _};
+use rama::graceful::WeakScope;
 use rama::http::client::EasyHttpConnectorBuilder;
 use rama::http::{Body, Request, StatusCode, body::util::BodyExt as _};
-use rama::net::address::Domain;
-use rama::rt::Executor;
+use rama::net::address::{Domain, Ipv6AddrWithOptZone};
 use rama::tls::client::TlsClientConfig;
 
 /// A fetched document and how long its server says it stays fresh.
@@ -123,17 +123,18 @@ impl Fetcher {
             .map_err(|_| FetchError::Destination)?;
         // No proxy, whatever the environment says: a proxy would resolve the
         // name itself, past the address check. No pool: one request.
-        let client = EasyHttpConnectorBuilder::new()
+        let client = EasyHttpConnectorBuilder::new(WeakScope::detached())
             .with_default_transport_connector()
             .with_dns_address_resolver(Guarded {
                 inner: GlobalDnsResolver::new(),
                 admit: self.admit,
             })
-            .without_tls_proxy_support()
             .without_proxy_support()
             .with_tls_support_using_rustls(TlsClientConfig::default_http())
-            .with_default_http_connector(Executor::default())
+            .with_default_http_connector()
             .without_connection_pool()
+            // One request to the checked origin: never an advertised alternative.
+            .without_alt_svc()
             .build_client();
         let response = client.serve(request).await.map_err(|_| FetchError::Unreachable)?;
         drop(client);
@@ -207,10 +208,13 @@ impl DnsAddressResolver for Guarded {
     fn lookup_ipv6(
         &self,
         domain: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         let admit = self.admit;
+        // A zone only names the interface: the address is what gets admitted.
         self.inner.lookup_ipv6(domain).filter(move |answer| {
-            std::future::ready(answer.as_ref().map_or(true, |address| admit(IpAddr::V6(*address))))
+            std::future::ready(
+                answer.as_ref().map_or(true, |address| admit(IpAddr::V6(address.ip_addr()))),
+            )
         })
     }
 }
