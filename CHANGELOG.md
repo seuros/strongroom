@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0](https://github.com/seuros/strongroom/compare/v0.15.0...v0.16.0) (2026-12-13)
+
+
+### Features
+
+* **strongroom-http:** rama 0.5 graceful scopes; TLS back on the ring provider ([58f7ec3](https://github.com/seuros/strongroom/commit/58f7ec381d36af4d3cd55a2cab4815a408bc65e4))
+
 ## [0.15.0](https://github.com/seuros/strongroom/compare/v0.14.0...v0.15.0) (2026-12-13)
 
 
