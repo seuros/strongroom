@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.15.0](https://github.com/seuros/strongroom/compare/v0.14.0...v0.15.0) (2026-12-13)
+
+
+### Features
+
+* **strongroom-core:** clients admitted from a metadata document ([7d81594](https://github.com/seuros/strongroom/commit/7d815948d460bfd45ab68b01e0e7be1b9b0cd231))
+* **strongroom-http:** fetch client metadata documents and accept their URLs as client IDs ([6fd482f](https://github.com/seuros/strongroom/commit/6fd482fdbb9ee2c498054e621527b1d2c9d7d934))
+* **strongroom:** advertise client ID metadata documents in discovery ([d1652fc](https://github.com/seuros/strongroom/commit/d1652fc23fb30378e388625002e47bb77551383c))
+* **strongroom:** rules for URL-form client identifiers and their metadata documents ([1ed412c](https://github.com/seuros/strongroom/commit/1ed412cef1dbc80aabad0dbfe8b5ce22ca21a23d))
+
 ## [0.14.0](https://github.com/seuros/strongroom/compare/v0.13.0...v0.14.0) (2026-12-12)
 
 
