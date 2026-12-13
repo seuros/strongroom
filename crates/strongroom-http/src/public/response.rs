@@ -99,6 +99,12 @@ impl From<AccountControlError> for ApiError {
         match err {
             AccountControlError::NotFound => Self::NOT_FOUND,
             AccountControlError::AccountDisabled => Self::Conflict("account_disabled"),
+            AccountControlError::AccountInactive => Self::Conflict("account_inactive"),
+            AccountControlError::IdentityTaken => Self::Conflict("identity_taken"),
+            AccountControlError::NoUsername => Self::Conflict("no_username"),
+            AccountControlError::InvalidUsername => {
+                Self::Rejected(StatusCode::BAD_REQUEST, "invalid_username")
+            }
             AccountControlError::Core(core) => core.into(),
         }
     }

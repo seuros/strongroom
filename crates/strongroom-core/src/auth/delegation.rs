@@ -1000,6 +1000,47 @@ pub async fn introspect(
     }
 }
 
+const REVOKE_TOKEN_SQL: &str = "SELECT revoke_delegated_token($1, $2, $3, $4, $5)";
+
+/// A client ends its own grant by presenting one of the grant's tokens
+/// (RFC 7009): its access token, or any refresh token of it, spent or not.
+/// The whole grant ends (reason `client`), never one token of it.
+///
+/// `true` only when a live grant ended. An unknown, malformed or foreign
+/// token, another client's, a grant already over and a personal access token
+/// (which no client was issued) are all `false`, and write nothing: answer
+/// them alike, so the route tells nobody whether a token exists.
+///
+/// # Errors
+///
+/// [`DelegationError::Busy`] or [`DelegationError::Core`] on query failure.
+pub async fn revoke_token(
+    pool: &PgPool,
+    scope: SessionScope,
+    client_id: Uuid,
+    token: &str,
+) -> Result<bool, DelegationError> {
+    let (digest, refresh) = if let Ok(token) = token.parse::<RefreshToken>() {
+        (token.digest(), true)
+    } else if let Ok(token) = token.parse::<AccessToken>() {
+        (token.digest(), false)
+    } else {
+        return Ok(false);
+    };
+    let mut tx = begin(pool).await?;
+    let revoked: bool = sqlx::query_scalar(REVOKE_TOKEN_SQL)
+        .bind(scope.org_id)
+        .bind(scope.app_id)
+        .bind(client_id)
+        .bind(&digest[..])
+        .bind(refresh)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(revoked)
+}
+
 /// A member's request to disconnect a client.
 #[derive(Debug, Clone, Copy)]
 pub struct DisconnectRequest {

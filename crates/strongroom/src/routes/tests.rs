@@ -262,3 +262,60 @@ async fn the_bearer_layer_hands_the_principal_on_or_challenges() {
         r#"Bearer resource_metadata="https://rog.usaid.com/.well-known/oauth-protected-resource/mcp""#
     );
 }
+
+fn named<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(header, _)| header == name).map(|(_, value)| value.as_str())
+}
+
+#[tokio::test]
+async fn a_browser_client_may_read_what_it_calls_itself_and_never_the_consent_page() {
+    const ORIGIN: &str = "access-control-allow-origin";
+    let router = oauth_router(&app(Scripted::default()));
+    let options = |uri: &str| {
+        Request::builder()
+            .method("OPTIONS")
+            .uri(uri)
+            .header("origin", "https://inspector.example")
+            .header("access-control-request-method", "POST")
+            .body(Body::empty())
+            .expect("request")
+    };
+
+    // Discovery, for the server and for the resource.
+    for path in [
+        crate::oauth::AUTHORIZATION_SERVER_METADATA_PATH,
+        "/.well-known/oauth-protected-resource/mcp",
+    ] {
+        let (status, headers, _) = send(&router, get(path, &[])).await;
+        assert_eq!((status, named(&headers, ORIGIN)), (200, Some("*")), "{path}");
+        let (status, headers, body) = send(&router, options(path)).await;
+        assert_eq!((status, body.as_str()), (204, ""), "{path}");
+        assert_eq!(named(&headers, ORIGIN), Some("*"));
+        assert_eq!(named(&headers, "access-control-allow-methods"), Some("GET"));
+    }
+
+    // Registration and the token endpoint, refusals included: a client that
+    // cannot read its error cannot recover from it.
+    for path in [crate::oauth::REGISTER_PATH, crate::oauth::TOKEN_PATH, crate::oauth::REVOKE_PATH] {
+        let (status, headers, _) = send(&router, options(path)).await;
+        assert_eq!(status, 204, "{path}");
+        assert_eq!(named(&headers, "access-control-allow-methods"), Some("POST"));
+        assert_eq!(
+            named(&headers, "access-control-allow-headers"),
+            Some("content-type, mcp-protocol-version")
+        );
+        let (status, headers, _) = send(&router, post(path, &[], "not a request".to_owned())).await;
+        assert_eq!((status, named(&headers, ORIGIN)), (400, Some("*")), "{path}");
+    }
+
+    // The authorization endpoint carries the member's cookies: no origin may
+    // read it, with or without a session.
+    let (_, headers, _) = send(&router, get(crate::oauth::AUTHORIZE_PATH, &[])).await;
+    assert_eq!(named(&headers, ORIGIN), None);
+    let (_, headers, _) =
+        send(&router, post(crate::oauth::AUTHORIZE_PATH, &[], String::new())).await;
+    assert_eq!(named(&headers, ORIGIN), None);
+    // No header may ever pair the wildcard with credentials.
+    let (_, headers, _) = send(&router, options(crate::oauth::TOKEN_PATH)).await;
+    assert_eq!(named(&headers, "access-control-allow-credentials"), None);
+}

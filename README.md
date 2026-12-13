@@ -628,6 +628,10 @@ completions under `strongroom::recovery`, with no identity, password or token.
 | `POST` | `/accounts/<name>/service/suspensions` | Suspends a user's account, ending its sessions and links |
 | `POST` | `/accounts/<name>/service/reinstatements` | Lifts a suspension |
 | `POST` | `/accounts/<name>/service/revocations` | Ends every live session of a user |
+| `POST` | `/accounts/<name>/service/closures` | `{user_id}`: closes the account for good and answers `{state: "Disabled", changed, revoked_sessions}`. See [Account control](#account-control) |
+| `POST` | `/accounts/<name>/service/usernames` | `{user_id, username}`: gives the user another username and answers `{identity_id, changed}`. `400 invalid_username`, `409 identity_taken`, `409 no_username` (an email-only member), `409 account_inactive`. See [Account control](#account-control) |
+| `GET` | `/accounts/<name>/service/sessions?user_id=<uuid>` | Lists a user's live sessions in the namespace: `{sessions: [{session_id, family_id, signed_in_at, rotated_at, expires_at, amr}]}`, newest sign-in first, at most 100. `rotated_at` is `null` until the session rotates. Strongroom keeps no address or user agent; the application marks the member's own by the `session_id` `/me` gives it |
+| `POST` | `/accounts/<name>/service/sessions/revocations` | `{user_id, family_id}`: ends one sign-in, every row of its family, and answers `{revoked}`. Delegated grants and personal tokens are left alone, as a logout leaves them |
 | `POST` | `/accounts/<name>/service/imports` | Imports an account with a pre-hashed password (importing namespaces) |
 | `POST` | `/accounts/<name>/service/imports/password` | Replaces an imported account's password, if it still holds the expected hash (importing namespaces) |
 | `GET` | `/accounts/<name>/service/events` | Reads the namespace's event feed |
@@ -976,10 +980,11 @@ then contend for.
 
 ### Disabled identities and their links
 
-Strongroom has no operation that disables an identity: an operator does it in
-SQL. Its outstanding verification and recovery links therefore stay `Issued`,
-but confirming or completing one for a disabled identity is refused, and no new
-one is issued for it.
+Closing an account disables its identities and revokes their outstanding
+links. An operator can also disable one identity in SQL: its outstanding
+verification and recovery links then stay `Issued`, but confirming or
+completing one for a disabled identity is refused, and no new one is issued
+for it.
 
 ## Password recovery
 
@@ -1220,6 +1225,63 @@ with one `Revoke` event each (`{"reason": "service"}`): "sign out everywhere".
 Verification and recovery links are left alone; they reach only the mailbox's
 owner. Answers `200 {"revoked_sessions": n}`.
 
+
+### `POST /accounts/<name>/service/closures`
+
+`{"user_id"}`. The member leaves, for good. In one transaction the account
+becomes `Disabled`, the state no suspension or reinstatement applies to; the
+user's identities in the org become `Disabled` and the credentials bound to
+them `Revoked`; every live session ends (`Revoke`, reason `account_closed`);
+outstanding verification and recovery links are revoked; every delegated
+grant, pending code and personal token ends (reason `account_closed`); and an
+`AccountClose` event is recorded. The answer is `200 {"state": "Disabled",
+"changed", "revoked_sessions"}`; closing a closed account changes nothing and
+answers `changed: false`. `404` for a user outside the namespace.
+
+Nothing is deleted. The identities keep their values, so a closed member's
+username or address stays taken: nobody else can register it and be mistaken
+for them. Erasing the value is not something Strongroom does; an application
+that must erase it does so in SQL, knowing the name becomes available again.
+
+### `POST /accounts/<name>/service/usernames`
+
+`{"user_id", "username"}`. The username follows the registration rule: 3 to 32
+of `a-z`, `0-9`, `_` and `-`, starting with a letter or digit (`400
+{"error": "invalid_username"}` otherwise). The account must be `Active`
+(`409 account_inactive`) and the user must have a username identity in the org
+(`409 no_username`, as an email-only member has none).
+
+The identity keeps its ID and takes the new name, so every session,
+credential, grant and token bound to it goes on working: this is a rename, not
+a new identity, and it ends nothing. The name left behind is not released: a
+`Disabled` identity of the same user holds it, so it is refused to everyone
+else (`409 identity_taken`, for a live name and a reserved one alike) and the
+member can take it back, which moves the reservation to the name they leave.
+One `IdentityChange` event is recorded, with `{"kind": "username"}` and no
+name. The answer is `200 {"identity_id", "changed"}`; `changed` is `false`
+when it was their name already.
+
+The application's server decides who may ask: Strongroom checks the service
+key, not the member's password. Ask for the password first (`/auth/login`
+answers it) when a rename should need one.
+
+### `GET /accounts/<name>/service/sessions`
+
+`?user_id=<uuid>` and nothing else. The user's live sessions in the
+namespace's org and app, as a lookup would accept them, newest sign-in first,
+at most 100: `{"sessions": [{"session_id", "family_id", "signed_in_at",
+"rotated_at", "expires_at", "amr"}]}`. A session family is one sign-in:
+`family_id` and `signed_in_at` stay the same across rotations, `session_id`
+is the current row (the one `/me` names) and `rotated_at` is `null` until the
+first rotation. Strongroom keeps no address or user agent for a session.
+
+`POST /accounts/<name>/service/sessions/revocations` with `{"user_id",
+"family_id"}` ends that one sign-in, every row of it, with a `Revoke` event
+each, and answers `{"revoked"}` (`false` for a family that is not the user's
+or is already over). Delegated grants and personal tokens are left alone, as a
+logout leaves them. A session being rotated or logged out at that moment
+answers `503`: retry.
+
 ## Imports over the service API
 
 A namespace with `import = true` (and `service_key_env`) takes the
@@ -1370,6 +1432,7 @@ application maps it to the public OAuth errors and fails closed on `429` and
 | `POST` | `/introspections` | `{access_token, resource}` | `{active: true, kind: "grant", grant_id, client_id, user_id, scope, expires_at, identity_verified}`, `{active: true, kind: "personal", token_id, user_id, scope, expires_at, identity_verified}`, or `{active: false}` |
 | `GET` | `/grants?user_id=<uuid>[&limit=<1..200>][&cursor=<cursor>]` | | `{grants: [{grant_id, client_id, client_name, client_origin, resource, approved_scope, created_at, last_used_at}], next_cursor}` |
 | `POST` | `/revocations` | `{operation_id, user_id, client_id}` | `200 {revoked_grants}` |
+| `POST` | `/token-revocations` | `{client_id, token}` | `200 {revoked}`: a client ends its own grant by one of its tokens (RFC 7009), an access token or any refresh token of the grant. `revoked` is `false` for an unknown token, another client's, another namespace's, a personal token or a grant already over, and nothing is written |
 | `POST` | `/personal-tokens` | `{session_token, name, resource, scope}` | `201 {token_id, token, expires_at}` |
 | `GET` | `/personal-tokens?user_id=<uuid>[&limit=<1..200>][&cursor=<cursor>]` | | `{personal_tokens: [{token_id, name, resource, scope, created_at, expires_at, last_used_at}], next_cursor}` |
 | `POST` | `/personal-tokens/renewals` | `{session_token, token_id}` | `{expires_at}` |
@@ -1513,10 +1576,12 @@ Revocation is terminal: reinstating an account later revives nothing.
 | --- | --- | --- |
 | Sign out everywhere (`/service/revocations`) | every grant, pending code and personal token of the member in the org | `sign_out_all` |
 | Suspension | the same | `suspension` |
+| Closing the account (`/service/closures`) | the same | `account_closed` |
 | Completed password recovery | the same | `recovery` |
 | Self-service password change | the same | `password_change` |
 | Password replacement (CLI and service API) | the same | `password_replace` |
 | Disconnect | the member's grants for one client | `member` |
+| Token revocation by the client (`/token-revocations`) | the one grant the presented token belongs to, both its tokens | `client` |
 | Refresh-token reuse, code replay | one grant | `refresh_reuse`, `code_replay` |
 | Retiring the client | every grant of the client | `client_retired` |
 
@@ -1566,10 +1631,10 @@ Strongroom and every adapter apply the same code.
 | Feature | Default | Gives |
 | --- | --- | --- |
 | (none) | always | `redirect`, `pkce`, `resource`, `scope`, `secret`: the shared rules |
-| `client` | yes | `client::ServiceClient`: every service route, typed (accounts, the event feed, delegated grants, personal tokens), over a pluggable `Transport`; `HttpTransport` speaks plain HTTP/1.1 to the loopback service listener |
-| `oauth` | yes | `oauth`: discovery documents, RFC 7591 registration, the authorization endpoint (parse, check, decide), authorization transactions with an atomic `consume`, the token endpoint, bearer protection and its challenges |
+| `client` | yes | `public::PublicClient`: login, logout, rotation, session lookup and password change on the public listener. `client::ServiceClient`: every service route, typed (accounts and their sessions, closures and renames, the event feed, delegated grants, token revocation, personal tokens), over a pluggable `Transport`; `HttpTransport` speaks plain HTTP/1.1 to the loopback service listener |
+| `oauth` | yes | `oauth`: discovery documents, RFC 7591 registration, the authorization endpoint (parse, check, decide), authorization transactions with an atomic `consume`, the token endpoint, the revocation endpoint (RFC 7009), bearer protection and its challenges |
 | `jwt` | no | `jwt::AudienceVerifier`: offline verification of [audience tokens](#audience-tokens) against `/.well-known/jwks.json`, with a cached key set refreshed (one fetch at a time, at most every 30 seconds, the last good set kept on failure) on an unknown `kid`. The built-in `HttpKeySource` fetches plain HTTP from a loopback host only; for a remote Strongroom supply your own `KeySource` over authenticated HTTPS, or pin the keys |
-| `rama` | no | `routes::oauth_router` (the OAuth endpoints, with the consent page left to your `ConsentApp`) and `routes::BearerAuth` (introspection before your handler, which finds a `Principal`) |
+| `rama` | no | `routes::oauth_router` (the OAuth endpoints, with the consent page left to your `ConsentApp`; discovery, registration, the token endpoint and the revocation endpoint (`/oauth/revoke`) answer any origin and its preflight, so a client running in a browser tab can connect, while the authorization endpoint is never readable across origins) and `routes::BearerAuth` (introspection before your handler, which finds a `Principal`) |
 
 ```toml
 [dependencies]
@@ -1594,6 +1659,36 @@ let issued = client
     .await?;
 show_once(issued.token.expose());
 ```
+
+`public::PublicClient` is the same for the [public listener](#public-listener):
+what a member does, called by the application's server for them. It reads the
+session token from `Set-Cookie` and presents it back as a bearer, so the
+application decides where the token lives (its own `HttpOnly` cookie, say):
+
+```rust
+use strongroom::public::{IdentityKind, Login, PublicClient, PublicError};
+
+let members = PublicClient::new("http://127.0.0.1:8080", "users")?;
+// `visitor`: the member's address, counted by the login limits when this
+// server is in Strongroom's `trusted_proxies`.
+match members.login(IdentityKind::Username, "ada", &password, Some(visitor)).await? {
+    Login::Session { token, issued } => remember(issued.user_id, token.expose()),
+    Login::SecondFactor(owed) => ask_for_a_code(owed.challenge),
+}
+// Later, with the token the member's browser kept:
+match members.change_password(&token, &current, &new, Some(visitor)).await {
+    // Rotated: the old token is dead, and so is every other session, grant
+    // and personal token of the member.
+    Ok(rotated) => remember(rotated.session.user_id, rotated.token.expose()),
+    Err(PublicError::InvalidCredentials) => say("wrong current password"),
+    Err(PublicError::InvalidPassword { reason }) => say(&reason),
+    Err(other) => return Err(other.into()),
+}
+```
+
+It covers `login`, `logout`, `rotate`, `me` and `change_password` in named
+namespaces. Second factors, passkeys and federated login have their wire
+types in `strongroom::login` and no typed call yet.
 
 The OAuth adapter is framework-neutral: each endpoint is a function that
 answers an `HttpAnswer` (status, headers, body; its `Debug` shows neither the

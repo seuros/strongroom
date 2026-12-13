@@ -17,6 +17,8 @@ use super::SERVICE_KEY_HEADER;
 pub enum Method {
     Get,
     Post,
+    /// Logout, on the public listener.
+    Delete,
 }
 
 /// One request: the path (with its query) under the base URL, and a JSON
@@ -137,10 +139,22 @@ impl HttpTransport {
         request: WireRequest,
         key: Option<&str>,
     ) -> Result<WireResponse, TransportError> {
+        self.exchange_with(request, key, &[]).await.map(|(answer, _)| answer)
+    }
+
+    /// One request with `extra` headers, answering also the `Set-Cookie`
+    /// values the listener sent.
+    async fn exchange_with(
+        &self,
+        request: WireRequest,
+        key: Option<&str>,
+        extra: &[(&str, String)],
+    ) -> Result<(WireResponse, Vec<String>), TransportError> {
         let uri = format!("http://{}{}{}", self.authority, self.base_path, request.path);
         let method = match request.method {
             Method::Get => rama::http::Method::GET,
             Method::Post => rama::http::Method::POST,
+            Method::Delete => rama::http::Method::DELETE,
         };
         let mut builder = Request::builder()
             .method(method)
@@ -150,6 +164,9 @@ impl HttpTransport {
             .header("accept", "application/json");
         if let Some(key) = key {
             builder = builder.header(SERVICE_KEY_HEADER, key);
+        }
+        for (name, value) in extra {
+            builder = builder.header(*name, value);
         }
         if request.body.is_some() {
             builder = builder.header("content-type", "application/json");
@@ -176,13 +193,19 @@ impl HttpTransport {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
+        let cookies = parts
+            .headers
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(str::to_owned))
+            .collect();
         let body = body
             .collect_with(CollectOptions::new().with_max_size(MAX_ANSWER_BYTES))
             .await
             .map_err(|_| TransportError::Answer)?
             .to_bytes()
             .to_vec();
-        Ok(WireResponse { status: parts.status.as_u16(), retry_after, body })
+        Ok((WireResponse { status: parts.status.as_u16(), retry_after, body }, cookies))
     }
 }
 
@@ -206,5 +229,31 @@ impl HttpTransport {
         tokio::time::timeout(self.timeout, self.exchange(request, None))
             .await
             .map_err(|_| TransportError::Timeout)?
+    }
+}
+
+impl crate::public::PublicTransport for HttpTransport {
+    async fn send(
+        &self,
+        request: crate::public::PublicRequest,
+    ) -> Result<crate::public::PublicResponse, TransportError> {
+        let mut extra = Vec::new();
+        if request.wire.method != Method::Get {
+            extra.push((crate::public::INTENT_HEADER, "1".to_owned()));
+        }
+        if let Some(token) = &request.bearer {
+            extra.push(("authorization", format!("Bearer {token}")));
+        }
+        if let Some(visitor) = request.visitor {
+            extra.push(("x-forwarded-for", visitor.to_string()));
+        }
+        let (answer, cookies) =
+            tokio::time::timeout(self.timeout, self.exchange_with(request.wire, None, &extra))
+                .await
+                .map_err(|_| TransportError::Timeout)??;
+        Ok(crate::public::PublicResponse {
+            session: crate::public::SessionToken::from_cookies(&cookies),
+            answer,
+        })
     }
 }

@@ -25,7 +25,8 @@ use rama::net::uri::QueryRef;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use strongroom_core::auth::account_control::{
-    Reinstatement, Suspension, reinstate_account, revoke_user_sessions, suspend_account,
+    Closure, LiveSession, Reinstatement, Suspension, change_username, close_account, list_sessions,
+    reinstate_account, revoke_session_family, revoke_user_sessions, suspend_account,
 };
 use strongroom_core::auth::events::{Event, EventCursor, EventLimit, list_events};
 use strongroom_core::auth::provision::{ImportFields, ProvisionRequest, provision_password};
@@ -187,6 +188,13 @@ pub fn router(state: ServiceState) -> Router {
             .with_post(format!("{}/suspensions", routes.prefix), endpoint(Action::Suspend))
             .with_post(format!("{}/reinstatements", routes.prefix), endpoint(Action::Reinstate))
             .with_post(format!("{}/revocations", routes.prefix), endpoint(Action::Revoke))
+            .with_post(format!("{}/closures", routes.prefix), endpoint(Action::Close))
+            .with_post(format!("{}/usernames", routes.prefix), endpoint(Action::Rename))
+            .with_get(format!("{}/sessions", routes.prefix), endpoint(Action::Sessions))
+            .with_post(
+                format!("{}/sessions/revocations", routes.prefix),
+                endpoint(Action::RevokeSession),
+            )
             .with_get(format!("{}/events", routes.prefix), endpoint(Action::Events));
         if routes.delegation.is_some() {
             for (get, path, route) in delegation::Route::ALL {
@@ -228,6 +236,10 @@ enum Action {
     Suspend,
     Reinstate,
     Revoke,
+    Close,
+    Rename,
+    Sessions,
+    RevokeSession,
     Import,
     ReplacePassword,
     Delegation(delegation::Route),
@@ -289,6 +301,21 @@ impl Service<Request> for Endpoint {
             Action::Revoke => {
                 let result = after(authorized, revocation(state, account, req)).await;
                 record(state, account, "revocation", result)
+            }
+            Action::Close => {
+                let result = after(authorized, closure(state, account, req)).await;
+                record(state, account, "closure", result)
+            }
+            Action::Rename => {
+                let result = after(authorized, rename(state, account, req)).await;
+                record(state, account, "username_change", result)
+            }
+            Action::Sessions => after(authorized, sessions(state, account, &req))
+                .await
+                .unwrap_or_else(IntoResponse::into_response),
+            Action::RevokeSession => {
+                let result = after(authorized, session_revocation(state, account, req)).await;
+                record(state, account, "session_revocation", result)
             }
             Action::Import => {
                 let result = after(authorized, import(state, account, req)).await;
@@ -414,6 +441,61 @@ struct SuspensionResponse {
 struct ReinstatementResponse {
     state: &'static str,
     changed: bool,
+}
+
+/// `{"user_id", "username"}`: the name to take.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsernameBody {
+    user_id: Uuid,
+    username: String,
+}
+
+#[derive(Serialize)]
+struct UsernameResponse {
+    identity_id: Uuid,
+    changed: bool,
+}
+
+/// `{"user_id", "family_id"}`: one sign-in to end.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionBody {
+    user_id: Uuid,
+    family_id: Uuid,
+}
+
+#[derive(Serialize)]
+struct SessionRevoked {
+    revoked: bool,
+}
+
+#[derive(Serialize)]
+struct SessionsResponse<'a> {
+    sessions: Vec<SessionItem<'a>>,
+}
+
+#[derive(Serialize)]
+struct SessionItem<'a> {
+    session_id: Uuid,
+    family_id: Uuid,
+    signed_in_at: Timestamp,
+    rotated_at: Option<Timestamp>,
+    expires_at: Timestamp,
+    amr: &'a [String],
+}
+
+impl<'a> From<&'a LiveSession> for SessionItem<'a> {
+    fn from(live: &'a LiveSession) -> Self {
+        Self {
+            session_id: live.session_id,
+            family_id: live.family_id,
+            signed_in_at: live.signed_in_at,
+            rotated_at: live.rotated_at,
+            expires_at: live.expires_at,
+            amr: &live.amr,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -626,6 +708,82 @@ async fn revocation(
         state.db.run(|db| revoke_user_sessions(db, account.scope, body.user_id)).await?;
     let body = RevocationResponse { revoked_sessions };
     Ok((json(StatusCode::OK, body, None), AccountControlOutcome::Revoked))
+}
+
+/// Closes a user's account in the namespace's org, for good.
+async fn closure(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: Request,
+) -> Result<(Response, AccountControlOutcome), ApiError> {
+    account.control.admit()?;
+    let body: UserBody = parsed(req).await?;
+    let (outcome, body) =
+        match state.db.run(|db| close_account(db, account.scope, body.user_id)).await? {
+            Closure::Closed { revoked_sessions } => (
+                AccountControlOutcome::Closed,
+                SuspensionResponse { state: "Disabled", changed: true, revoked_sessions },
+            ),
+            Closure::AlreadyClosed => (
+                AccountControlOutcome::Unchanged,
+                SuspensionResponse { state: "Disabled", changed: false, revoked_sessions: 0 },
+            ),
+        };
+    Ok((json(StatusCode::OK, body, None), outcome))
+}
+
+/// Gives a user another username; the one left behind stays reserved for them.
+async fn rename(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: Request,
+) -> Result<(Response, AccountControlOutcome), ApiError> {
+    account.control.admit()?;
+    let body: UsernameBody = parsed(req).await?;
+    let done =
+        state.db.run(|db| change_username(db, account.scope, body.user_id, &body.username)).await?;
+    let outcome = if done.changed {
+        AccountControlOutcome::Renamed
+    } else {
+        AccountControlOutcome::Unchanged
+    };
+    let body = UsernameResponse { identity_id: done.identity_id, changed: done.changed };
+    Ok((json(StatusCode::OK, body, None), outcome))
+}
+
+/// A user's live sessions in the namespace, for a "where am I signed in" page.
+async fn sessions(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: &Request,
+) -> Result<Response, ApiError> {
+    const INVALID: ApiError = ApiError::Rejected(StatusCode::BAD_REQUEST, "invalid query");
+    account.control.admit()?;
+    let query = req.uri().query().map(QueryRef::as_encoded_str);
+    let user_id = match query.as_deref().unwrap_or_default().split_once('=') {
+        Some(("user_id", id)) => Uuid::try_parse(id).map_err(|_| INVALID)?,
+        _ => return Err(INVALID),
+    };
+    let live = state.db.run(|db| list_sessions(db, account.scope, user_id)).await?;
+    let body = SessionsResponse { sessions: live.iter().map(SessionItem::from).collect() };
+    Ok(json(StatusCode::OK, body, None))
+}
+
+/// Ends one sign-in of a user in the namespace.
+async fn session_revocation(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: Request,
+) -> Result<(Response, AccountControlOutcome), ApiError> {
+    account.control.admit()?;
+    let body: SessionBody = parsed(req).await?;
+    let revoked = state
+        .db
+        .run(|db| revoke_session_family(db, account.scope, body.user_id, body.family_id))
+        .await?;
+    let outcome =
+        if revoked { AccountControlOutcome::Revoked } else { AccountControlOutcome::Unchanged };
+    Ok((json(StatusCode::OK, SessionRevoked { revoked }, None), outcome))
 }
 
 /// Imports one pre-hashed principal, as `strongroom-admin provision` does.

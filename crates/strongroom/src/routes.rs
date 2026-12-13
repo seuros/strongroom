@@ -23,12 +23,12 @@ use ::rama::extensions::ExtensionsRef as _;
 use ::rama::http::body::CollectOptions;
 use ::rama::http::body::util::BodyExt as _;
 use ::rama::http::service::web::Router;
-use ::rama::http::{Body, Request, Response, StatusCode};
+use ::rama::http::{Body, HeaderValue, Request, Response, StatusCode};
 
 use crate::client::{ActiveToken, HttpTransport, ServiceClient, Transport};
 use crate::oauth::authorize::{self, Decision, LocalError};
 use crate::oauth::transaction::{self, AuthorizationTransaction, TransactionId, TransactionStore};
-use crate::oauth::{HttpAnswer, OAuthConfig, bearer, registration, token};
+use crate::oauth::{HttpAnswer, OAuthConfig, bearer, registration, revocation, token};
 
 /// Largest request body the OAuth endpoints read.
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -101,6 +101,21 @@ enum Route {
     Authorize,
     Decide,
     Token,
+    Revoke,
+    /// A browser's preflight for an endpoint that takes these methods.
+    Preflight(&'static str),
+}
+
+impl Route {
+    /// Whether a page on another origin may read the answer. The endpoints
+    /// a client calls by itself take no cookie and no credential a browser
+    /// adds, so any origin may: that is what lets an MCP client that runs in
+    /// a browser tab discover, register and exchange its code. The
+    /// authorization endpoint is a navigation and carries the member's
+    /// cookies: it is never readable across origins.
+    const fn shared(self) -> bool {
+        !matches!(self, Self::Authorize | Self::Decide)
+    }
 }
 
 /// One OAuth endpoint over a shared app.
@@ -129,12 +144,20 @@ where
         .with_post(crate::oauth::REGISTER_PATH, endpoint(Route::Register))
         .with_get(crate::oauth::AUTHORIZE_PATH, endpoint(Route::Authorize))
         .with_post(crate::oauth::AUTHORIZE_PATH, endpoint(Route::Decide))
-        .with_post(crate::oauth::TOKEN_PATH, endpoint(Route::Token));
+        .with_post(crate::oauth::TOKEN_PATH, endpoint(Route::Token))
+        .with_post(crate::oauth::REVOKE_PATH, endpoint(Route::Revoke))
+        .with_options(crate::oauth::REVOKE_PATH, endpoint(Route::Preflight("POST")))
+        .with_options(
+            crate::oauth::AUTHORIZATION_SERVER_METADATA_PATH,
+            endpoint(Route::Preflight("GET")),
+        )
+        .with_options(crate::oauth::REGISTER_PATH, endpoint(Route::Preflight("POST")))
+        .with_options(crate::oauth::TOKEN_PATH, endpoint(Route::Preflight("POST")));
     for (index, resource) in app.config.resources().iter().enumerate() {
-        router = router.with_get(
-            OAuthConfig::protected_resource_metadata_path(resource),
-            endpoint(Route::ResourceMetadata(index)),
-        );
+        let path = OAuthConfig::protected_resource_metadata_path(resource);
+        router = router
+            .with_get(&path, endpoint(Route::ResourceMetadata(index)))
+            .with_options(&path, endpoint(Route::Preflight("GET")));
     }
     router
 }
@@ -150,7 +173,7 @@ async fn body(req: Request) -> Option<Vec<u8>> {
 
 /// Every raw value of header `name`, undecodable ones included.
 fn raw_header_values<'a>(req: &'a Request, name: &str) -> Vec<&'a [u8]> {
-    req.headers().get_all(name).iter().map(::rama::http::HeaderValue::as_bytes).collect()
+    req.headers().get_all(name).iter().map(HeaderValue::as_bytes).collect()
 }
 
 fn query(req: &Request) -> String {
@@ -169,7 +192,8 @@ where
     async fn serve(&self, req: Request) -> Result<Response, Infallible> {
         let app = &*self.app;
         let config = &app.config;
-        Ok(match self.route {
+        let mut response = match self.route {
+            Route::Preflight(methods) => preflight(methods),
             Route::ServerMetadata => {
                 into_response(HttpAnswer::json(200, &config.authorization_server_metadata()))
             }
@@ -182,21 +206,49 @@ where
                 Some(body) => into_response(registration::register(&app.client, &body).await),
                 None => into_response(crate::oauth::OAuthError::invalid_request().answer()),
             },
-            Route::Token if !token::is_form(&raw_header_values(&req, "content-type")) => {
+            Route::Token | Route::Revoke
+                if !token::is_form(&raw_header_values(&req, "content-type")) =>
+            {
                 into_response(
                     crate::oauth::OAuthError::invalid_request()
                         .described("the body must be application/x-www-form-urlencoded")
                         .answer(),
                 )
             }
+            Route::Revoke => match body(req).await {
+                Some(body) => into_response(revocation::revoke(&app.client, &body).await),
+                None => into_response(crate::oauth::OAuthError::invalid_request().answer()),
+            },
             Route::Token => match body(req).await {
                 Some(body) => into_response(token::token(&app.client, &body).await),
                 None => into_response(crate::oauth::OAuthError::invalid_request().answer()),
             },
             Route::Authorize => authorize_page(app, &req).await,
             Route::Decide => decide(app, req).await,
-        })
+        };
+        if self.route.shared() {
+            response
+                .headers_mut()
+                .insert("access-control-allow-origin", HeaderValue::from_static("*"));
+        }
+        Ok(response)
     }
+}
+
+/// The answer to a preflight: the method the endpoint takes, the headers a
+/// client sends (a JSON or form body, and the protocol version an MCP client
+/// adds to its discovery requests), cacheable for ten minutes.
+fn preflight(methods: &'static str) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NO_CONTENT;
+    let headers = response.headers_mut();
+    headers.insert("access-control-allow-methods", HeaderValue::from_static(methods));
+    headers.insert(
+        "access-control-allow-headers",
+        HeaderValue::from_static("content-type, mcp-protocol-version"),
+    );
+    headers.insert("access-control-max-age", HeaderValue::from_static("600"));
+    response
 }
 
 async fn authorize_page<A, S, T>(app: &OAuthApp<A, S, T>, req: &Request) -> Response

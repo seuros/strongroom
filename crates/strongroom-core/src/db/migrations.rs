@@ -34,7 +34,11 @@ const USERNAME_REGISTRATION_SQL: &str =
     include_str!("../../migrations/019_username_registration.sql");
 const CLIENT_METADATA_DOCUMENTS_SQL: &str =
     include_str!("../../migrations/020_client_metadata_documents.sql");
-const UPGRADES: [(i64, &str); 19] = [
+const TOKEN_REVOCATION_SQL: &str = include_str!("../../migrations/021_token_revocation.sql");
+const SESSION_FAMILIES_SQL: &str = include_str!("../../migrations/022_session_families.sql");
+const ACCOUNT_CLOSURE_SQL: &str = include_str!("../../migrations/023_account_closure.sql");
+const USERNAME_CHANGE_SQL: &str = include_str!("../../migrations/024_username_change.sql");
+const UPGRADES: [(i64, &str); 23] = [
     (2, SESSION_ACCESS_SQL),
     (3, PASSWORD_CREDENTIALS_SQL),
     (4, SESSION_SECRETS_SQL),
@@ -54,6 +58,10 @@ const UPGRADES: [(i64, &str); 19] = [
     (18, PASSWORDLESS_REGISTRATION_SQL),
     (19, USERNAME_REGISTRATION_SQL),
     (20, CLIENT_METADATA_DOCUMENTS_SQL),
+    (21, TOKEN_REVOCATION_SQL),
+    (22, SESSION_FAMILIES_SQL),
+    (23, ACCOUNT_CLOSURE_SQL),
+    (24, USERNAME_CHANGE_SQL),
 ];
 const SCHEMA_PLACEHOLDER: &str = "{{schema}}";
 /// Longest wait for one table lock once the migration holds its advisory lock.

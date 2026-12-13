@@ -9,6 +9,7 @@
 //! | --- | --- | --- |
 //! | [`client_id`], [`redirect`], [`pkce`], [`resource`], [`scope`], [`secret`] | always | The shared rules, pure functions both sides apply |
 //! | `client` | `client` (default) | The typed service-API client, over a pluggable transport |
+//! | `public` | `client` (default) | The typed client for what a member does: login, logout, rotation, session lookup, password change |
 //! | `oauth` | `oauth` (default) | The framework-neutral OAuth 2.1 adapter: discovery, registration, authorization, transactions, tokens, bearer challenges |
 //! | `jwt` | `jwt` | Offline verification of audience tokens against the published JWK set |
 //! | `routes` | `rama` | rama routes for the OAuth endpoints and a bearer-introspection service |
@@ -42,6 +43,8 @@ pub mod login;
 #[cfg(feature = "oauth")]
 pub mod oauth;
 pub mod pkce;
+#[cfg(feature = "client")]
+pub mod public;
 pub mod redirect;
 pub mod resource;
 #[cfg(feature = "rama")]

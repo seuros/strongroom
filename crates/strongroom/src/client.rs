@@ -375,6 +375,77 @@ impl<T: Transport> ServiceClient<T> {
         self.post("/reinstatements", &UserBody { user_id }).await
     }
 
+    /// `POST /usernames`: give the member another username. Their sessions,
+    /// grants and tokens go on working; the name left behind stays reserved
+    /// for them and is refused to everyone else. `changed` is `false` when
+    /// it was their name already.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` (`invalid_username`), `not_found`,
+    /// `Conflict("identity_taken")`, `Conflict("no_username")` (an email-only
+    /// member), `Conflict("account_inactive")`, `429`, `503`.
+    pub async fn change_username(
+        &self,
+        user_id: Uuid,
+        username: &str,
+    ) -> Result<UsernameChange, ServiceError> {
+        let body = serde_json::json!({ "user_id": user_id, "username": username });
+        self.post("/usernames", &body).await
+    }
+
+    /// `POST /closures`: close the member's account, for good. Their
+    /// identities are disabled and stay reserved, their credentials revoked,
+    /// and every session, link, delegated grant and personal token ends.
+    /// Nothing reinstates a closed account.
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, `429`, `503` (a session of theirs was being rotated or
+    /// logged out at that moment: retry).
+    pub async fn close_account(&self, user_id: Uuid) -> Result<Closure, ServiceError> {
+        self.post("/closures", &UserBody { user_id }).await
+    }
+
+    /// `GET /sessions`: the member's live sessions in the namespace, newest
+    /// sign-in first, at most 100. Mark the member's own by its
+    /// `session_id`, which `/me` gives.
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, `429`, `503`.
+    pub async fn sessions(&self, user_id: Uuid) -> Result<Vec<LiveSession>, ServiceError> {
+        #[derive(serde::Deserialize)]
+        struct Listed {
+            sessions: Vec<LiveSession>,
+        }
+        let listed: Listed = self.get(&format!("/sessions?user_id={user_id}")).await?;
+        Ok(listed.sessions)
+    }
+
+    /// `POST /sessions/revocations`: end one sign-in of the member, by the
+    /// `family_id` [`ServiceClient::sessions`] listed. Delegated grants and
+    /// personal tokens are left alone, as a logout leaves them. Whether
+    /// anything ended.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` (no such member), `429`, `503` (the session was being
+    /// rotated or logged out at that moment: retry).
+    pub async fn revoke_session(
+        &self,
+        user_id: Uuid,
+        family_id: Uuid,
+    ) -> Result<bool, ServiceError> {
+        #[derive(serde::Deserialize)]
+        struct Revoked {
+            revoked: bool,
+        }
+        let body = serde_json::json!({ "user_id": user_id, "family_id": family_id });
+        let answer: Revoked = self.post("/sessions/revocations", &body).await?;
+        Ok(answer.revoked)
+    }
+
     /// `POST /revocations`: sign the member out everywhere (which also ends
     /// their delegated grants and personal tokens). How many sessions ended.
     ///
@@ -537,6 +608,24 @@ impl<T: Transport> ServiceClient<T> {
         page: PageRequest<'_>,
     ) -> Result<GrantPage, ServiceError> {
         self.get(&format!("/delegation/grants?{}", page.query(user_id))).await
+    }
+
+    /// `POST /delegation/token-revocations`: a client ends its own grant by
+    /// presenting one of the grant's tokens, access or refresh (RFC 7009).
+    /// Whether a live grant ended; `false` for an unknown token, another
+    /// client's, or a grant already over. Answer the client alike either way.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request`, `429`, `503`.
+    pub async fn revoke_token(&self, client_id: &str, token: &str) -> Result<bool, ServiceError> {
+        #[derive(serde::Deserialize)]
+        struct Revoked {
+            revoked: bool,
+        }
+        let body = serde_json::json!({ "client_id": client_id, "token": token });
+        let answer: Revoked = self.post("/delegation/token-revocations", &body).await?;
+        Ok(answer.revoked)
     }
 
     /// `POST /delegation/revocations`: disconnect a client for a member. Mint

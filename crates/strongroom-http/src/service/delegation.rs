@@ -26,7 +26,7 @@ use strongroom_core::auth::delegation::{
     ExchangeRequest, GrantSummary, Introspection, IssuedGrant, ListCursor, ListLimit, Refresh,
     RefreshRequest, Registration, admit_metadata_client, check_authorization, client, disconnect,
     exchange_code, introspect, issue_code, list_grants, metadata_client, refresh_grant,
-    register_client,
+    register_client, revoke_token,
 };
 use strongroom_core::auth::personal_token::{
     PersonalTokenExtension, PersonalTokenIssue, PersonalTokenRequest, PersonalTokenRevocation,
@@ -86,6 +86,7 @@ pub(super) enum Route {
     Introspect,
     ListGrants,
     Disconnect,
+    RevokeToken,
     CreatePersonalToken,
     ListPersonalTokens,
     RenewPersonalToken,
@@ -95,7 +96,7 @@ pub(super) enum Route {
 
 impl Route {
     /// `(method is GET, path suffix, route)` for every route.
-    pub(super) const ALL: [(bool, &'static str, Self); 14] = [
+    pub(super) const ALL: [(bool, &'static str, Self); 15] = [
         (false, "/clients", Self::RegisterClient),
         (true, "/clients/{client_id}", Self::GetClient),
         (false, "/authorizations/check", Self::CheckAuthorization),
@@ -105,6 +106,7 @@ impl Route {
         (false, "/introspections", Self::Introspect),
         (true, "/grants", Self::ListGrants),
         (false, "/revocations", Self::Disconnect),
+        (false, "/token-revocations", Self::RevokeToken),
         (false, "/personal-tokens", Self::CreatePersonalToken),
         (true, "/personal-tokens", Self::ListPersonalTokens),
         (false, "/personal-tokens/renewals", Self::RenewPersonalToken),
@@ -123,6 +125,7 @@ impl Route {
             Self::Introspect => "delegation_introspection",
             Self::ListGrants => "delegation_grants",
             Self::Disconnect => "delegation_disconnect",
+            Self::RevokeToken => "delegation_token_revocation",
             Self::CreatePersonalToken => "personal_token_creation",
             Self::ListPersonalTokens => "personal_tokens",
             Self::RenewPersonalToken => "personal_token_renewal",
@@ -200,7 +203,9 @@ async fn answer(
         Route::RegisterClient | Route::GetClient | Route::CheckAuthorization => {
             clients(ctx, route, req).await
         }
-        Route::IssueCode | Route::Exchange | Route::Refresh => tokens(ctx, route, req).await,
+        Route::IssueCode | Route::Exchange | Route::Refresh | Route::RevokeToken => {
+            tokens(ctx, route, req).await
+        }
         Route::Introspect | Route::ListGrants | Route::Disconnect => members(ctx, route, req).await,
         Route::CreatePersonalToken
         | Route::ListPersonalTokens
@@ -410,6 +415,18 @@ async fn tokens(ctx: Context<'_>, route: Route, req: Request) -> Result<Response
                 Refresh::InvalidScope => Err(INVALID_SCOPE),
                 Refresh::TooSoon(wait) => Err(ApiError::RetryLater("refresh_too_soon", wait)),
             }
+        }
+        Route::RevokeToken => {
+            let body: TokenRevocationBody = parsed_as(req, INVALID_REQUEST).await?;
+            // An unknown client is answered as an unknown token is: nothing
+            // ended, and nothing is disclosed.
+            let revoked = match known_client(ctx, &body.client_id).await? {
+                Some(client) => {
+                    db.run(|pool| revoke_token(pool, scope, client, &body.token)).await?
+                }
+                None => false,
+            };
+            Ok(json(StatusCode::OK, TokenRevoked { revoked }, None))
         }
         _ => Err(NOT_FOUND),
     }
@@ -719,6 +736,20 @@ struct RefreshBody {
     scope: Option<String>,
     #[serde(default)]
     resource: Resources,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenRevocationBody {
+    client_id: String,
+    token: String,
+}
+
+/// Whether a live grant ended. The application's OAuth endpoint answers its
+/// client `200` either way; this is for the application's own records.
+#[derive(Serialize)]
+struct TokenRevoked {
+    revoked: bool,
 }
 
 #[derive(Deserialize)]

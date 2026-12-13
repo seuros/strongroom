@@ -51,6 +51,7 @@ async fn delegation_routes_exist_only_where_delegation_is_configured() {
         (Method::POST, "/introspections"),
         (Method::GET, "/grants?user_id=00000000-0000-7000-8000-000000000003"),
         (Method::POST, "/revocations"),
+        (Method::POST, "/token-revocations"),
         (Method::POST, "/personal-tokens"),
         (Method::GET, "/personal-tokens?user_id=00000000-0000-7000-8000-000000000003"),
         (Method::POST, "/personal-tokens/renewals"),

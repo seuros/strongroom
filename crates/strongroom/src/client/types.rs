@@ -117,6 +117,39 @@ pub struct Reinstatement {
     pub changed: bool,
 }
 
+/// What a username change did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct UsernameChange {
+    /// The identity that carries the name: the same before and after.
+    pub identity_id: Uuid,
+    /// `false` when it was the member's name already.
+    pub changed: bool,
+}
+
+/// What closing an account did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct Closure {
+    /// `false` when the account was closed already: nothing changed.
+    pub changed: bool,
+    /// How many live sessions ended.
+    pub revoked_sessions: u64,
+}
+
+/// One live session of a member: a sign-in, as its current row describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LiveSession {
+    /// The current row: what `/me` names for the session that presents it.
+    pub session_id: Uuid,
+    /// The sign-in, constant across rotations. What a revocation takes.
+    pub family_id: Uuid,
+    pub signed_in_at: Timestamp,
+    /// When the session last rotated; `None` if it never did.
+    pub rotated_at: Option<Timestamp>,
+    pub expires_at: Timestamp,
+    /// How it authenticated: `pwd`, then `otp` or `recovery` with a second factor.
+    pub amr: Vec<String>,
+}
+
 /// One account event of the feed.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Event {

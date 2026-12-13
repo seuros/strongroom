@@ -191,10 +191,14 @@ outcomes! {
 outcomes! {
     /// How one suspension, reinstatement or session revocation ended.
     AccountControlOutcome: "strongroom_account_control_total",
-        "Suspensions, reinstatements and session revocations, by outcome." {
+        "Suspensions, reinstatements, closures, renames and session revocations, by outcome." {
         Suspended => "suspended",
         Reinstated => "reinstated",
         Revoked => "revoked",
+        /// An account closed for good.
+        Closed => "closed",
+        /// A username changed.
+        Renamed => "renamed",
         /// Suspended or active already: nothing changed.
         Unchanged => "unchanged",
         /// Unknown user, a disabled account or an invalid request.

@@ -24,6 +24,7 @@ pub mod authorize;
 pub mod bearer;
 pub mod metadata_document;
 pub mod registration;
+pub mod revocation;
 pub mod token;
 pub mod transaction;
 
@@ -35,6 +36,7 @@ pub const PROTECTED_RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected
 pub const AUTHORIZE_PATH: &str = "/oauth/authorize";
 pub const TOKEN_PATH: &str = "/oauth/token";
 pub const REGISTER_PATH: &str = "/oauth/register";
+pub const REVOKE_PATH: &str = "/oauth/revoke";
 
 /// What the application serves OAuth for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,6 +226,8 @@ impl OAuthConfig {
             "authorization_endpoint": self.endpoint(AUTHORIZE_PATH),
             "token_endpoint": self.endpoint(TOKEN_PATH),
             "registration_endpoint": self.endpoint(REGISTER_PATH),
+            "revocation_endpoint": self.endpoint(REVOKE_PATH),
+            "revocation_endpoint_auth_methods_supported": ["none"],
             "scopes_supported": self.scopes_supported,
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
