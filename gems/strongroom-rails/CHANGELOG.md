@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.11.0...strongroom-rails-v0.12.0) (2026-12-13)
+
+
+### Features
+
+* **strongroom-rails:** clients named by a metadata document ([855ee41](https://github.com/seuros/strongroom/commit/855ee4174604e009a0b67e06ab7df0dafdac2a06))
+
 ## [0.11.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.10.0...strongroom-rails-v0.11.0) (2026-12-12)
 
 
