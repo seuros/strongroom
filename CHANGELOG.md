@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.17.0](https://github.com/seuros/strongroom/compare/v0.16.0...v0.17.0) (2026-12-13)
+
+
+### Features
+
+* **strongroom-http:** change a username ([3f6c112](https://github.com/seuros/strongroom/commit/3f6c112c65507364660430fdb373b6b815e6d2d4))
+* **strongroom-http:** close an account for good ([3f6c112](https://github.com/seuros/strongroom/commit/3f6c112c65507364660430fdb373b6b815e6d2d4))
+* **strongroom-http:** list a member's sessions and end one sign-in ([3f6c112](https://github.com/seuros/strongroom/commit/3f6c112c65507364660430fdb373b6b815e6d2d4))
+* **strongroom-http:** token revocation by the client (RFC 7009) ([3f6c112](https://github.com/seuros/strongroom/commit/3f6c112c65507364660430fdb373b6b815e6d2d4))
+* **strongroom:** a typed client for the public listener ([3f6c112](https://github.com/seuros/strongroom/commit/3f6c112c65507364660430fdb373b6b815e6d2d4))
+* **strongroom:** CORS on the OAuth endpoints a client calls itself ([3f6c112](https://github.com/seuros/strongroom/commit/3f6c112c65507364660430fdb373b6b815e6d2d4))
+
 ## [0.16.0](https://github.com/seuros/strongroom/compare/v0.15.0...v0.16.0) (2026-12-13)
 
 
