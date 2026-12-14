@@ -35,6 +35,14 @@ pub struct DelegationConfig {
     /// Shortest interval between two refreshes of one grant, 1 to 3600 seconds.
     #[serde(default = "defaults::min_refresh_interval")]
     pub min_refresh_interval_seconds: u32,
+    /// How long a client may present the refresh token it just spent again,
+    /// while the pair issued in its place is still unused (a response lost
+    /// on the way back), 0 to the refresh window in seconds. 0, the default,
+    /// treats every spent token as reuse and ends the grant. Retries of one
+    /// grant are `min_refresh_interval_seconds` apart. The Matrix
+    /// Client-Server API requires retries.
+    #[serde(default)]
+    pub refresh_retry_grace_seconds: u32,
     /// Optional absolute cap from consent, 1 to 3650 days. Unset: none.
     #[serde(default)]
     pub max_lifetime_days: Option<u16>,
@@ -119,6 +127,7 @@ impl DelegationConfig {
             access_ttl_seconds: defaults::access_ttl(),
             refresh_ttl_days: defaults::thirty(),
             min_refresh_interval_seconds: defaults::min_refresh_interval(),
+            refresh_retry_grace_seconds: 0,
             max_lifetime_days: None,
             personal_token_days: defaults::thirty(),
             max_personal_tokens: defaults::max_personal_tokens(),
@@ -164,6 +173,10 @@ impl DelegationConfig {
         (1..=3600)
             .contains(&self.min_refresh_interval_seconds)
             .ok_or(field("accounts.delegation.min_refresh_interval_seconds"))?;
+        (i64::from(self.refresh_retry_grace_seconds) <= self.refresh_ttl_secs()).ok_or(invalid(
+            "accounts.delegation.refresh_retry_grace_seconds",
+            "must not exceed the refresh window (refresh_ttl_days x 86400)",
+        ))?;
         self.max_lifetime_days
             .is_none_or(|days| (1..=3650).contains(&days))
             .ok_or(field("accounts.delegation.max_lifetime_days"))?;
@@ -200,19 +213,28 @@ impl DelegationConfig {
             invalid(
                 "accounts.delegation.min_refresh_interval_seconds",
                 "keeps too much refresh history: floor(refresh_ttl_days x 86400 / \
-                 min_refresh_interval_seconds) + 1 must not exceed 100000",
+                 min_refresh_interval_seconds) + 1, doubled when refresh_retry_grace_seconds \
+                 is set, must not exceed 100000",
             ),
         )
     }
 
     /// The most spent refresh rows one grant can retain, with checked
     /// arithmetic in seconds; `None` on overflow or a zero interval.
+    ///
+    /// Refreshes are one minimum interval apart, and so are retries when
+    /// `refresh_retry_grace_seconds` admits them: twice the rows.
     #[must_use]
     pub fn retained_refresh_rows(&self) -> Option<u64> {
-        u64::from(self.refresh_ttl_days)
+        let refreshes = u64::from(self.refresh_ttl_days)
             .checked_mul(SECONDS_PER_DAY)?
             .checked_div(u64::from(self.min_refresh_interval_seconds))?
-            .checked_add(1)
+            .checked_add(1)?;
+        if self.refresh_retry_grace_seconds == 0 {
+            Some(refreshes)
+        } else {
+            refreshes.checked_mul(2)
+        }
     }
 
     /// Whether `resource` is listed now. Removing one denies its codes,
@@ -235,6 +257,11 @@ impl DelegationConfig {
     #[must_use]
     pub fn min_refresh_interval_secs(&self) -> i64 {
         i64::from(self.min_refresh_interval_seconds)
+    }
+
+    #[must_use]
+    pub fn refresh_retry_grace_secs(&self) -> i64 {
+        i64::from(self.refresh_retry_grace_seconds)
     }
 
     /// `None` when no absolute cap is configured: grants then carry

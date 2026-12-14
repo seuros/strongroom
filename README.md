@@ -1389,6 +1389,7 @@ revoked_retention_days = 30
 | `access_ttl_seconds` | `3600` | Access token lifetime, 60 to 86400 |
 | `refresh_ttl_days` | `30` | Refresh window, 1 to 400; each refresh renews it, and spent refresh tokens are kept this long for reuse detection |
 | `min_refresh_interval_seconds` | `60` | Shortest interval between two refreshes of one grant, 1 to 3600; a faster one answers `429` |
+| `refresh_retry_grace_seconds` | `0` | Retry window, 0 (off) to the refresh window: a refresh token presented again after it was spent is a retry, not reuse, while the pair issued in its place is unused (neither its refresh token spent nor its access token introspected) and the spend is younger than this. The retry gets a new pair without waiting for the minimum interval since the refresh it redoes, and the unused pair it replaces becomes reuse. Retries of one grant are `min_refresh_interval_seconds` apart: a faster one answers `429`. The Matrix Client-Server API requires retries |
 | `max_lifetime_days` | none | Absolute cap from consent, 1 to 3650; unset, a grant lives while it is refreshed |
 | `personal_token_days` | `30` | Personal access token lifetime, 1 to 365 |
 | `max_personal_tokens` | `10` | Active personal tokens per member in the namespace, 1 to 100 |
@@ -1407,8 +1408,9 @@ Startup refuses delegation:
   front of the loopback listener;
 - without the namespace's `service_key_env`;
 - when `floor(refresh_ttl_days × 86400 / min_refresh_interval_seconds) + 1`,
-  the most spent refresh rows one grant can keep, exceeds 100,000 (30 days at
-  one second is refused; the defaults keep 43,201).
+  doubled when `refresh_retry_grace_seconds` admits retries, the most spent
+  refresh rows one grant can keep, exceeds 100,000 (30 days at one second is
+  refused; the defaults keep 43,201, or 86,402 with retries).
 
 ### The private RPC
 
@@ -1432,6 +1434,7 @@ application maps it to the public OAuth errors and fails closed on `429` and
 | `POST` | `/introspections` | `{access_token, resource}` | `{active: true, kind: "grant", grant_id, client_id, user_id, scope, expires_at, identity_verified}`, `{active: true, kind: "personal", token_id, user_id, scope, expires_at, identity_verified}`, or `{active: false}` |
 | `GET` | `/grants?user_id=<uuid>[&limit=<1..200>][&cursor=<cursor>]` | | `{grants: [{grant_id, client_id, client_name, client_origin, resource, approved_scope, created_at, last_used_at}], next_cursor}` |
 | `POST` | `/revocations` | `{operation_id, user_id, client_id}` | `200 {revoked_grants}` |
+| `POST` | `/grants/revocations` | `{user_id, grant_id}` | `200 {revoked}`: the member ends one grant ("sign out this device"), leaving the client's other grants and pending codes. `revoked` is `false` for an unknown grant, another member's, another namespace's or one already over, so a retry is harmless |
 | `POST` | `/token-revocations` | `{client_id, token}` | `200 {revoked}`: a client ends its own grant by one of its tokens (RFC 7009), an access token or any refresh token of the grant. `revoked` is `false` for an unknown token, another client's, another namespace's, a personal token or a grant already over, and nothing is written |
 | `POST` | `/personal-tokens` | `{session_token, name, resource, scope}` | `201 {token_id, token, expires_at}` |
 | `GET` | `/personal-tokens?user_id=<uuid>[&limit=<1..200>][&cursor=<cursor>]` | | `{personal_tokens: [{token_id, name, resource, scope, created_at, expires_at, last_used_at}], next_cursor}` |
@@ -1714,6 +1717,21 @@ match authorize::authorize(&client, &config, query).await {
     Decision::Redirect(location) => { /* 302 to location */ }
 }
 ```
+
+Redirect URIs (`strongroom::redirect`, the same rules Strongroom applies at
+registration and at `/authorizations/check`): `https` with a host; `http` on
+`127.0.0.1`, `[::1]` or `localhost`; or a native app's private-use scheme
+(RFC 8252 §7.1), a lower-case reverse domain name with at least one dot and
+then `:/path`, never `://` (`com.example.app:/callback`). Never a fragment,
+userinfo or a query parameter the response itself sets (`code`, `state`,
+`iss`, `error`, ...). Matching is exact, except on loopback (RFC 8252 §7.3): a
+registered IP literal matches any port, and so does a `localhost` URI
+registered without a port. Whether a private-use scheme belongs to the client
+(Matrix wants it to be the reverse of the `client_uri` host) is the
+application's to check, with `private_use_domain`. The authorization endpoint
+accepts `response_mode=query` (the default) or `fragment`, and every redirect
+back, `code` or `error`, follows it; discovery advertises
+`response_modes_supported: ["query", "fragment"]`.
 
 Shared conformance vectors (`crates/strongroom/conformance/`, format in its
 README) pin the adapter's wire behavior: registration, authorization parsing

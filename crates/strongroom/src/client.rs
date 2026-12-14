@@ -628,6 +628,24 @@ impl<T: Transport> ServiceClient<T> {
         Ok(answer.revoked)
     }
 
+    /// `POST /delegation/grants/revocations`: the member ends one grant of
+    /// theirs ("sign out this device"), leaving the client's other grants.
+    /// Whether a live grant ended; `false` for an unknown grant, another
+    /// member's, or one already over, so a retry is harmless.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request`, `429`, `503`.
+    pub async fn revoke_grant(&self, user_id: Uuid, grant_id: Uuid) -> Result<bool, ServiceError> {
+        #[derive(serde::Deserialize)]
+        struct Revoked {
+            revoked: bool,
+        }
+        let body = serde_json::json!({ "user_id": user_id, "grant_id": grant_id });
+        let answer: Revoked = self.post("/delegation/grants/revocations", &body).await?;
+        Ok(answer.revoked)
+    }
+
     /// `POST /delegation/revocations`: disconnect a client for a member. Mint
     /// `operation_id` with [`operation_id`] once per member click and reuse it
     /// only to retry that click. How many grants ended.

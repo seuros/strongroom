@@ -144,6 +144,10 @@ fn bounds_are_enforced() {
         ("max_dynamic_clients = 199\n", "accounts.delegation.max_dynamic_clients"),
         ("client_idle_days = 0\n", "accounts.delegation.client_idle_days"),
         ("revoked_retention_days = 0\n", "accounts.delegation.revoked_retention_days"),
+        (
+            "refresh_retry_grace_seconds = 2592001\n",
+            "accounts.delegation.refresh_retry_grace_seconds",
+        ),
     ] {
         assert_eq!(refused_field(extra), field, "{extra}");
     }
@@ -163,6 +167,15 @@ fn refresh_history_is_bounded_in_seconds() {
     policy.min_refresh_interval_seconds = 1;
     assert_eq!(policy.retained_refresh_rows(), Some(86_401));
     policy.validate().expect("86,401 rows is within the bound");
+    // Retries add as many rows again: the same day no longer fits.
+    policy.refresh_retry_grace_seconds = 60;
+    assert_eq!(policy.retained_refresh_rows(), Some(172_802));
+    assert_matches!(policy.validate(), Err(ConfigError::Invalid { .. }));
+    policy.min_refresh_interval_seconds = 2;
+    assert_eq!(policy.retained_refresh_rows(), Some(86_402));
+    policy.validate().expect("86,402 rows is within the bound");
+    policy.refresh_retry_grace_seconds = 0;
+    policy.min_refresh_interval_seconds = 1;
     policy.refresh_ttl_days = 2;
     assert_eq!(policy.retained_refresh_rows(), Some(172_801));
     assert_matches!(policy.validate(), Err(ConfigError::Invalid { .. }));

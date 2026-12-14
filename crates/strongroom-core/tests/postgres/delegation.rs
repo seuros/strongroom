@@ -216,6 +216,17 @@ async fn age_unspent(pool: &PgPool, grant_id: Uuid) {
     .expect("age the unspent token");
 }
 
+/// Puts the grant's last retry a minimum interval behind it.
+async fn age_retry(pool: &PgPool, grant_id: Uuid) {
+    sqlx::query(
+        "UPDATE delegated_grants SET retried_at = retried_at - interval '2 minutes' WHERE id = $1",
+    )
+    .bind(grant_id)
+    .execute(pool)
+    .await
+    .expect("age the retry");
+}
+
 pub async fn grant_state(pool: &PgPool, grant_id: Uuid) -> (String, Option<String>) {
     sqlx::query_as("SELECT state, revoke_reason FROM delegated_grants WHERE id = $1")
         .bind(grant_id)
@@ -788,6 +799,114 @@ async fn concurrent_refreshes_of_one_token_end_the_grant() {
         ("Revoked".to_owned(), Some("refresh_reuse".to_owned())),
         "clients must serialize refreshes"
     );
+    cleanup(&pool, &schema).await;
+}
+
+/// `policy()` admitting refresh retries for five minutes.
+fn retrying_policy() -> DelegationConfig {
+    DelegationConfig { refresh_retry_grace_seconds: 300, ..policy() }
+}
+
+async fn retry(pool: &PgPool, client_id: Uuid, token: &str) -> Refresh {
+    refresh_grant(pool, scope(0), &retrying_policy(), refresh_request(client_id, token))
+        .await
+        .expect("refresh")
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_lost_refresh_response_is_retried_until_the_new_pair_is_used() {
+    let (pool, schema) = seeded_database("dlg_retry").await;
+    let session = issue(&pool).await;
+    let client_id = client(&pool).await;
+    let grant = mint_grant(&pool, &session.token, client_id).await;
+    let t0 = grant.refresh_token.expose();
+    // The first pair is lost on the way back; the retry, inside the minimum
+    // interval of that refresh, gets another. A second retry is held to the
+    // interval since the first, changes nothing, and passes once it is over.
+    let lost = refreshed(retry(&pool, client_id, &t0).await);
+    let second = refreshed(retry(&pool, client_id, &t0).await);
+    assert_matches!(retry(&pool, client_id, &t0).await, Refresh::TooSoon(wait) if wait <= Duration::from_secs(60));
+    assert_eq!(grant_state(&pool, grant.grant_id).await.0, "Granted");
+    age_retry(&pool, grant.grant_id).await;
+    let kept = refreshed(retry(&pool, client_id, &t0).await);
+    assert!(!live(&pool, scope(0), &lost.access_token.expose()).await);
+    assert!(!live(&pool, scope(0), &second.access_token.expose()).await);
+    let retries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE event_type = 'DelegationRefresh'
+         AND meta->>'retry' = 'true'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("retry events");
+    assert_eq!(retries, 2);
+    // Using the new access token closes the window: the spent token is reuse.
+    assert!(live(&pool, scope(0), &kept.access_token.expose()).await);
+    assert_matches!(retry(&pool, client_id, &t0).await, Refresh::InvalidGrant);
+    assert_eq!(
+        grant_state(&pool, grant.grant_id).await,
+        ("Revoked".to_owned(), Some("refresh_reuse".to_owned()))
+    );
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_pair_a_retry_replaced_is_reuse() {
+    let (pool, schema) = seeded_database("dlg_retry_replaced").await;
+    let session = issue(&pool).await;
+    let client_id = client(&pool).await;
+    let grant = mint_grant(&pool, &session.token, client_id).await;
+    let t0 = grant.refresh_token.expose();
+    let replaced = refreshed(retry(&pool, client_id, &t0).await);
+    let _retried = refreshed(retry(&pool, client_id, &t0).await);
+    // Two holders of one chain: whoever got the replaced pair ends the grant.
+    age_unspent(&pool, grant.grant_id).await;
+    assert_matches!(
+        retry(&pool, client_id, &replaced.refresh_token.expose()).await,
+        Refresh::InvalidGrant
+    );
+    assert_eq!(
+        grant_state(&pool, grant.grant_id).await,
+        ("Revoked".to_owned(), Some("refresh_reuse".to_owned()))
+    );
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_retry_needs_its_successor_unspent_and_the_grace_unexpired() {
+    let (pool, schema) = seeded_database("dlg_retry_bounds").await;
+    let session = issue(&pool).await;
+    let client_id = client(&pool).await;
+    // The successor refresh token was spent: the ancestor is reuse.
+    let grant = mint_grant(&pool, &session.token, client_id).await;
+    let t0 = grant.refresh_token.expose();
+    let t1 = refreshed(retry(&pool, client_id, &t0).await);
+    age_unspent(&pool, grant.grant_id).await;
+    let _t2 = refreshed(retry(&pool, client_id, &t1.refresh_token.expose()).await);
+    assert_matches!(retry(&pool, client_id, &t0).await, Refresh::InvalidGrant);
+    assert_eq!(grant_state(&pool, grant.grant_id).await.1.as_deref(), Some("refresh_reuse"));
+    // The spend is older than the grace: reuse.
+    let grant = mint_grant(&pool, &session.token, client_id).await;
+    let t0 = grant.refresh_token.expose();
+    let _t1 = refreshed(retry(&pool, client_id, &t0).await);
+    sqlx::query(
+        "UPDATE delegated_refresh_tokens SET spent_at = spent_at - interval '301 seconds'
+         WHERE grant_id = $1 AND spent_at IS NOT NULL",
+    )
+    .bind(grant.grant_id)
+    .execute(&pool)
+    .await
+    .expect("age the spend");
+    assert_matches!(retry(&pool, client_id, &t0).await, Refresh::InvalidGrant);
+    assert_eq!(grant_state(&pool, grant.grant_id).await.1.as_deref(), Some("refresh_reuse"));
+    // Off (the default): the first retry is reuse.
+    let grant = mint_grant(&pool, &session.token, client_id).await;
+    let t0 = grant.refresh_token.expose();
+    let _t1 = refreshed(refresh(&pool, refresh_request(client_id, &t0)).await);
+    assert_matches!(refresh(&pool, refresh_request(client_id, &t0)).await, Refresh::InvalidGrant);
+    assert_eq!(grant_state(&pool, grant.grant_id).await.1.as_deref(), Some("refresh_reuse"));
     cleanup(&pool, &schema).await;
 }
 

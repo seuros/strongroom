@@ -692,7 +692,7 @@ FROM exchange_delegation_code($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
 const REFRESH_SQL: &str = "\
 SELECT outcome, grant_id, user_id, client_id, resource, scope, access_expires_at,
        refresh_expires_at, retry_after
-FROM refresh_delegated_grant($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
+FROM refresh_delegated_grant($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)";
 
 /// Best effort, after the request committed: a skipped bump is harmless.
 const BUMP_SQL: &str = "\
@@ -854,7 +854,8 @@ pub enum Refresh {
     Issued(IssuedGrant),
     /// Unknown (or deleted from the history), foreign, another client's,
     /// lapsed, revoked or denied. A spent token of a live grant also ended
-    /// the grant: clients must serialize refreshes.
+    /// the grant (clients must serialize refreshes), unless it was a retry
+    /// within `refresh_retry_grace_seconds`, which answers [`Refresh::Issued`].
     InvalidGrant,
     /// Another or several resources: nothing changed.
     InvalidTarget,
@@ -902,6 +903,7 @@ pub async fn refresh_grant(
             .bind(policy.access_ttl_secs())
             .bind(policy.refresh_ttl_secs())
             .bind(policy.min_refresh_interval_secs())
+            .bind(policy.refresh_retry_grace_secs())
             .fetch_one(&mut *tx)
             .await
             .map_err(db)?,
@@ -1034,6 +1036,37 @@ pub async fn revoke_token(
         .bind(client_id)
         .bind(&digest[..])
         .bind(refresh)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(revoked)
+}
+
+const REVOKE_GRANT_SQL: &str = "SELECT revoke_member_grant($1, $2, $3, $4)";
+
+/// The member ends one grant of theirs: "sign out this device". Other grants
+/// of the same client, and its pending codes, are left alone.
+///
+/// `true` only when a live grant ended. An unknown grant, another member's,
+/// another namespace's and a grant already over are all `false` and write
+/// nothing, so a retry is harmless.
+///
+/// # Errors
+///
+/// [`DelegationError::Busy`] or [`DelegationError::Core`] on query failure.
+pub async fn revoke_grant(
+    pool: &PgPool,
+    scope: SessionScope,
+    user_id: Uuid,
+    grant_id: Uuid,
+) -> Result<bool, DelegationError> {
+    let mut tx = begin(pool).await?;
+    let revoked: bool = sqlx::query_scalar(REVOKE_GRANT_SQL)
+        .bind(scope.org_id)
+        .bind(scope.app_id)
+        .bind(user_id)
+        .bind(grant_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(db)?;

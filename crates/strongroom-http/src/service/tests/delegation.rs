@@ -51,6 +51,7 @@ async fn delegation_routes_exist_only_where_delegation_is_configured() {
         (Method::POST, "/introspections"),
         (Method::GET, "/grants?user_id=00000000-0000-7000-8000-000000000003"),
         (Method::POST, "/revocations"),
+        (Method::POST, "/grants/revocations"),
         (Method::POST, "/token-revocations"),
         (Method::POST, "/personal-tokens"),
         (Method::GET, "/personal-tokens?user_id=00000000-0000-7000-8000-000000000003"),
@@ -595,6 +596,81 @@ async fn postgres_personal_tokens_through_the_rpc() {
     drop_schema(pool, &config).await;
 }
 
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_native_app_redirects_register_match_and_carry_a_code() {
+    const NATIVE: &str = "com.example.app:/callback";
+    const LOCALHOST: &str = "http://localhost/callback";
+    let mut config = delegating("");
+    let pool = prepared(&mut config).await;
+    let Apps { public, service } = apps(&pool, &config);
+    // An authority after a private-use scheme is refused at registration.
+    let refused = send(
+        &service,
+        post("/clients", &json!({"name": "App", "redirect_uris": ["com.example.app://callback"]})),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    let registered = answered(
+        &service,
+        post("/clients", &json!({"name": "App", "redirect_uris": [NATIVE, LOCALHOST]})),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(registered["redirect_uris"], json!([NATIVE, LOCALHOST]));
+    let client_id = registered["client_id"].as_str().expect("client id").to_owned();
+    let check = |redirect_uri: &str| {
+        post(
+            "/authorizations/check",
+            &json!({
+                "client_id": client_id, "response_type": "code", "redirect_uri": redirect_uri,
+                "resource": RESOURCE, "code_challenge": CHALLENGE,
+                "code_challenge_method": "S256", "scope": "read",
+            }),
+        )
+    };
+    // The private-use URI exactly; the port-less `localhost` on any port,
+    // answered as the concrete URI.
+    for concrete in [NATIVE, "http://localhost:53682/callback", LOCALHOST] {
+        let approved = answered(&service, check(concrete), StatusCode::OK).await;
+        assert_eq!(approved["redirect_uri"], concrete);
+    }
+    for unmatched in [
+        "com.example.app:/callback/",
+        "com.example.app://callback",
+        "http://127.0.0.1:53682/callback",
+        "http://localhost:53682/other",
+    ] {
+        let refused = send(&service, check(unmatched)).await;
+        assert_eq!(
+            body(&refused),
+            json!({"error": "invalid_request", "reason": "redirect_mismatch"}),
+            "{unmatched}"
+        );
+    }
+    // A code for the concrete loopback URI, exchanged under that same URI.
+    let session = session_token(&public).await;
+    let concrete = "http://localhost:53682/callback";
+    let issued = answered(
+        &service,
+        post(
+            "/codes",
+            &json!({
+                "session_token": session, "client_id": client_id, "redirect_uri": concrete,
+                "resource": RESOURCE, "code_challenge": CHALLENGE, "approved_scope": "read",
+            }),
+        ),
+        StatusCode::CREATED,
+    )
+    .await;
+    let exchange = json!({"client_id": client_id, "code": issued["code"],
+                          "code_verifier": VERIFIER, "redirect_uri": concrete});
+    let grant = answered(&service, post("/exchanges", &exchange), StatusCode::OK).await;
+    assert_eq!(grant["scope"], "read");
+
+    drop_schema(pool, &config).await;
+}
+
 /// A registered client and a fresh grant of the seeded member to it.
 async fn connected(
     public: &impl rama::Service<Request, Output = Response, Error = Infallible>,
@@ -617,6 +693,45 @@ async fn connected(
         json!({"client_id": client_id, "code": issued["code"], "code_verifier": VERIFIER});
     let grant = answered(service, post("/exchanges", &exchange), StatusCode::OK).await;
     (client_id, grant)
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_a_member_ends_one_grant_and_keeps_the_others() {
+    let config = &mut delegating("");
+    let pool = prepared(config).await;
+    let Apps { public, service } = apps(&pool, config);
+    let member = "00000000-0000-7000-8000-000000000003";
+    let (_, first) = connected(&public, &service).await;
+    let (_, second) = connected(&public, &service).await;
+    let active = |grant: &serde_json::Value| {
+        post(
+            "/introspections",
+            &json!({"access_token": grant["access_token"], "resource": RESOURCE}),
+        )
+    };
+    let revoke = json!({"user_id": member, "grant_id": first["grant_id"]});
+    let done = answered(&service, post("/grants/revocations", &revoke), StatusCode::OK).await;
+    assert_eq!(done, json!({"revoked": true}));
+    // A retry, another member's grant and an unknown one end nothing.
+    let again = answered(&service, post("/grants/revocations", &revoke), StatusCode::OK).await;
+    assert_eq!(again, json!({"revoked": false}));
+    let foreign = json!({"user_id": Uuid::max(), "grant_id": second["grant_id"]});
+    let foreign = answered(&service, post("/grants/revocations", &foreign), StatusCode::OK).await;
+    assert_eq!(foreign, json!({"revoked": false}));
+    let unknown = json!({"user_id": member, "grant_id": Uuid::nil()});
+    let unknown = answered(&service, post("/grants/revocations", &unknown), StatusCode::OK).await;
+    assert_eq!(unknown, json!({"revoked": false}));
+    let gone = answered(&service, active(&first), StatusCode::OK).await;
+    assert_eq!(gone, json!({"active": false}));
+    let kept = answered(&service, active(&second), StatusCode::OK).await;
+    assert_eq!(kept["active"], true);
+    let malformed = send(&service, post("/grants/revocations", &json!({"user_id": member}))).await;
+    assert_eq!(
+        (malformed.status, body(&malformed)),
+        (StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}))
+    );
+    drop_schema(pool, config).await;
 }
 
 #[tokio::test]

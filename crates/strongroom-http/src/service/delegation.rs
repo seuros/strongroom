@@ -26,7 +26,7 @@ use strongroom_core::auth::delegation::{
     ExchangeRequest, GrantSummary, Introspection, IssuedGrant, ListCursor, ListLimit, Refresh,
     RefreshRequest, Registration, admit_metadata_client, check_authorization, client, disconnect,
     exchange_code, introspect, issue_code, list_grants, metadata_client, refresh_grant,
-    register_client, revoke_token,
+    register_client, revoke_grant, revoke_token,
 };
 use strongroom_core::auth::personal_token::{
     PersonalTokenExtension, PersonalTokenIssue, PersonalTokenRequest, PersonalTokenRevocation,
@@ -86,6 +86,7 @@ pub(super) enum Route {
     Introspect,
     ListGrants,
     Disconnect,
+    RevokeGrant,
     RevokeToken,
     CreatePersonalToken,
     ListPersonalTokens,
@@ -96,7 +97,7 @@ pub(super) enum Route {
 
 impl Route {
     /// `(method is GET, path suffix, route)` for every route.
-    pub(super) const ALL: [(bool, &'static str, Self); 15] = [
+    pub(super) const ALL: [(bool, &'static str, Self); 16] = [
         (false, "/clients", Self::RegisterClient),
         (true, "/clients/{client_id}", Self::GetClient),
         (false, "/authorizations/check", Self::CheckAuthorization),
@@ -106,6 +107,7 @@ impl Route {
         (false, "/introspections", Self::Introspect),
         (true, "/grants", Self::ListGrants),
         (false, "/revocations", Self::Disconnect),
+        (false, "/grants/revocations", Self::RevokeGrant),
         (false, "/token-revocations", Self::RevokeToken),
         (false, "/personal-tokens", Self::CreatePersonalToken),
         (true, "/personal-tokens", Self::ListPersonalTokens),
@@ -125,6 +127,7 @@ impl Route {
             Self::Introspect => "delegation_introspection",
             Self::ListGrants => "delegation_grants",
             Self::Disconnect => "delegation_disconnect",
+            Self::RevokeGrant => "delegation_grant_revocation",
             Self::RevokeToken => "delegation_token_revocation",
             Self::CreatePersonalToken => "personal_token_creation",
             Self::ListPersonalTokens => "personal_tokens",
@@ -206,7 +209,9 @@ async fn answer(
         Route::IssueCode | Route::Exchange | Route::Refresh | Route::RevokeToken => {
             tokens(ctx, route, req).await
         }
-        Route::Introspect | Route::ListGrants | Route::Disconnect => members(ctx, route, req).await,
+        Route::Introspect | Route::ListGrants | Route::Disconnect | Route::RevokeGrant => {
+            members(ctx, route, req).await
+        }
         Route::CreatePersonalToken
         | Route::ListPersonalTokens
         | Route::RenewPersonalToken
@@ -467,6 +472,12 @@ async fn members(ctx: Context<'_>, route: Route, req: Request) -> Result<Respons
                 }
                 Disconnection::Conflict => Err(ApiError::Conflict("operation_conflict")),
             }
+        }
+        Route::RevokeGrant => {
+            let body: GrantRevocationBody = parsed_as(req, INVALID_REQUEST).await?;
+            let revoked =
+                db.run(|pool| revoke_grant(pool, scope, body.user_id, body.grant_id)).await?;
+            Ok(json(StatusCode::OK, TokenRevoked { revoked }, None))
         }
         _ => Err(NOT_FOUND),
     }
@@ -758,6 +769,13 @@ struct IntrospectionBody {
     access_token: String,
     #[serde(default)]
     resource: Resources,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantRevocationBody {
+    user_id: Uuid,
+    grant_id: Uuid,
 }
 
 #[derive(Deserialize)]
