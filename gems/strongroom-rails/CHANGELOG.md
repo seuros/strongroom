@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.12.0...strongroom-rails-v0.13.0) (2026-12-14)
+
+
+### Features
+
+* **strongroom-rails:** response_mode, token and grant revocation, CORS, sessions, username change and account closure ([a7ec4ff](https://github.com/seuros/strongroom/commit/a7ec4ff87371ec61543008712657bf849d9abe4e))
+
 ## [0.12.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.11.0...strongroom-rails-v0.12.0) (2026-12-13)
 
 
