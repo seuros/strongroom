@@ -231,7 +231,7 @@ BEGIN
 END
 $$;
 
--- The unconditional five-argument form, kept for 0.3 daemons still draining.
+-- The unconditional five-argument form, until 027 drops it.
 CREATE OR REPLACE FUNCTION {{schema}}.replace_provisioned_password(
     p_org uuid, p_app uuid, p_source text, p_external text, p_hash text
 )

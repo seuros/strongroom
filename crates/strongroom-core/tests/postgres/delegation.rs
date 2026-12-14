@@ -1856,55 +1856,6 @@ async fn a_replay_racing_prune_is_a_no_op_or_a_revocation() {
 
 #[tokio::test]
 #[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
-async fn delegation_upgrade_from_012_keeps_sessions_resolving() {
-    let (pool, schema) = database("dlg_upgrade").await;
-    genuine_version(&pool, &schema, 12).await;
-    seed(&pool).await;
-    let (credential, identity) = seeded_binding(&pool).await;
-    let token = preexisting_bound_session(&pool, USER, identity, credential).await;
-    assert_eq!(
-        migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 12, to: migrations::LATEST_VERSION }
-    );
-    let digest = token.digest();
-    let digest = &digest.as_bytes()[..];
-    let context: (Uuid, Uuid) =
-        sqlx::query_as("SELECT session_id, user_id FROM session_context($1, 0)")
-            .bind(digest)
-            .fetch_one(&pool)
-            .await
-            .expect("session_context keeps its signature");
-    let binding: (Uuid, Uuid, Uuid, Uuid, Uuid) = sqlx::query_as(
-        "SELECT session_id, user_id, credential_id, identity_id, family_id
-         FROM delegation_session_binding($1, 0)",
-    )
-    .bind(digest)
-    .fetch_one(&pool)
-    .await
-    .expect("binding");
-    assert_eq!(
-        (binding.0, binding.1, binding.2, binding.3),
-        (context.0, USER, credential, identity)
-    );
-    // The new functions are not executable by PUBLIC; the replaced ones stay private.
-    for signature in [
-        "delegation_session_binding(bytea,bigint)",
-        "revoke_user_delegated_grants(uuid,uuid,text)",
-        "exchange_delegation_code(uuid,uuid,bytea,uuid,text,text,text[],text[],bigint,bytea,bytea,bigint,bigint)",
-        "suspend_account(uuid,uuid,uuid)",
-        "change_password(bytea,bytea,uuid,uuid,uuid,text,bigint,bigint,bigint)",
-        "replace_provisioned_password(uuid,uuid,text,text,text)",
-    ] {
-        assert!(!publicly_executable(&pool, signature).await, "{signature}");
-    }
-    // A delegation works on the upgraded schema with the pre-upgrade session.
-    let client_id = client(&pool).await;
-    mint_grant(&pool, &token, client_id).await;
-    cleanup(&pool, &schema).await;
-}
-
-#[tokio::test]
-#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
 async fn receipts_sharing_an_operation_id_are_pruned_by_their_whole_key() {
     let (pool, schema) = seeded_database("dlg_receipt_keys").await;
     grant_other_app(&pool).await;

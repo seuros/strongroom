@@ -96,7 +96,7 @@ async fn expired_sessions_cannot_rotate_even_in_an_older_transaction() {
     let digest = session.token.digest();
     let successor = SessionToken::generate().expect("successor").digest();
     let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM rotate_session($1, $2, 3600, 2592000, 0)")
+        sqlx::query_scalar("SELECT count(*) FROM rotate_session($1, $2, 3600, 2592000, 0, 0)")
             .bind(&digest.as_bytes()[..])
             .bind(&successor.as_bytes()[..])
             .fetch_one(&mut *tx)

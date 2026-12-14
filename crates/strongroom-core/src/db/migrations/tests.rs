@@ -198,10 +198,6 @@ fn registration_upgrade_is_scoped_keeps_strict_entry_points_and_one_feed_type_li
     ] {
         assert!(sql.contains(name), "{name}");
     }
-    // Draining 0.1 binaries keep their signatures, answering with no grace.
-    assert!(sql.contains("FROM another_project.session_context(p_token_digest, 0) ctx"));
-    assert!(sql.contains("p_max_lifetime_seconds, p_min_interval_seconds, 0) r"));
-    assert!(!sql.contains("DROP FUNCTION"), "every previous entry point stays callable");
     // A raw token is never stored: only its digest has a column.
     assert!(sql.contains("DROP COLUMN secret_hash"));
     assert!(sql.contains("tokens_token_digest_size CHECK (octet_length(token_digest) = 32)"));

@@ -707,16 +707,14 @@ export STRONGROOM_USERS_SERVICE_KEY="srk1_$(head -c 32 /dev/urandom | base64 | t
 - The SQL functions behind registration, cancellation, links, recovery,
   password change and account control are not executable by `PUBLIC`, like the
   import functions: a serving role that does not own the schema needs
-  `GRANT EXECUTE` on them. Migration 18 preserves existing recovery callers'
-  access by granting them `EXECUTE` on the new invoker helper. If you grant
-  recovery to a role later, also grant `EXECUTE` on
+  `GRANT EXECUTE` on them. A role granted recovery also needs `EXECUTE` on
   `recovery_password_decision(uuid, uuid, uuid, text)` and `SELECT` on
   `registration_bindings` for the passwordless receipt lookup.
-  Since schema version 13 that includes the [delegated-grant](#delegated-grants)
-  functions, and in particular `revoke_user_delegated_grants`, which
-  suspension, sign-out everywhere, recovery, password change and password
-  replacement now call: a serving role without it can no longer run those.
-  Such a role also needs `SELECT, INSERT, UPDATE, DELETE` on the new tables
+  That includes the [delegated-grant](#delegated-grants) functions, and in
+  particular `revoke_user_delegated_grants`, which suspension, sign-out
+  everywhere, recovery, password change and password replacement call: a
+  serving role without it cannot run those.
+  Such a role also needs `SELECT, INSERT, UPDATE, DELETE` on the tables
   `delegated_clients`, `delegated_codes`, `delegated_grants`,
   `delegated_refresh_tokens`, `delegated_disconnects` and
   `personal_access_tokens` (prune deletes from all six), for example:
@@ -833,9 +831,6 @@ and `login`; omitting it still selects email.
   as above. `identity_taken` is how the application learns a name is in use,
   and here it has to tell the person.
 
-Upgrading needs schema version 19 (`strongroom-admin migrate`), which
-replaces one function and touches no table.
-
 ### `POST /accounts/<name>/service/registrations/cancel`
 
 Body `{"external_id"}`. Withdraws a registration whose address was never
@@ -907,26 +902,8 @@ default) refuses its logins and stops its sessions from resolving; `N` admits
 it until `N` hours after the identity was created. Login, `/me` and rotation all
 apply it; a verified identity is unaffected, and the unscoped routes use `0`.
 
-> **Behaviour change in 0.2.** Before, an `Unverified` identity could log in and
-> keep its sessions indefinitely; only `Disabled` ones were refused. With the
-> default grace of `0` such identities are now refused until they are verified.
-> Imports never created them, but rows written by SQL may exist: verify them
-> (`UPDATE identities SET state = 'Verified' ...`) or set a grace before
-> upgrading. Also new: `register = true`, recorded policy only in 0.1, now
-> serves registration and needs `service_key_env` and `server.service_listen`;
-> a 0.1 configuration that sets it without them is refused. Schema version 10
-> keeps the 0.1 session entry points (with no grace) so draining 0.1 daemons
-> keep answering; start 0.2 daemons after migrating.
-
-### Migrating to schema version 10
-
-Migration 010 adds three columns to `events`, builds the feed's partial index
-and adds a trigger, all in the migration's one transaction. Building the index
-scans the whole table (about `events_days` of login and rotation events) and
-blocks inserts into it until the migration commits, so logins wait (or time
-out with `503`) for that long. The migration waits at most 3 seconds for each
-table lock and otherwise fails, rolled back, rather than queue every login
-behind it: run it at a quiet time and retry if it reports `lock_not_available`.
+`register = true` serves registration and needs `service_key_env` and
+`server.service_listen`; a configuration that sets it without them is refused.
 
 ### `GET /accounts/<name>/service/events?after=<cursor>&limit=<1..500>`
 
@@ -963,12 +940,6 @@ feed without a schema change.
 - A cursor naming a transaction this database has not reached answers
   `409 {"error": "cursor_ahead"}`: the database was restored, failed over to a
   server that never saw it, or copied. Drop the cursor and read from the start.
-- The feed starts with schema version 10: earlier audit events are not in it.
-
-Migration 011 rebuilds the feed's index, `events_feed_idx`, while it holds an
-exclusive lock on `events`: logins and every other event writer wait (or time
-out with `503`) until it commits. Run it at a quiet time, and retry it if it
-reports `lock_not_available`.
 
 With `notify_events = true`, each feed event of the namespace also sends
 `NOTIFY strongroom_events` with the app ID as its payload, from the writing
@@ -1022,10 +993,6 @@ so an unverified identity gets `409 identity_unverified` instead of a link.
 Cancel that registration (`registrations/cancel`) and let the owner register
 afresh; do not mail a verification link in its place, which would let the
 owner verify the registrant's principal and then recover it.
-
-> **Behaviour change in 0.4.** Before, an unverified identity got a link, and
-> completing it verified the identity. Links issued that way before schema
-> version 12 now answer `invalid_token` (`invalid`).
 
 `404` tells the caller whether an address has an account. It is meant for the
 application's server: **answer your own users the same way either way** ("if

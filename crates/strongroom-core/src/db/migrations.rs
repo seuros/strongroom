@@ -1,7 +1,7 @@
 //! Transactional schema bootstrap and ordered upgrades.
 //!
-//! A transaction-scoped advisory lock serializes concurrent daemon starts. Legacy
-//! schemas are adopted at version 1 only after their baseline objects are checked.
+//! A transaction-scoped advisory lock serializes concurrent daemon starts. A
+//! schema that exists without the migration ledger is refused, never adopted.
 
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
 
@@ -40,7 +40,9 @@ const ACCOUNT_CLOSURE_SQL: &str = include_str!("../../migrations/023_account_clo
 const USERNAME_CHANGE_SQL: &str = include_str!("../../migrations/024_username_change.sql");
 const REFRESH_RETRY_SQL: &str = include_str!("../../migrations/025_refresh_retry.sql");
 const GRANT_REVOCATION_SQL: &str = include_str!("../../migrations/026_grant_revocation.sql");
-const UPGRADES: [(i64, &str); 25] = [
+const RETIRED_ENTRY_POINTS_SQL: &str =
+    include_str!("../../migrations/027_retired_entry_points.sql");
+const UPGRADES: [(i64, &str); 26] = [
     (2, SESSION_ACCESS_SQL),
     (3, PASSWORD_CREDENTIALS_SQL),
     (4, SESSION_SECRETS_SQL),
@@ -66,6 +68,7 @@ const UPGRADES: [(i64, &str); 25] = [
     (24, USERNAME_CHANGE_SQL),
     (25, REFRESH_RETRY_SQL),
     (26, GRANT_REVOCATION_SQL),
+    (27, RETIRED_ENTRY_POINTS_SQL),
 ];
 const SCHEMA_PLACEHOLDER: &str = "{{schema}}";
 /// Longest wait for one table lock once the migration holds its advisory lock.
@@ -79,16 +82,6 @@ pub const TABLE_LOCK_TIMEOUT: &str = "3s";
 pub const LATEST_VERSION: i64 = UPGRADES[UPGRADES.len() - 1].0;
 const SCHEMA_EXISTS_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)";
-
-/// This is a structural baseline check, not permission to adopt an arbitrary schema.
-const BASELINE_EXISTS_SQL: &str = "\
-SELECT
-    (SELECT bool_and(to_regclass(format('%I.%I', $1::text, name)) IS NOT NULL)
-     FROM unnest(ARRAY['orgs', 'users', 'accounts', 'apps', 'app_grants', 'identities',
-                       'credentials', 'sessions', 'tokens', 'events']) AS name)
-    AND to_regprocedure(format('%I.login_context(uuid,uuid,text,text)', $1::text)) IS NOT NULL
-    AND to_regprocedure(format('%I.session_context(uuid)', $1::text)) IS NOT NULL
-    AND to_regprocedure(format('%I.rotate_session(uuid,bigint)', $1::text)) IS NOT NULL";
 
 /// What [`run`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,8 +104,8 @@ pub fn render_schema(schema: &SchemaName) -> String {
 ///
 /// # Errors
 ///
-/// Returns [`sqlx::Error`] on SQL failure, an unrecognized legacy schema, or an
-/// invalid/unsupported version history. No changes are committed on failure.
+/// Returns [`sqlx::Error`] on SQL failure, an existing schema without the
+/// ledger, or an invalid/unsupported version history. No changes are committed on failure.
 pub async fn run(pool: &PgPool, schema: &SchemaName) -> Result<MigrationOutcome, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -124,22 +117,19 @@ pub async fn run(pool: &PgPool, schema: &SchemaName) -> Result<MigrationOutcome,
     execute(&mut tx, format!("SET LOCAL lock_timeout = '{TABLE_LOCK_TIMEOUT}'")).await?;
     let exists: bool =
         sqlx::query_scalar(SCHEMA_EXISTS_SQL).bind(schema.as_str()).fetch_one(&mut *tx).await?;
-    if !exists {
-        execute(&mut tx, render_schema(schema)).await?;
-    }
     let ledger = format!("{schema}._strongroom_migrations");
-    let tracked: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-        .bind(&ledger)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !tracked {
-        let baseline: bool = sqlx::query_scalar(BASELINE_EXISTS_SQL)
-            .bind(schema.as_str())
+    if exists {
+        let tracked: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(&ledger)
             .fetch_one(&mut *tx)
             .await?;
-        if !baseline {
-            return Err(sqlx::Error::Protocol("unrecognized Strongroom baseline schema".into()));
+        if !tracked {
+            return Err(sqlx::Error::Protocol(
+                "schema exists without the Strongroom ledger".into(),
+            ));
         }
+    } else {
+        execute(&mut tx, render_schema(schema)).await?;
         execute(
             &mut tx,
             format!(

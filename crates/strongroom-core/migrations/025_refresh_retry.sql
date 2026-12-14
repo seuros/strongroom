@@ -238,25 +238,9 @@ BEGIN
 END
 $$;
 
--- Draining binaries keep calling the 13-argument form: retries off.
-CREATE OR REPLACE FUNCTION {{schema}}.refresh_delegated_grant(
-    p_org uuid, p_app uuid, p_refresh_digest bytea, p_client uuid, p_scope text,
-    p_requested_resources text[], p_resources text[], p_grace bigint, p_access_digest bytea,
-    p_successor_digest bytea, p_access_ttl_seconds bigint, p_refresh_ttl_seconds bigint,
-    p_min_interval_seconds bigint
-)
-RETURNS TABLE (
-    outcome text, grant_id uuid, user_id uuid, client_id uuid, resource text, scope text,
-    access_expires_at timestamptz, refresh_expires_at timestamptz,
-    retry_after double precision
-)
-LANGUAGE SQL VOLATILE
-AS $$
-SELECT * FROM {{schema}}.refresh_delegated_grant(
-    p_org, p_app, p_refresh_digest, p_client, p_scope, p_requested_resources, p_resources,
-    p_grace, p_access_digest, p_successor_digest, p_access_ttl_seconds, p_refresh_ttl_seconds,
-    p_min_interval_seconds, 0)
-$$;
+-- 013's form, replaced by the one above.
+DROP FUNCTION {{schema}}.refresh_delegated_grant(
+    uuid, uuid, bytea, uuid, text, text[], text[], bigint, bytea, bytea, bigint, bigint, bigint);
 
 -- 013's introspection, also stamping the first use of the access token: the
 -- end of its pair's retry window. The stamp names the digest it saw, so a

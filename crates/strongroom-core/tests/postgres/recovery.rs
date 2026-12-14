@@ -375,33 +375,6 @@ async fn event_types(pool: &PgPool) -> Vec<String> {
 
 #[tokio::test]
 #[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
-async fn a_link_issued_for_an_unverified_identity_before_version_twelve_is_refused() {
-    let (pool, schema) = database("recoverlegacy").await;
-    genuine_version(&pool, &schema, 11).await;
-    seed(&pool).await;
-    let receipt = registered(&pool, NEW_USER).await;
-    // Version 11 still issued links for unverified identities.
-    let recovery = link(&pool, ADDRESS).await;
-    assert_eq!(
-        migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 11, to: migrations::LATEST_VERSION }
-    );
-    assert_eq!(recover(&pool, &recovery, NEW_PASSWORD).await.expect("recover"), Recover::Invalid);
-    let (state, credentials): (String, i64) = sqlx::query_as(
-        "SELECT i.state, (SELECT count(*) FROM credentials c WHERE c.user_id = i.user_id)
-         FROM identities i WHERE i.id = $1",
-    )
-    .bind(receipt.identity_id)
-    .fetch_one(&pool)
-    .await
-    .expect("identity");
-    assert_eq!((state.as_str(), credentials), ("Unverified", 1), "nothing changed");
-    assert_eq!(token_state(&pool, recovery.token_id).await, "Issued");
-    cleanup(&pool, &schema).await;
-}
-
-#[tokio::test]
-#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
 async fn recovery_links_are_refused_for_unusable_principals_and_refusals_change_nothing() {
     let (pool, schema) = seeded_database("recoverrefused").await;
     let ttl = RecoveryTtl::default();

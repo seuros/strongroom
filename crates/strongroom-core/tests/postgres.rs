@@ -11,7 +11,6 @@
 //! Each run creates, then drops, its own uniquely named schema.
 
 use std::assert_matches;
-use std::fmt::Write as _;
 
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
 use jiff::Timestamp;
@@ -55,8 +54,6 @@ fn rotated(outcome: Rotation) -> IssuedSession {
 mod account_control;
 #[path = "postgres/admin_factors.rs"]
 mod admin_factors;
-#[path = "postgres/credential_migrations.rs"]
-mod credential_migrations;
 #[path = "postgres/delegation.rs"]
 mod delegation;
 #[path = "postgres/events.rs"]
@@ -223,45 +220,6 @@ async fn cleanup(pool: &PgPool, schema: &SchemaName) {
     pool.close().await;
 }
 
-/// Upgrade files 002 onward, in order.
-const UPGRADE_SQL: [&str; 16] = [
-    include_str!("../migrations/002_session_access.sql"),
-    include_str!("../migrations/003_password_credentials.sql"),
-    include_str!("../migrations/004_session_secrets.sql"),
-    include_str!("../migrations/005_login_app_lock.sql"),
-    include_str!("../migrations/006_provisioning.sql"),
-    include_str!("../migrations/007_login_hardening.sql"),
-    include_str!("../migrations/008_session_binding.sql"),
-    include_str!("../migrations/009_password_replacement.sql"),
-    include_str!("../migrations/010_registration.sql"),
-    include_str!("../migrations/011_recovery.sql"),
-    include_str!("../migrations/012_account_control.sql"),
-    include_str!("../migrations/013_delegated_grants.sql"),
-    include_str!("../migrations/014_mfa.sql"),
-    include_str!("../migrations/015_oidc.sql"),
-    include_str!("../migrations/016_webauthn.sql"),
-    include_str!("../migrations/017_session_factor.sql"),
-];
-
-/// A genuine schema at `version`, built from the migration files themselves
-/// rather than through the migrator, with the ledger that version records.
-async fn genuine_version(pool: &PgPool, schema: &SchemaName, version: usize) {
-    let mut sql = migrations::render_schema(schema);
-    for migration in &UPGRADE_SQL[..version - 1] {
-        sql.push_str(&migration.replace("{{schema}}", schema.as_str()));
-    }
-    let ledger: Vec<String> = (1..=version).map(|version| format!("({version})")).collect();
-    write!(
-        sql,
-        "CREATE TABLE {schema}._strongroom_migrations (
-             version bigint PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
-         ); INSERT INTO {schema}._strongroom_migrations (version) VALUES {}",
-        ledger.join(",")
-    )
-    .expect("write ledger SQL");
-    sqlx::raw_sql(AssertSqlSafe(sql)).execute(pool).await.expect("genuine older schema");
-}
-
 /// Whether PUBLIC may execute the function with this signature.
 async fn publicly_executable(pool: &PgPool, signature: &str) -> bool {
     sqlx::query_scalar(
@@ -298,24 +256,6 @@ async fn issue(pool: &PgPool) -> LoginResult {
     )
     .await
     .expect("login")
-}
-
-/// Inserts an issued session directly, for schemas older than the login API,
-/// which needs the newest `login_snapshot`/`login_context` entry points.
-async fn preexisting_session(pool: &PgPool) -> SessionToken {
-    let token = SessionToken::generate().expect("session token");
-    sqlx::query(
-        "INSERT INTO sessions (user_id, org_id, app_id, state, token_digest, expires_at)
-         VALUES ($1, $2, $3, 'Issued', $4, clock_timestamp() + interval '1 hour')",
-    )
-    .bind(USER)
-    .bind(ORG)
-    .bind(APP)
-    .bind(&token.digest().as_bytes()[..])
-    .execute(pool)
-    .await
-    .expect("pre-upgrade session");
-    token
 }
 
 /// A session bound the way logins bind them since version 8, inserted directly

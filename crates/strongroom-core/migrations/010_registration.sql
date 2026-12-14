@@ -4,7 +4,7 @@
 -- Deploy with 0.2 binaries. session_context(bytea) and the five-argument
 -- rotate_session stay as strict wrappers (an unverified identity never
 -- authenticates through them) so 0.1 daemons still draining keep answering;
--- a later migration drops them.
+-- 027 drops them.
 
 -- Verification links live in `tokens`, which has existed since version 1 with
 -- no writer. Refuse to reshape rows that no Strongroom version created.

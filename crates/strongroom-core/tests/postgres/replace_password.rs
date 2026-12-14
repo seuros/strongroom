@@ -256,13 +256,15 @@ async fn replacement_and_login_serialize_on_the_user_in_either_order() {
         .fetch_one(&mut *replacement)
         .await
         .expect("replacement PID");
-    sqlx::query("SELECT * FROM replace_provisioned_password($1, $2, 'fixture', 'user-42', $3)")
-        .bind(ORG)
-        .bind(APP)
-        .bind(REPLACED)
-        .execute(&mut *replacement)
-        .await
-        .expect("held replacement");
+    sqlx::query(
+        "SELECT * FROM replace_provisioned_password($1, $2, 'fixture', 'user-42', $3, NULL)",
+    )
+    .bind(ORG)
+    .bind(APP)
+    .bind(REPLACED)
+    .execute(&mut *replacement)
+    .await
+    .expect("held replacement");
     let (login, ()) = tokio::join!(attempt(&pool, IMPORTED, OLD_PASSWORD), async {
         wait_for_login(&pool, blocker).await;
         replacement.commit().await.expect("commit replacement");
@@ -350,66 +352,6 @@ async fn a_failed_audit_rolls_back_the_whole_replacement() {
         assert_eq!(snapshot(&pool).await, before);
     }
     attempt(&pool, IMPORTED, OLD_PASSWORD).await.expect("the old password still holds");
-    cleanup(&pool, &schema).await;
-}
-
-#[tokio::test]
-#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
-async fn version_nine_upgrade_is_atomic_keeps_sessions_and_revokes_public_execution() {
-    let (pool, schema) = database("replaceupgrade").await;
-    genuine_version(&pool, &schema, 8).await;
-    seed(&pool).await;
-    let receipt = import(&pool, IMPORT, true).await;
-    // Today's login statements need the latest version; bind a session as 0.1 did.
-    let token = preexisting_bound_session(
-        &pool,
-        receipt.user_id,
-        receipt.identity_id,
-        receipt.credential_id,
-    )
-    .await;
-    sqlx::raw_sql(AssertSqlSafe(format!(
-        "CREATE FUNCTION {schema}.fail_v9() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN RAISE EXCEPTION 'injected ledger failure'; END $$;
-         CREATE TRIGGER fail_v9 BEFORE INSERT ON {schema}._strongroom_migrations
-         FOR EACH ROW WHEN (NEW.version = 9) EXECUTE FUNCTION {schema}.fail_v9()"
-    )))
-    .execute(&pool)
-    .await
-    .expect("injected failure");
-    assert!(migrations::run(&pool, &schema).await.is_err());
-    let (version, absent): (i64, bool) = sqlx::query_as(
-        "SELECT (SELECT max(version) FROM _strongroom_migrations),
-                to_regprocedure('replace_provisioned_password(uuid,uuid,text,text,text)') IS NULL",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("rolled back upgrade");
-    assert_eq!((version, absent), (8, true));
-    sqlx::raw_sql(AssertSqlSafe(format!(
-        "DROP TRIGGER fail_v9 ON {schema}._strongroom_migrations; DROP FUNCTION {schema}.fail_v9()"
-    )))
-    .execute(&pool)
-    .await
-    .expect("remove injection");
-    assert_eq!(
-        migrations::run(&pool, &schema).await.expect("upgrade"),
-        MigrationOutcome::Upgraded { from: 8, to: migrations::LATEST_VERSION }
-    );
-    assert_eq!(
-        migrations::run(&pool, &schema).await.expect("repeat"),
-        MigrationOutcome::AlreadyPresent
-    );
-    load_session(&pool, &token).await.expect("009 and 010 leave verified sessions alone");
-    assert!(
-        !publicly_executable(&pool, "replace_provisioned_password(uuid,uuid,text,text,text)").await
-    );
-    assert_matches!(
-        replace(&pool, REPLACEMENT, true).await,
-        Ok(ReplacementOutcome::Replaced { revoked_credential_id, .. })
-            if revoked_credential_id == receipt.credential_id
-    );
-    denied(&pool, &token).await;
     cleanup(&pool, &schema).await;
 }
 
