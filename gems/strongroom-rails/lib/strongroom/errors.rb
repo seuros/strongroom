@@ -44,6 +44,12 @@ module Strongroom
   # A suspension or reinstatement of an account that is disabled, which is final.
   class AccountDisabled < Conflict; end
 
+  # A username change for an account that is not active (suspended or closed).
+  class AccountInactive < Conflict; end
+
+  # A username change for a member who has no username (an email-only member).
+  class NoUsername < Conflict; end
+
   # An imported password replacement for an account without an active password.
   class NoActiveCredential < Conflict; end
 

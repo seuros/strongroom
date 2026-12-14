@@ -15,6 +15,22 @@ module Strongroom
   # sessions a suspension ended (0 for a reinstatement or a repeat).
   AccountChange = Data.define(:state, :changed, :revoked_sessions)
 
+  # What a username change did: the identity that carries the name (the same
+  # before and after) and whether it `changed` (false when it was the
+  # member's name already).
+  UsernameChange = Data.define(:identity_id, :changed)
+
+  # What closing an account did: whether this call `changed` it (false when it
+  # was closed already) and how many live sessions ended.
+  AccountClosure = Data.define(:changed, :revoked_sessions)
+
+  # One live session of a member: a sign-in, as its current row describes it.
+  # `session_id` is the current row (what `session` names for the one that
+  # presents it), `family_id` the sign-in, constant across rotations and what
+  # `revoke_session` takes. `rotated_at` is nil until the first rotation;
+  # `amr` is how it authenticated ("pwd", then "otp" or "recovery").
+  LiveSession = Data.define(:session_id, :family_id, :signed_in_at, :rotated_at, :expires_at, :amr)
+
   # An import's receipt. `created` is false for an exact replay, which changed
   # nothing.
   Import = Data.define(:user_id, :identity_id, :credential_id, :created)

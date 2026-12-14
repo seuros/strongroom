@@ -92,7 +92,8 @@ module Strongroom
       end
 
       # `POST /refreshes`. `RefreshTooSoon` inside the grant's minimum
-      # interval. Never retry one whose answer was lost: a spent refresh token
+      # interval. Never retry one whose answer was lost, unless the namespace
+      # sets `refresh_retry_grace_seconds`: without it a spent refresh token
       # presented again ends the grant.
       def refresh(client_id:, refresh_token:, scope: nil, resource: [])
         fields = {client_id: client_id, refresh_token: refresh_token}
@@ -136,6 +137,28 @@ module Strongroom
         raise InvalidRequest, "operation_id must be a UUIDv7" unless operation_id.is_a?(String) && operation_id.match?(UUID_V7)
         body = {operation_id: operation_id, user_id: user_id, client_id: client_id}
         delegation_post("revocations", body, statuses: [200], schema: {"revoked_grants" => :count})[:revoked_grants]
+      end
+
+      # `POST /grants/revocations`: the member ends one grant of theirs ("sign
+      # out this device"), leaving the client's other grants and its pending
+      # codes. Whether a live grant ended: false for an unknown grant, another
+      # member's or one already over, so a retry is harmless.
+      def revoke_grant(user_id:, grant_id:)
+        unless canonical_uuid?(user_id) && canonical_uuid?(grant_id)
+          raise InvalidRequest, "user_id and grant_id must be canonical UUIDs"
+        end
+        delegation_post("grants/revocations", {user_id: user_id, grant_id: grant_id}, statuses: [200],
+          schema: {"revoked" => :boolean})[:revoked]
+      end
+
+      # `POST /token-revocations`: a client ends its own grant by presenting
+      # one of the grant's tokens, access or refresh (RFC 7009). Whether a live
+      # grant ended: false for an unknown token, another client's or a grant
+      # already over. Answer the client alike either way.
+      def revoke_token(client_id:, token:)
+        strings!(client_id: client_id, token: token)
+        delegation_post("token-revocations", {client_id: client_id, token: token}, statuses: [200],
+          schema: {"revoked" => :boolean})[:revoked]
       end
 
       # `POST /personal-tokens`: the secret is shown once.

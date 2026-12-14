@@ -90,6 +90,26 @@ module Strongroom
         client.revoke_sessions(user_id: user_id)
       end
 
+      # The user's live sessions in the namespace, newest sign-in first.
+      def sessions(user_id:)
+        client.sessions(user_id: user_id)
+      end
+
+      # Ends one sign-in, by the `family_id` `sessions` listed.
+      def revoke_session(user_id:, family_id:)
+        client.revoke_session(user_id: user_id, family_id: family_id)
+      end
+
+      # Gives the user another username; the old one stays reserved for them.
+      def change_username(user_id:, username:)
+        client.change_username(user_id: user_id, username: username)
+      end
+
+      # Closes the user's account, for good.
+      def close_account(user_id:)
+        client.close_account(user_id: user_id)
+      end
+
       def resolve(session)
         subject = client.subject(session)
         record = @resolver.call(subject)

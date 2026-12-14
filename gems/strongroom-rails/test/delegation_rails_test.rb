@@ -308,6 +308,44 @@ class DelegationRailsTest < Minitest::Test
     assert_equal requests, @service_transport.requests.size
   end
 
+  def test_one_grant_is_ended_for_the_sessions_member_only
+    assert_equal 200, login.status
+    @service_transport.push(response(data: {"revoked" => true}))
+    @browser.post("#{ORIGIN}/settings/apps/grants/revoke", {grant_id: CLIENT, user_id: MEMBER_B, authenticity_token: @csrf})
+    assert_equal({"revoked" => true}, json)
+    request = @service_transport.requests.last
+    assert_equal "/accounts/users/service/delegation/grants/revocations", request[:path]
+    assert_equal({"user_id" => fixture("session")["user_id"], "grant_id" => CLIENT}, JSON.parse(request[:body]),
+      "the session's member, never a user_id parameter")
+    requests = @service_transport.requests.size
+    @browser.post("#{ORIGIN}/settings/apps/grants/revoke", {grant_id: CLIENT, authenticity_token: "forged"})
+    assert_equal 422, last.status
+    assert_equal requests, @service_transport.requests.size
+  end
+
+  def test_the_revocation_endpoint_is_routed_form_only_and_answers_preflights
+    @service_transport.push(response(data: {"revoked" => true}))
+    form = {"CONTENT_TYPE" => "application/x-www-form-urlencoded"}
+    @browser.post("#{ORIGIN}/oauth/revoke", "client_id=#{CLIENT}&token=srf1_x", form)
+    assert_equal [200, "", "no-store", "*"], [last.status, last.body, last.headers["cache-control"],
+      last.headers["access-control-allow-origin"]]
+    assert_equal({"client_id" => CLIENT, "token" => "srf1_x"}, JSON.parse(@service_transport.requests.last[:body]))
+    @browser.post("#{ORIGIN}/oauth/revoke", JSON.generate(token: "srf1_x"), {"CONTENT_TYPE" => "application/json"})
+    assert_equal [400, "invalid_request"], [last.status, json["error"]]
+    ["/oauth/revoke", "/oauth/token", "/oauth/register", "/.well-known/oauth-authorization-server",
+     "/.well-known/oauth-protected-resource/mcp"].each do |path|
+      @browser.options("#{ORIGIN}#{path}", {}, {"HTTP_ORIGIN" => "https://client.example",
+        "HTTP_ACCESS_CONTROL_REQUEST_METHOD" => "POST"})
+      assert_equal [204, "*", "600"], [last.status, last.headers["access-control-allow-origin"],
+        last.headers["access-control-max-age"]], path
+    end
+    @browser.options("#{ORIGIN}/oauth/authorize")
+    assert_equal 404, last.status, "the authorization endpoint is never readable across origins"
+    @browser.get("#{ORIGIN}/.well-known/oauth-authorization-server")
+    assert_equal ["#{ORIGIN}/oauth/revoke", "*"], [json["revocation_endpoint"], last.headers["access-control-allow-origin"]]
+    assert_equal 1, @service_transport.requests.size
+  end
+
   def test_personal_tokens_are_managed_with_the_members_session
     assert_equal 200, login.status
     token = secret("srp1_")

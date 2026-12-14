@@ -131,7 +131,9 @@ class ConformanceTest < Minitest::Test
       else
         assert_kind_of D::Authorization::Redirect, decision, name
         to = expect.dig("redirect", "to")
-        prefix = "#{to}#{to.include?("?") ? "&" : "?"}"
+        prefix = if expect.dig("redirect", "mode") == "fragment" then "#{to}#"
+        else "#{to}#{to.include?("?") ? "&" : "?"}"
+        end
         assert decision.location.start_with?(prefix), "#{name}: redirect goes to #{to}"
         pairs = D::Form.pairs(decision.location.delete_prefix(prefix))
         assert_equal pairs.size, pairs.map(&:first).uniq.size, "#{name}: each parameter once"

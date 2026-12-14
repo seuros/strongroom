@@ -11,19 +11,21 @@ module Strongroom
     # `config.x.strongroom_delegation` (a `Strongroom::Delegation::Adapter`).
     module Rails
       # `strongroom_delegation` in `config/routes.rb`: discovery,
-      # `/oauth/register` and `/oauth/token` as Rack endpoints, and, given
-      # `controller:`, `GET /oauth/authorize` to its `new` and `POST
+      # `/oauth/register`, `/oauth/token` and `/oauth/revoke` as Rack
+      # endpoints, each also answering a browser's preflight (`OPTIONS`), and,
+      # given `controller:`, `GET /oauth/authorize` to its `new` and `POST
       # /oauth/authorize` to its `create`.
       module Routes
         def strongroom_delegation(controller: nil, adapter: nil)
-          get AUTHORIZATION_SERVER_METADATA_PATH, to: Endpoints::AuthorizationServerMetadata.new(adapter: adapter),
+          server = Endpoints::AuthorizationServerMetadata.new(adapter: adapter)
+          resource = Endpoints::ProtectedResourceMetadata.new(adapter: adapter)
+          match AUTHORIZATION_SERVER_METADATA_PATH, to: server, via: %i[get options], format: false, as: nil
+          match PROTECTED_RESOURCE_METADATA_PATH, to: resource, via: %i[get options], format: false, as: nil
+          match "#{PROTECTED_RESOURCE_METADATA_PATH}/*resource_path", to: resource, via: %i[get options],
             format: false, as: nil
-          get PROTECTED_RESOURCE_METADATA_PATH, to: Endpoints::ProtectedResourceMetadata.new(adapter: adapter),
-            format: false, as: nil
-          get "#{PROTECTED_RESOURCE_METADATA_PATH}/*resource_path",
-            to: Endpoints::ProtectedResourceMetadata.new(adapter: adapter), format: false, as: nil
-          post REGISTER_PATH, to: Endpoints::Register.new(adapter: adapter), as: nil
-          post TOKEN_PATH, to: Endpoints::Token.new(adapter: adapter), as: nil
+          match REGISTER_PATH, to: Endpoints::Register.new(adapter: adapter), via: %i[post options], as: nil
+          match TOKEN_PATH, to: Endpoints::Token.new(adapter: adapter), via: %i[post options], as: nil
+          match REVOKE_PATH, to: Endpoints::Revoke.new(adapter: adapter), via: %i[post options], as: nil
           return unless controller
           get AUTHORIZE_PATH, to: "#{controller}#new", as: nil
           post AUTHORIZE_PATH, to: "#{controller}#create", as: nil
@@ -221,6 +223,14 @@ module Strongroom
             raise if (attempts += 1) > RETRIES
             retry
           end
+        end
+
+        # Ends one grant of the member's ("sign out this device"), by the
+        # `grant_id` `strongroom_connected_apps` listed, leaving the client's
+        # other grants. Whether a live grant ended; a retry is harmless.
+        def strongroom_revoke_grant(grant_id:)
+          strongroom_delegation_mutation!
+          strongroom_delegation.client.revoke_grant(user_id: strongroom_delegation_member.user_id, grant_id: grant_id)
         end
 
         def strongroom_personal_tokens(limit: nil, cursor: nil)

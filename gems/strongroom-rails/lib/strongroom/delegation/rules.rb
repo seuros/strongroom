@@ -52,24 +52,34 @@ module Strongroom
 
     # Redirect URI registration and matching for public OAuth clients: `https`
     # with a host; `http` on the loopback IP literals `127.0.0.1` and `[::1]`
-    # (RFC 8252 §7.3); `http://localhost` (current MCP clients use it). No
-    # fragment, no userinfo, at most 512 bytes, visible ASCII only, and no query
-    # parameter named like one the authorization response carries, however it
-    # is percent-encoded. Matching is exact, except that a registered loopback
-    # IP literal matches the same URI on any port; `localhost` matches exactly.
+    # (RFC 8252 §7.3); `http://localhost` (current MCP clients use it); a native
+    # app's private-use scheme (RFC 8252 §7.1), a lower-case reverse domain name
+    # then `:/path`, never `://`. No fragment, no userinfo, at most 512 bytes,
+    # visible ASCII only, and no query parameter named like one the
+    # authorization response carries, however it is percent-encoded. Matching
+    # is exact, except that a registered loopback IP literal, or a `localhost`
+    # URI registered without a port, matches the same URI on any port.
     module RedirectURI
       MAX_BYTES = 512
       RESERVED = %w[code state iss error error_description error_uri].freeze
       LOOPBACK_LITERALS = %w[127.0.0.1 [::1]].freeze
       HOST = /\A[A-Za-z0-9\-._~!$&'()*+,;=]+\z/
+      SCHEME_LABEL = /\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/
 
       module_function
 
-      # :https, :loopback_ip or :localhost, or nil when it cannot be registered.
+      # :https, :loopback_ip, :localhost or :private_use, or nil when it cannot
+      # be registered.
       def kind(uri)
         return unless uri.is_a?(String) && (1..MAX_BYTES).cover?(uri.bytesize) && Delegation.visible_ascii?(uri)
         return if uri.include?("#")
-        raw = parts(uri) or return
+        raw = parts(uri)
+        unless raw
+          _, path = private_use(uri)
+          return unless path
+          return :private_use unless reserved?(uri.split("?", 2)[1])
+          return
+        end
         return if raw[:authority].include?("@") || raw[:host].empty?
         return unless raw[:port].nil? || valid_port?(raw[:port])
         return unless host?(raw[:host])
@@ -79,9 +89,10 @@ module Strongroom
         end
         return unless kind
         _, query = raw[:rest].split("?", 2)
-        reserved = Form.pairs(query).any? { |name, _| RESERVED.any? { name.casecmp?(it) } }
-        kind unless reserved
+        kind unless reserved?(query)
       end
+
+      def reserved?(query) = Form.pairs(query).any? { |name, _| RESERVED.any? { name.casecmp?(it) } }
 
       def valid?(uri) = !kind(uri).nil?
 
@@ -89,9 +100,31 @@ module Strongroom
       def matches?(registered, requested)
         requested_kind = kind(requested) or return false
         return true if registered == requested
-        return false unless requested_kind == :loopback_ip && kind(registered) == :loopback_ip
+        return false unless %i[loopback_ip localhost].include?(requested_kind) && kind(registered) == requested_kind
         left, right = parts(registered), parts(requested)
-        left[:host] == right[:host] && left[:rest] == right[:rest]
+        any_port = requested_kind == :loopback_ip || left[:port].nil?
+        any_port && left[:host] == right[:host] && left[:rest] == right[:rest]
+      end
+
+      # The scheme of a registrable private-use URI ("com.example.app:/cb"
+      # gives "com.example.app"), or nil.
+      def private_use_scheme(uri) = (private_use(uri)&.first if kind(uri) == :private_use)
+
+      # The domain a private-use scheme names, labels reversed
+      # ("com.example.app:/cb" gives "app.example.com"), to compare with the
+      # host of the client's own URI; nil for any other URI.
+      def private_use_domain(uri) = private_use_scheme(uri)&.split(".")&.reverse&.join(".")
+
+      # [scheme, whether `:/path` without an authority follows] when the
+      # scheme is a lower-case reverse domain name: at least two labels of
+      # `a-z`, `0-9` and `-`, none starting or ending with `-`, the first
+      # starting with a letter.
+      def private_use(uri)
+        scheme, separator, rest = uri.partition(":")
+        return if separator.empty? || scheme.bytesize > 253 || !scheme.match?(/\A[a-z]/)
+        labels = scheme.split(".", -1)
+        return unless labels.size >= 2 && labels.all? { it.match?(SCHEME_LABEL) }
+        [scheme, rest.start_with?("/") && !rest.start_with?("//")]
       end
 
       # The raw pieces of an `http(s)://authority/rest` string, unnormalized.

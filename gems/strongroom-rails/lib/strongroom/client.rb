@@ -492,6 +492,63 @@ module Strongroom
       object(response, {"revoked_sessions" => :count})["revoked_sessions"]
     end
 
+    # Gives `user_id` another username. Their sessions, grants and tokens go on
+    # working; the name left behind stays reserved for them and is refused to
+    # everyone else. Raises `InvalidRequest` (reason `invalid_username`),
+    # `NotFound`, `IdentityTaken`, `NoUsername` (an email-only member) or
+    # `AccountInactive`. Strongroom checks the service key, not the member's
+    # password: ask for it first when a rename should need one.
+    def change_username(user_id:, username:)
+      unless canonical_uuid?(user_id) && username.is_a?(String)
+        raise InvalidRequest, "user_id must be a canonical UUID and username a string"
+      end
+      response = service_request(:post, "usernames", body: JSON.generate(user_id: user_id, username: username),
+        statuses: [200])
+      values = object(response, {"identity_id" => :uuid, "changed" => :boolean})
+      UsernameChange.new(identity_id: values["identity_id"].freeze, changed: values["changed"])
+    rescue JSON::GeneratorError
+      raise InvalidRequest, "invalid username payload", cause: nil
+    end
+
+    # Closes the account of `user_id`, for good: its identities are disabled
+    # and stay reserved, its credentials revoked, and every session, link,
+    # delegated grant and personal token ends. Nothing reinstates a closed
+    # account. Raises `NotFound`, or `Busy` while one of its sessions is being
+    # rotated or logged out (retry).
+    def close_account(user_id:)
+      raise InvalidRequest, "user_id must be a canonical UUID" unless canonical_uuid?(user_id)
+      response = service_request(:post, "closures", body: JSON.generate(user_id: user_id), statuses: [200])
+      values = object(response, {"state" => :string, "changed" => :boolean, "revoked_sessions" => :count})
+      raise ProtocolError, "invalid service response" unless values["state"] == "Disabled"
+      AccountClosure.new(changed: values["changed"], revoked_sessions: values["revoked_sessions"])
+    end
+
+    # The live sessions of `user_id` in the namespace, newest sign-in first,
+    # at most 100. Mark the member's own by its `session_id`.
+    def sessions(user_id:)
+      raise InvalidRequest, "user_id must be a canonical UUID" unless canonical_uuid?(user_id)
+      response = service_request(:get, "sessions?user_id=#{user_id}", statuses: [200])
+      listed = parse(response)
+      unless listed.is_a?(Hash) && listed.keys == ["sessions"] && listed["sessions"].is_a?(Array) &&
+          listed["sessions"].size <= 100
+        raise ProtocolError, "invalid service response"
+      end
+      listed["sessions"].map { live_session(it) }.freeze
+    end
+
+    # Ends one sign-in of `user_id`, by the `family_id` `sessions` listed.
+    # Delegated grants and personal tokens are left alone, as a logout leaves
+    # them. Whether anything ended: false for a family that is not the user's
+    # or is already over. `Busy` as for `suspend`.
+    def revoke_session(user_id:, family_id:)
+      unless canonical_uuid?(user_id) && canonical_uuid?(family_id)
+        raise InvalidRequest, "user_id and family_id must be canonical UUIDs"
+      end
+      response = service_request(:post, "sessions/revocations",
+        body: JSON.generate(user_id: user_id, family_id: family_id), statuses: [200])
+      object(response, {"revoked" => :boolean})["revoked"]
+    end
+
     # Imports one account with a pre-hashed password (bcrypt or Argon2id), keyed
     # by your `source` and `external_id`, as `strongroom-admin provision` does;
     # the namespace needs `import = true`. Every state is explicit: the kernel
@@ -558,6 +615,20 @@ module Strongroom
     end
 
     private
+
+    LIVE_SESSION = %w[amr expires_at family_id rotated_at session_id signed_in_at].freeze
+    private_constant :LIVE_SESSION
+
+    def live_session(entry)
+      unless entry.is_a?(Hash) && entry.keys.sort == LIVE_SESSION && canonical_uuid?(entry["session_id"]) &&
+          canonical_uuid?(entry["family_id"]) && entry["amr"].is_a?(Array) && entry["amr"].size <= 8 &&
+          entry["amr"].all? { it.is_a?(String) && it.match?(/\A[a-z0-9_]{1,32}\z/) }
+        raise ProtocolError, "invalid service response"
+      end
+      LiveSession.new(session_id: entry["session_id"].freeze, family_id: entry["family_id"].freeze,
+        signed_in_at: timestamp(entry["signed_in_at"]), rotated_at: entry["rotated_at"]&.then { timestamp(it) },
+        expires_at: timestamp(entry["expires_at"]), amr: entry["amr"].map { it.dup.freeze }.freeze)
+    end
 
     def account_change(suffix, user_id, state)
       raise InvalidRequest, "user_id must be a canonical UUID" unless canonical_uuid?(user_id)
@@ -672,7 +743,9 @@ module Strongroom
 
     def refused!(response)
       case response.status
-      when 400 then raise InvalidRequest, "service request refused"
+      when 400
+        code = service_error(response)&.fetch("error", nil)
+        raise InvalidRequest.new("service request refused", reason: (code unless code == "invalid_request"))
       when 401, 403 then raise ProtocolError, "service key or caller refused by the kernel"
       when 404 then raise NotFound, "not found in this namespace"
       when 409 then conflict!(response)
@@ -699,6 +772,8 @@ module Strongroom
       when "identity_unverified" then raise IdentityUnverified, "identity is not verified"
       when "credential_changed" then raise CredentialChanged, "the identity's password credential changed"
       when "account_disabled" then raise AccountDisabled, "account is disabled"
+      when "account_inactive" then raise AccountInactive, "account is not active"
+      when "no_username" then raise NoUsername, "the member has no username"
       when "no_active_credential" then raise NoActiveCredential, "account has no active password"
       when "mfa_enrolled" then raise MfaEnrolled, "TOTP is already enrolled"
       else raise ProtocolError, "invalid service response"

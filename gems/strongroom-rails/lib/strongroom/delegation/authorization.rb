@@ -8,17 +8,27 @@ module Strongroom
     # three outcomes: show consent, show a **local** error page (never a
     # redirect), or redirect back with an OAuth error, carrying `iss` and the
     # client's `state`.
+    #
+    # Every redirect back honours the request's `response_mode`: "query" (the
+    # default) or "fragment", as the Matrix Client-Server API requires both.
+    # Any other value is refused with `invalid_request`, sent back in the query.
     module Authorization
       # Error pages the application shows itself; the request cannot be trusted
       # to redirect anywhere.
       LOCAL_ERRORS = %w[missing_client missing_redirect_uri unknown_client redirect_mismatch temporarily_unavailable
         no_browser_session transaction_invalid login_required invalid_request].freeze
 
+      # Where a redirect back puts its parameters, as discovery advertises
+      # them (`response_modes_supported`).
+      RESPONSE_MODES = %w[query fragment].freeze
+
       # A parsed authorization request. The shapes Strongroom checks stay raw.
       # `problem` is a refusal found here, sent back only once Strongroom has
-      # vouched for the client and its redirect URI.
+      # vouched for the client and its redirect URI. `response_mode` is "query"
+      # when absent, repeated or unsupported (the last two are refused).
       Params = Data.define(:client_id, :redirect_uri, :response_type, :code_challenge, :code_challenge_method,
-        :resources, :scope, :state, :problem) do
+        :resources, :scope, :state, :problem, :response_mode) do
+        def initialize(response_mode: "query", **) = super
         # The resources to ask about: those given, or the configured default.
         def resources_or_default(config) = resources.empty? ? [config.default_resource] : resources
 
@@ -28,15 +38,19 @@ module Strongroom
       # A request Strongroom approved: the whole validated request, to keep in
       # a server-side transaction until the member decides. Show `client_name`
       # as an unverified label (escaped) beside the redirect host unless
-      # `client_origin` is "preregistered".
+      # `client_origin` is "preregistered". `response_mode` is where the
+      # redirect back puts `code` (or `error`), `state` and `iss`; "query" for
+      # a transaction stored before the field existed.
       ValidatedRequest = Data.define(:client_id, :redirect_uri, :resource, :code_challenge, :scope, :state,
-        :client_name, :client_origin) do
+        :client_name, :client_origin, :response_mode) do
+        def initialize(response_mode: "query", **) = super
         def preregistered? = client_origin == "preregistered"
         def redirect_host = RedirectURI.parts(redirect_uri)&.fetch(:host)
 
         def inspect
           "#<Strongroom::Delegation::Authorization::ValidatedRequest client_id=#{client_id} " \
-            "redirect_uri=#{redirect_uri} resource=#{resource} scope=#{scope} client_origin=#{client_origin}>"
+            "redirect_uri=#{redirect_uri} resource=#{resource} scope=#{scope} response_mode=#{response_mode} " \
+            "client_origin=#{client_origin}>"
         end
       end
 
@@ -71,6 +85,11 @@ module Strongroom
         state = Form.single(pairs, "state")
         refuse.("invalid_request") if state == :repeated
         state = nil unless state.is_a?(String)
+        response_mode = Form.single(pairs, "response_mode")
+        unless response_mode.nil? || RESPONSE_MODES.include?(response_mode)
+          refuse.("invalid_request")
+          response_mode = nil
+        end
         resources = pairs.filter_map { |key, value| value if key == "resource" }
         if [response_type, code_challenge, code_challenge_method].any?(&:empty?)
           refuse.("invalid_request")
@@ -85,7 +104,7 @@ module Strongroom
         end
         Params.new(client_id: client_id, redirect_uri: redirect_uri, response_type: response_type,
           code_challenge: code_challenge, code_challenge_method: code_challenge_method, resources: resources.freeze,
-          scope: scope, state: state, problem: problem)
+          scope: scope, state: state, problem: problem, response_mode: response_mode || "query")
       end
 
       # Asks Strongroom whether the request may proceed: an `Approval`, a
@@ -106,7 +125,10 @@ module Strongroom
       # its reason, and so is anything found wrong before Strongroom vouched
       # for the client and its redirect URI.
       def decide(config, params, verdict)
-        back = ->(uri, error) { Redirect.new(location: redirect_back(uri, [["error", error]], params.state, config.issuer)) }
+        back = lambda do |uri, error|
+          Redirect.new(location: redirect_back(uri, [["error", error]], params.state, config.issuer,
+            mode: params.response_mode))
+        end
         case verdict
         when Approval then nil
         when CheckRefusal
@@ -128,7 +150,8 @@ module Strongroom
         return back.(verdict.redirect_uri, "invalid_scope") if scope.nil? || !(Scope.tokens(scope) - allowed).empty?
         Consent.new(request: ValidatedRequest.new(client_id: params.client_id, redirect_uri: verdict.redirect_uri,
           resource: resource, code_challenge: params.code_challenge, scope: scope, state: params.state,
-          client_name: verdict.client_name, client_origin: verdict.client_origin))
+          client_name: verdict.client_name, client_origin: verdict.client_origin,
+          response_mode: params.response_mode))
       end
 
       # The whole endpoint up to the consent page.
@@ -149,12 +172,19 @@ module Strongroom
       end
 
       # `redirect_uri` with `params`, then `state` when the client sent one,
-      # then `iss` (RFC 9207), after whatever query it already has.
-      def redirect_back(redirect_uri, params, state, issuer)
+      # then `iss` (RFC 9207): after whatever query it already has in "query"
+      # mode, or as its fragment in "fragment" mode (a registered redirect URI
+      # never has one).
+      def redirect_back(redirect_uri, params, state, issuer, mode: "query")
+        raise ArgumentError, "unsupported response mode" unless RESPONSE_MODES.include?(mode)
         pairs = params.dup
         pairs << ["state", state] if state
         pairs << ["iss", issuer]
-        "#{redirect_uri}#{redirect_uri.include?("?") ? "&" : "?"}#{Form.encode(pairs)}"
+        separator = if mode == "fragment" then "#"
+        elsif redirect_uri.include?("?") then "&"
+        else "?"
+        end
+        "#{redirect_uri}#{separator}#{Form.encode(pairs)}"
       end
     end
   end

@@ -68,6 +68,7 @@ module Strongroom
 
       def register(body) = Registration.register(client, body)
       def token(content_types, body) = TokenEndpoint.call(client, content_types, body)
+      def revoke(content_types, body) = Revocation.call(client, content_types, body)
 
       # The `Principal`, or the `Answer` to send instead.
       def protect(authorization, resource:, scope: nil)
@@ -83,8 +84,21 @@ module Strongroom
     # Rack endpoints for the protocol routes. Each takes `adapter:` as
     # `Adapter.resolve` does, so routes can be drawn before the adapter is
     # configured. Bodies are read up to 16 KiB.
+    #
+    # These are the endpoints a client calls by itself: they take no cookie
+    # and no credential a browser adds, so a page on any origin may read their
+    # answers (`Access-Control-Allow-Origin: *`) and they answer a preflight.
+    # That is what lets an MCP client running in a browser tab discover,
+    # register, exchange its code and revoke. The authorization endpoint is a
+    # navigation carrying the member's cookies: it is not one of these and is
+    # never readable across origins.
     module Endpoints
       MAX_BODY_BYTES = 16_384
+      ANY_ORIGIN = {"access-control-allow-origin" => "*"}.freeze
+      # What a client sends: a JSON or form body, and the protocol version an
+      # MCP client adds to its discovery requests.
+      PREFLIGHT_HEADERS = "content-type, mcp-protocol-version"
+      PREFLIGHT_MAX_AGE = "600"
 
       class Base
         def initialize(adapter: nil)
@@ -92,12 +106,21 @@ module Strongroom
         end
 
         def call(env)
+          return preflight.to_rack if env["REQUEST_METHOD"] == "OPTIONS"
           return Answer.json(405, {"error" => "method_not_allowed"}, {"allow" => allowed.join(", ")}).to_rack unless
             allowed.include?(env["REQUEST_METHOD"])
-          answer(Adapter.resolve(@adapter), env).to_rack
+          answer(Adapter.resolve(@adapter), env).with_headers(ANY_ORIGIN).to_rack
         end
 
         private
+
+        # The answer to a preflight: the method the endpoint takes and the
+        # headers a client sends, cacheable for ten minutes.
+        def preflight
+          Answer.new(204, {"access-control-allow-methods" => allowed.first,
+                           "access-control-allow-headers" => PREFLIGHT_HEADERS,
+                           "access-control-max-age" => PREFLIGHT_MAX_AGE}.merge(ANY_ORIGIN), "")
+        end
 
         def body(env)
           input = env["rack.input"] or return ""
@@ -161,6 +184,20 @@ module Strongroom
           return OAuthError.invalid_request(TokenEndpoint::FORM_ONLY).answer unless TokenEndpoint.form?(content_types)
           data = body(env) or return OAuthError.invalid_request.answer
           adapter.token(content_types, data)
+        end
+      end
+
+      # `POST /oauth/revoke` (RFC 7009).
+      class Revoke < Base
+        private
+
+        def allowed = %w[POST]
+
+        def answer(adapter, env)
+          content_types = env.key?("CONTENT_TYPE") ? [env["CONTENT_TYPE"]] : []
+          return OAuthError.invalid_request(TokenEndpoint::FORM_ONLY).answer unless TokenEndpoint.form?(content_types)
+          data = body(env) or return OAuthError.invalid_request.answer
+          adapter.revoke(content_types, data)
         end
       end
     end

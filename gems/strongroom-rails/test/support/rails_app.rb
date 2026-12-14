@@ -281,6 +281,8 @@ class DelegationSettingsController < ActionController::Base
 
   def disconnect = render(json: {revoked: strongroom_disconnect_app(client_id: params.fetch(:client_id))})
 
+  def revoke_grant = render(json: {revoked: strongroom_revoke_grant(grant_id: params.fetch(:grant_id))})
+
   def tokens
     render json: {tokens: strongroom_personal_tokens.personal_tokens.map { {id: it.token_id, name: it.name} }}
   end
@@ -336,6 +338,7 @@ AdapterTestApp.routes.draw do
   strongroom_delegation controller: "oauth_authorizations"
   get "/settings/apps", to: "delegation_settings#apps"
   post "/settings/apps/disconnect", to: "delegation_settings#disconnect"
+  post "/settings/apps/grants/revoke", to: "delegation_settings#revoke_grant"
   get "/settings/tokens", to: "delegation_settings#tokens"
   post "/settings/tokens", to: "delegation_settings#create_token"
   post "/settings/tokens/:id/renew", to: "delegation_settings#renew_token"

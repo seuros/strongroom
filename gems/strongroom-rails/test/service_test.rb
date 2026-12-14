@@ -244,6 +244,54 @@ class ServiceClientTest < Minitest::Test
     end
   end
 
+  FAMILY = "00000000-0000-7000-8000-000000000007"
+
+  def test_usernames_closures_and_single_sessions_are_typed_service_calls
+    live = {"session_id" => IDENTITY, "family_id" => FAMILY, "signed_in_at" => "2026-12-01T00:00:00Z",
+            "rotated_at" => nil, "expires_at" => "2099-01-01T00:00:00Z", "amr" => %w[pwd otp]}
+    c, service = registering(response(data: {"identity_id" => IDENTITY, "changed" => true}),
+      response(data: {"state" => "Disabled", "changed" => true, "revoked_sessions" => 2}),
+      response(data: {"sessions" => [live, live.merge("rotated_at" => "2026-12-02T00:00:00Z")]}),
+      response(data: {"revoked" => true}))
+    assert_equal Strongroom::UsernameChange.new(identity_id: IDENTITY, changed: true),
+      c.change_username(user_id: USER, username: "alice")
+    assert_equal Strongroom::AccountClosure.new(changed: true, revoked_sessions: 2), c.close_account(user_id: USER)
+    first, second = c.sessions(user_id: USER)
+    assert_equal [IDENTITY, FAMILY, nil, %w[pwd otp]], [first.session_id, first.family_id, first.rotated_at, first.amr]
+    assert_equal [Time.utc(2026, 12, 1), Time.utc(2026, 12, 2)], [first.signed_in_at, second.rotated_at]
+    assert c.revoke_session(user_id: USER, family_id: FAMILY)
+    assert_equal [[:post, "usernames"], [:post, "closures"], [:get, "sessions?user_id=#{USER}"],
+                  [:post, "sessions/revocations"]].map { |method, suffix| [method, "/accounts/users/service/#{suffix}"] },
+      service.requests.map { [it[:method], it[:path]] }
+    assert_equal({"user_id" => USER, "username" => "alice"}, JSON.parse(service.requests[0][:body]))
+    assert_equal({"user_id" => USER, "family_id" => FAMILY}, JSON.parse(service.requests[3][:body]))
+    { response(status: 409, data: {"error" => "identity_taken"}) => Strongroom::IdentityTaken,
+      response(status: 409, data: {"error" => "no_username"}) => Strongroom::NoUsername,
+      response(status: 409, data: {"error" => "account_inactive"}) => Strongroom::AccountInactive,
+      response(status: 404, data: {"error" => "not found"}) => Strongroom::NotFound,
+      response(data: {"identity_id" => "x", "changed" => true}) => Strongroom::ProtocolError }.each do |reply, type|
+      c, = registering(reply)
+      assert_raises(type, reply.body) { c.change_username(user_id: USER, username: "alice") }
+    end
+    c, = registering(response(status: 400, data: {"error" => "invalid_username"}))
+    refused = assert_raises(Strongroom::InvalidRequest) { c.change_username(user_id: USER, username: "A!") }
+    assert_equal "invalid_username", refused.reason
+    { response(data: {"state" => "Active", "changed" => true, "revoked_sessions" => 0}) => :close_account,
+      response(data: {"sessions" => [live.merge("amr" => "pwd")]}) => :sessions,
+      response(data: {"sessions" => [live.except("family_id")]}) => :sessions,
+      response(data: {"sessions" => [live], "next" => nil}) => :sessions }.each do |reply, action|
+      c, = registering(reply)
+      assert_raises(Strongroom::ProtocolError, reply.body) { c.public_send(action, user_id: USER) }
+    end
+    c, = registering(response(data: {"revoked" => 1}))
+    assert_raises(Strongroom::ProtocolError) { c.revoke_session(user_id: USER, family_id: FAMILY) }
+    c, service = registering
+    assert_raises(Strongroom::InvalidRequest) { c.change_username(user_id: USER, username: nil) }
+    assert_raises(Strongroom::InvalidRequest) { c.revoke_session(user_id: USER, family_id: "x") }
+    %i[close_account sessions].each { |action| assert_raises(Strongroom::InvalidRequest) { c.public_send(action, user_id: "x") } }
+    assert_empty service.requests
+  end
+
   LEGACY_HASH = "$2a$04$jM0YqAwAWqfbqYRKh4gvG.jwpNuYHxS6OeC/BTT7FGjhk1NxjzfW6"
   CREDENTIAL = "00000000-0000-7000-8000-000000000006"
 

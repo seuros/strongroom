@@ -10,6 +10,7 @@ module Strongroom
     AUTHORIZE_PATH = "/oauth/authorize"
     TOKEN_PATH = "/oauth/token"
     REGISTER_PATH = "/oauth/register"
+    REVOKE_PATH = "/oauth/revoke"
 
     # What the application serves OAuth for: the issuer (never derived from a
     # request), the resources it protects (the first is the default for a
@@ -72,7 +73,9 @@ module Strongroom
       def authorization_server_metadata
         {"issuer" => issuer, "authorization_endpoint" => endpoint(AUTHORIZE_PATH),
          "token_endpoint" => endpoint(TOKEN_PATH), "registration_endpoint" => endpoint(REGISTER_PATH),
+         "revocation_endpoint" => endpoint(REVOKE_PATH), "revocation_endpoint_auth_methods_supported" => ["none"],
          "scopes_supported" => scopes_supported, "response_types_supported" => ["code"],
+         "response_modes_supported" => Authorization::RESPONSE_MODES,
          "grant_types_supported" => %w[authorization_code refresh_token],
          "code_challenge_methods_supported" => [PKCE::S256], "token_endpoint_auth_methods_supported" => ["none"],
          "authorization_response_iss_parameter_supported" => true}
@@ -165,6 +168,9 @@ module Strongroom
       def self.redirect(location)
         new(302, {"location" => location, "cache-control" => "no-store"}, "")
       end
+
+      # The same answer with `extra` headers added (or replaced).
+      def with_headers(extra) = self.class.new(status, headers.merge(extra), body)
 
       def to_rack = [status, headers.dup, [body]]
       def inspect = "#<Strongroom::Delegation::Answer status=#{status} headers=#{headers.keys.inspect}>"

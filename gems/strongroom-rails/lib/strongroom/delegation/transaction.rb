@@ -345,7 +345,7 @@ module Strongroom
 
       def location(config, request, params)
         Authorization::Redirect.new(location: Authorization.redirect_back(request.redirect_uri, params, request.state,
-          config.issuer))
+          config.issuer, mode: request.response_mode))
       end
     end
   end

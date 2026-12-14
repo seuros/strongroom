@@ -74,7 +74,10 @@ class DelegationRulesTest < Minitest::Test
     server = config.authorization_server_metadata
     assert_equal({"issuer" => ISSUER, "authorization_endpoint" => "#{ISSUER}/oauth/authorize",
                   "token_endpoint" => "#{ISSUER}/oauth/token", "registration_endpoint" => "#{ISSUER}/oauth/register",
+                  "revocation_endpoint" => "#{ISSUER}/oauth/revoke",
+                  "revocation_endpoint_auth_methods_supported" => ["none"],
                   "scopes_supported" => %w[mcp read], "response_types_supported" => ["code"],
+                  "response_modes_supported" => %w[query fragment],
                   "grant_types_supported" => %w[authorization_code refresh_token],
                   "code_challenge_methods_supported" => ["S256"], "token_endpoint_auth_methods_supported" => ["none"],
                   "authorization_response_iss_parameter_supported" => true}, server)
@@ -198,6 +201,92 @@ class DelegationRulesTest < Minitest::Test
     assert_equal 5, service.requests.size
     assert_equal "#{REDIRECT}?error=access_denied&iss=https%3A%2F%2Frog.usaid.com",
       D::Decision.deny(config, D::Transaction.start(validated(state: nil), "b", member: USER)).location
+  end
+
+  def test_one_grant_and_one_token_are_revoked_through_the_service
+    service = service_transport(response(data: {"revoked" => true}), response(data: {"revoked" => false}),
+      response(data: {"revoked" => true}), response(data: {"revoked" => "yes"}))
+    c = client(QueueTransport.new, service: service)
+    assert c.revoke_grant(user_id: USER, grant_id: CLIENT)
+    refute c.revoke_grant(user_id: USER, grant_id: CLIENT), "a retry finds it already over"
+    assert c.revoke_token(client_id: CLIENT, token: "srf1_x")
+    assert_raises(Strongroom::ProtocolError) { c.revoke_token(client_id: CLIENT, token: "srf1_x") }
+    assert_equal %w[grants/revocations grants/revocations token-revocations token-revocations]
+      .map { "/accounts/users/service/delegation/#{it}" }, service.requests.map { it[:path] }
+    assert_equal({"user_id" => USER, "grant_id" => CLIENT}, JSON.parse(service.requests.first[:body]))
+    assert_equal({"client_id" => CLIENT, "token" => "srf1_x"}, JSON.parse(service.requests[2][:body]))
+    assert_raises(Strongroom::InvalidRequest) { c.revoke_grant(user_id: USER, grant_id: "not-a-uuid") }
+    assert_raises(Strongroom::InvalidRequest) { c.revoke_token(client_id: CLIENT, token: nil) }
+    assert_equal 4, service.requests.size
+  end
+
+  def test_revocation_answers_200_whatever_ended_and_fails_closed_only_when_undecided
+    form = ["application/x-www-form-urlencoded"]
+    body = "client_id=#{CLIENT}&token=srf1_x&token_type_hint=refresh_token"
+    assert_equal D::Revocation::Request.new(client_id: CLIENT, token: "srf1_x"), D::Revocation.parse(body)
+    refute_includes D::Revocation.parse(body).inspect, "srf1_x"
+    {"token=srf1_x" => 400, "client_id=#{CLIENT}" => 400, "client_id=#{CLIENT}&token=" => 400,
+     "client_id=#{CLIENT}&token=a&token=b" => 400, "#{body}&token_type_hint=x" => 400, "token=\xff".b => 400,
+     "#{body}&client_secret=s" => 401}.each do |refused, status|
+      assert_equal status, D::Revocation.parse(refused).status, refused
+    end
+    service = service_transport(response(data: {"revoked" => true}), response(data: {"revoked" => false}),
+      response(status: 400, data: {"error" => "invalid_request"}),
+      response(status: 401, data: {"error" => "invalid_client"}),
+      response(status: 429, data: {"error" => "rate limited"}, headers: {"retry-after" => "7"}),
+      response(status: 503, data: {"error" => "server busy"}, headers: {"retry-after" => "2"}),
+      response(status: 500, data: {"error" => "boom"}), response(status: 404, data: {"error" => "not found"}))
+    c = client(QueueTransport.new, service: service)
+    4.times do
+      answer = D::Revocation.call(c, form, body)
+      assert_equal [200, "", "no-store", nil], [answer.status, answer.body, answer.headers["cache-control"],
+        answer.headers["content-type"]]
+    end
+    assert_equal [503, "7"], D::Revocation.call(c, form, body).then { [it.status, it.headers["retry-after"]] }
+    assert_equal [503, "2"], D::Revocation.call(c, form, body).then { [it.status, it.headers["retry-after"]] }
+    2.times { assert_equal 500, D::Revocation.call(c, form, body).status, "an answer the wire does not document" }
+    assert_equal 400, D::Revocation.call(c, ["application/json"], body).status
+    assert_equal 400, D::Revocation.call(c, form, "token=srf1_x").status
+    assert_equal 8, service.requests.size, "a refused request never reaches Strongroom"
+  end
+
+  def test_client_called_endpoints_are_readable_from_any_origin_and_answer_preflights
+    c = client(QueueTransport.new, service: service_transport(response(data: {"revoked" => true})))
+    adapter = D::Adapter.new(config: config, client: c, store: D::MemoryStore.new)
+    call = ->(endpoint, method, **options) do
+      endpoint.new(adapter: adapter).call(Rack::MockRequest.env_for("#{ISSUER}/x", method: method, **options))
+    end
+    {D::Endpoints::AuthorizationServerMetadata => "GET", D::Endpoints::ProtectedResourceMetadata => "GET",
+     D::Endpoints::Register => "POST", D::Endpoints::Token => "POST", D::Endpoints::Revoke => "POST"}.each do |endpoint, method|
+      status, headers, body = call.(endpoint, "OPTIONS")
+      assert_equal [204, [""]], [status, body], endpoint.name
+      assert_equal({"access-control-allow-methods" => method,
+                    "access-control-allow-headers" => "content-type, mcp-protocol-version",
+                    "access-control-max-age" => "600", "access-control-allow-origin" => "*"}, headers, endpoint.name)
+    end
+    status, headers, = call.(D::Endpoints::AuthorizationServerMetadata, "GET")
+    assert_equal [200, "*", nil], [status, headers["access-control-allow-origin"], headers["access-control-allow-credentials"]]
+    status, headers, = call.(D::Endpoints::Token, "POST", input: "x", "CONTENT_TYPE" => "application/json")
+    assert_equal [400, "*"], [status, headers["access-control-allow-origin"]], "an error is readable too"
+    status, headers, body = call.(D::Endpoints::Revoke, "POST", input: "client_id=#{CLIENT}&token=srf1_x",
+      "CONTENT_TYPE" => "application/x-www-form-urlencoded")
+    assert_equal [200, "*", [""]], [status, headers["access-control-allow-origin"], body]
+    assert_equal 405, call.(D::Endpoints::Revoke, "GET").first
+  end
+
+  def test_a_decision_goes_back_in_the_requests_response_mode
+    fragment = D::Transaction.start(validated.with(response_mode: "fragment"), "b", member: USER)
+    assert_equal "#{REDIRECT}#error=access_denied&state=xyz&iss=https%3A%2F%2Frog.usaid.com",
+      D::Decision.deny(config, fragment).location
+    # A transaction stored before the field existed goes back in the query.
+    stored = fragment.to_store
+    assert_equal "fragment", D::Transaction.from_store(stored).request.response_mode
+    stored["request"].delete("response_mode")
+    older = D::Transaction.from_store(stored)
+    assert_equal "query", older.request.response_mode
+    assert_equal "#{REDIRECT}?error=access_denied&state=xyz&iss=https%3A%2F%2Frog.usaid.com",
+      D::Decision.deny(config, older).location
+    assert_raises(ArgumentError) { D::Authorization.redirect_back(REDIRECT, [], nil, ISSUER, mode: "form_post") }
   end
 
   def test_transactions_are_bound_to_one_browser_and_one_consumer

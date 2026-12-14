@@ -34,8 +34,9 @@ module Strongroom
         return refuse(INVALID_REDIRECT, "redirect_uris is required") unless uris.is_a?(Array)
         unless (1..5).cover?(uris.size) && uris.all?(String) && uris.uniq.size == uris.size &&
             uris.all? { RedirectURI.valid?(it) }
-          return refuse(INVALID_REDIRECT, "redirect_uris must be 1 to 5 distinct https, loopback http or " \
-            "http://localhost URIs without fragment, userinfo or reserved query parameters")
+          return refuse(INVALID_REDIRECT, "redirect_uris must be 1 to 5 distinct https, loopback http, " \
+            "http://localhost or reverse-domain private-use scheme:/path URIs without fragment, userinfo or " \
+            "reserved query parameters")
         end
         name = if !metadata.key?("client_name") then default_name(uris.first)
         elsif name?(metadata["client_name"]) then metadata["client_name"]

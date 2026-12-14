@@ -419,6 +419,24 @@ On the client of any keyed namespace:
   `Strongroom::AccountDisabled` (suspension and reinstatement) for a disabled
   account, and `Strongroom::Busy` while one of the user's sessions is being
   rotated or logged out: retry, nothing changed.
+- `sessions(user_id:)` lists the user's live sessions in the namespace, newest
+  sign-in first, at most 100, as `Strongroom::LiveSession`s (`session_id`,
+  `family_id`, `signed_in_at`, `rotated_at`: nil until the first rotation,
+  `expires_at`, `amr`). Mark the member's own by its `session_id`.
+  `revoke_session(user_id:, family_id:)` ends that one sign-in and answers
+  whether anything ended; delegated grants and personal tokens are left alone,
+  as a logout leaves them.
+- `change_username(user_id:, username:)` gives the user another username and
+  returns a `Strongroom::UsernameChange` (`identity_id`, `changed`). Sessions,
+  grants and tokens go on working, and the name left behind stays reserved for
+  them. Raises `Strongroom::InvalidRequest` (`reason` `invalid_username`),
+  `IdentityTaken`, `NoUsername` (an email-only member) or `AccountInactive`.
+  Strongroom checks the service key, not the member's password: ask for it
+  first when a rename should need one.
+- `close_account(user_id:)` closes the account for good and returns a
+  `Strongroom::AccountClosure` (`changed`, `revoked_sessions`): identities are
+  disabled and stay reserved, credentials revoked, and every session, link,
+  delegated grant and personal token ends. Nothing reinstates a closed account.
 
 With `import = true` on the namespace:
 
@@ -803,15 +821,22 @@ config.middleware.use Strongroom::Delegation::BearerAuth,
 strongroom_delegation controller: "oauth_authorizations"
 ```
 
-That mounts, as Rack endpoints answering `Cache-Control: no-store`:
+That mounts, as Rack endpoints answering `Cache-Control: no-store`. They are
+what a client calls by itself, with no cookie and no credential a browser
+adds, so each answers `Access-Control-Allow-Origin: *` and a preflight
+(`OPTIONS`: its method, `content-type` and `mcp-protocol-version`, cached ten
+minutes): an MCP client running in a browser tab can discover, register,
+exchange its code and revoke. The authorization endpoint is a navigation
+carrying the member's cookies and is never readable across origins.
 
 | Route | Answers |
 | --- | --- |
-| `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata (`S256`, `none`, both grant types, `code`, `authorization_response_iss_parameter_supported`) |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata (`S256`, `none`, both grant types, `code`, `response_modes_supported`: `query` and `fragment`, `revocation_endpoint`, `authorization_response_iss_parameter_supported`) |
 | `GET /.well-known/oauth-protected-resource/<resource path>` | RFC 9728 metadata: `resource`, `authorization_servers`, `scopes_supported`, `bearer_methods_supported`; when several resources share the path, the one whose origin (scheme, host and port) is the request's, else `404` |
 | `POST /oauth/register` | RFC 7591 validation (explicit `none`, grant and response type subsets, 1 to 5 redirect URIs under the shared rules), then a dynamic client in Strongroom |
 | `POST /oauth/token` | `application/x-www-form-urlencoded` only (optional `charset=utf-8`); `invalid_request`, `invalid_client`, `invalid_grant`, `invalid_target`, `invalid_scope`, `unsupported_grant_type` kept distinct; Strongroom's `429`/`503` become `503 temporarily_unavailable` with `Retry-After`; nothing reveals account state |
-| `GET`, `POST /oauth/authorize` | your controller's `new` and `create` |
+| `POST /oauth/revoke` | RFC 7009, `application/x-www-form-urlencoded` only: `client_id` and `token` (an access token or any refresh token of the grant) end the grant. `200` with an empty body whether or not anything ended, so nobody learns whether a token exists; only a request Strongroom could not decide answers `503` with `Retry-After` |
+| `GET`, `POST /oauth/authorize` | your controller's `new` and `create`. `response_mode=query` (the default) or `fragment` decides where every redirect back, `code` or `error`, puts its parameters; any other value is `invalid_request` |
 
 ### The consent page
 
@@ -992,6 +1017,7 @@ end
 | --- | --- |
 | `strongroom_connected_apps(limit:, cursor:)` | one page of the member's live grants (`GrantPage`, `next_cursor` for the next) |
 | `strongroom_disconnect_app(client_id:)` | ends the member's grants for that client; mints one UUIDv7 `operation_id` per call and retries a lost or busy answer with the same one |
+| `strongroom_revoke_grant(grant_id:)` | ends one grant ("sign out this device"), by a `grant_id` the page listed, leaving the client's other grants; whether a live grant ended, so a retry is harmless |
 | `strongroom_personal_tokens(limit:, cursor:)` | one page of the member's tokens (never their secrets) |
 | `strongroom_create_personal_token(name:, scope: "", resource: nil)` | a token for `resource` (default: the first configured) within its scope ceiling; `token.reveal` once |
 | `strongroom_renew_personal_token(token_id:)` | the new expiry; the secret and ID stay |
@@ -1007,7 +1033,7 @@ intent as the login helpers.
 Every delegation and personal-token route is also a `Strongroom::Client`
 method, for jobs and custom endpoints: `register_client`, `delegation_client`,
 `check_authorization`, `issue_code`, `exchange`, `refresh`, `introspect`,
-`grants`, `disconnect`, `create_personal_token`, `personal_tokens`,
+`grants`, `disconnect`, `revoke_grant`, `revoke_token`, `create_personal_token`, `personal_tokens`,
 `renew_personal_token`, `rotate_personal_token`, `revoke_personal_token`.
 `resource:` takes a string or an array (sent as the wire's string for one).
 Answers are checked field for field; codes and tokens come back as
@@ -1017,9 +1043,12 @@ Marshal. Refusals raise by their documented code: `InvalidGrant`,
 `reason`), `InvalidClient`, `InvalidSession`, `RegistrationClosed`, `NotFound`,
 `OperationConflict`, `PersonalTokenLimit`, `ClientQuotaExceeded` and
 `RefreshTooSoon` (with `retry_after`), `RateLimited`, `Busy`; a refused service
-key or an undocumented answer is `ProtocolError`. Never retry an `exchange` or
-a `refresh` whose answer was lost: a second one is a replay or a reuse and ends
-the grant. Clients must serialize their refreshes.
+key or an undocumented answer is `ProtocolError`. Never retry an `exchange`
+whose answer was lost: a second one is a replay and ends the grant. The same
+holds for a `refresh` (a reuse), unless the namespace sets
+`refresh_retry_grace_seconds`: the spent refresh token may then be presented
+again while the pair issued in its place is unused, one retry per
+`min_refresh_interval_seconds`. Clients must serialize their refreshes.
 
 ## Running the daemon
 
