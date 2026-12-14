@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.18.0](https://github.com/seuros/strongroom/compare/v0.17.0...v0.18.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* **strongroom:** response_mode=fragment and private-use redirect URIs at the authorization endpoint
+
+### Features
+
+* **strongroom-http:** refresh retries within a grace window and single-grant revocation ([19635f0](https://github.com/seuros/strongroom/commit/19635f0e12689a4cef4c01fe49dab42983ef01e4))
+* **strongroom:** response_mode=fragment and private-use redirect URIs at the authorization endpoint ([30b58a1](https://github.com/seuros/strongroom/commit/30b58a14896be7528709758b25621b4f9815b1ba))
+
 ## [0.17.0](https://github.com/seuros/strongroom/compare/v0.16.0...v0.17.0) (2026-12-13)
 
 
