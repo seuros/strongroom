@@ -15,13 +15,12 @@ if ! command -v upkg >/dev/null 2>&1; then
   RUNNER_TEMP='' INPUT_UPDATE=true sh /tmp/setup-upkg.sh
 fi
 
-# A C toolchain links the binaries and builds the few C build scripts; libclang
-# serves rama-dns, which binds the glibc resolver (res_nsearch) with bindgen;
-# cmake builds aws-lc-sys, the TLS provider.
+# A C toolchain links the binaries and builds the few C build scripts (ring,
+# the TLS provider, among them). Nothing needs libclang or cmake.
 if [ -f /etc/alpine-release ]; then
-  upkg install build-base clang-dev cmake curl
+  upkg install build-base curl
 else
-  upkg install build-essential libclang-dev cmake curl
+  upkg install build-essential curl
 fi
 
 curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99
