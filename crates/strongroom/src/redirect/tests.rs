@@ -30,7 +30,6 @@ fn registration_refuses_every_rule_it_breaks() {
         ("https://a.test/cb#", RedirectUriError::Fragment),
         ("HTTPS://a.test/cb", RedirectUriError::Scheme),
         ("ftp://a.test/cb", RedirectUriError::Scheme),
-        ("com.example.app:/cb", RedirectUriError::Scheme),
         ("http://example.test/cb", RedirectUriError::Host),
         ("http://LOCALHOST/cb", RedirectUriError::Host),
         ("http://127.1/cb", RedirectUriError::Host),
@@ -89,11 +88,11 @@ fn matching_is_exact_except_the_port_of_a_loopback_literal() {
     ] {
         assert!(!redirect_uri_matches(registered, requested), "{requested}");
     }
-    // `localhost` is matched exactly, port included.
+    // `localhost` registered with a port is matched exactly, port included.
     let localhost = "http://localhost:3000/cb";
     assert!(redirect_uri_matches(localhost, localhost));
     assert!(!redirect_uri_matches(localhost, "http://localhost:3001/cb"));
-    assert!(!redirect_uri_matches("http://localhost/cb", "http://localhost:3000/cb"));
+    assert!(!redirect_uri_matches(localhost, "http://localhost/cb"));
     // https is exact: no normalization of case, port or trailing slash.
     let https = "https://a.test/cb";
     assert!(redirect_uri_matches(https, https));
@@ -102,6 +101,110 @@ fn matching_is_exact_except_the_port_of_a_loopback_literal() {
     }
     // An exact copy of a URI that breaks the rules still never matches.
     assert!(!redirect_uri_matches("https://a.test/cb?code=1", "https://a.test/cb?code=1"));
+}
+
+#[test]
+fn registration_admits_reverse_domain_private_use_schemes_without_authority() {
+    for uri in [
+        "com.example.app:/callback",
+        "com.example.app:/",
+        "io.element.app:/oauth/cb?flow=login",
+        "org.matrix-dev.app2:/cb",
+        "com.example.app:/cb//deeper",
+        "a.b:/cb",
+    ] {
+        assert_eq!(validate_redirect_uri(uri), Ok(RedirectKind::PrivateUse), "{uri}");
+    }
+    let long_label = format!("com.{}:/cb", "a".repeat(64));
+    for (uri, error) in [
+        // An authority, or no path: RFC 8252 §7.1 and Matrix want `scheme:/path`.
+        ("com.example.app://callback", RedirectUriError::PrivateUse),
+        ("com.example.app://host/callback", RedirectUriError::PrivateUse),
+        ("com.example.app:callback", RedirectUriError::PrivateUse),
+        ("com.example.app:", RedirectUriError::PrivateUse),
+        ("com.example.app:/cb#x", RedirectUriError::Fragment),
+        ("com.example.app:/cb#", RedirectUriError::Fragment),
+        ("com.example.app:/cb?code=1", RedirectUriError::ReservedParameter),
+        ("com.example.app:/cb?%73tate=1", RedirectUriError::ReservedParameter),
+        ("com.example.app:/c b", RedirectUriError::Characters),
+        // Well-known schemes have no dot: never a reverse domain.
+        ("javascript:/alert(1)", RedirectUriError::Scheme),
+        ("data:/text/html,x", RedirectUriError::Scheme),
+        ("file:/etc/passwd", RedirectUriError::Scheme),
+        ("http:/cb", RedirectUriError::Scheme),
+        ("https:/cb", RedirectUriError::Scheme),
+        ("myapp:/cb", RedirectUriError::Scheme),
+        // Not a lower-case reverse domain name.
+        ("Com.Example.App:/cb", RedirectUriError::Scheme),
+        ("com..app:/cb", RedirectUriError::Scheme),
+        (".com.app:/cb", RedirectUriError::Scheme),
+        ("com.app.:/cb", RedirectUriError::Scheme),
+        ("com.-app:/cb", RedirectUriError::Scheme),
+        ("com.app-:/cb", RedirectUriError::Scheme),
+        ("1com.app:/cb", RedirectUriError::Scheme),
+        ("com.app_x:/cb", RedirectUriError::Scheme),
+        ("com.ex+app:/cb", RedirectUriError::Scheme),
+        (long_label.as_str(), RedirectUriError::Scheme),
+        ("/relative/cb", RedirectUriError::Scheme),
+    ] {
+        assert_eq!(validate_redirect_uri(uri), Err(error), "{uri}");
+    }
+}
+
+#[test]
+fn private_use_uris_match_exactly_and_name_their_domain() {
+    let registered = "com.example.app:/callback";
+    assert!(redirect_uri_matches(registered, registered));
+    for requested in [
+        "com.example.app:/callback/",
+        "com.example.app:/Callback",
+        "com.example.app:/callback?x=1",
+        "com.example.app2:/callback",
+        "com.example.app://callback",
+        "http://localhost/callback",
+    ] {
+        assert!(!redirect_uri_matches(registered, requested), "{requested}");
+    }
+    assert_eq!(private_use_scheme(registered), Some("com.example.app"));
+    assert_eq!(private_use_domain(registered).as_deref(), Some("app.example.com"));
+    assert_eq!(private_use_domain("io.element:/cb?x=1").as_deref(), Some("element.io"));
+    for other in ["https://app.example.com/cb", "com.example.app://cb", "http://localhost/cb"] {
+        assert_eq!(private_use_scheme(other), None, "{other}");
+        assert_eq!(private_use_domain(other), None, "{other}");
+    }
+    assert!(RedirectKind::Localhost.is_loopback() && RedirectKind::LoopbackIp.is_loopback());
+    assert!(!RedirectKind::Https.is_loopback() && !RedirectKind::PrivateUse.is_loopback());
+}
+
+#[test]
+fn localhost_registered_without_a_port_matches_any_port() {
+    let registered = "http://localhost/callback";
+    for requested in [
+        registered,
+        "http://localhost:53682/callback",
+        "http://localhost:1/callback",
+        "http://localhost:80/callback",
+    ] {
+        assert!(redirect_uri_matches(registered, requested), "{requested}");
+    }
+    assert!(redirect_uri_matches("http://localhost/cb?x=1", "http://localhost:9/cb?x=1"));
+    for requested in [
+        "http://localhost:53682/callback/",
+        "http://localhost:53682/Callback",
+        "http://localhost:53682/callback?x=1",
+        "http://127.0.0.1:53682/callback",
+        "http://[::1]:53682/callback",
+        "https://localhost:53682/callback",
+        "http://LOCALHOST:53682/callback",
+        "http://localhost:0/callback",
+        "http://localhost:53682/callback#x",
+    ] {
+        assert!(!redirect_uri_matches(registered, requested), "{requested}");
+    }
+    assert_eq!(
+        find_redirect_uri(&["https://a.test/cb", registered], "http://localhost:4000/callback"),
+        Some(registered)
+    );
 }
 
 #[test]

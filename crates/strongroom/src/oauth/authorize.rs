@@ -6,6 +6,11 @@
 //! client or an unmatched redirect URI: never redirect there), or redirect
 //! back with an OAuth error, carrying `iss` and the client's `state`.
 //! [`authorize`] does all three.
+//!
+//! Every redirect back honours the request's `response_mode` (OAuth 2.0
+//! Multiple Response Type Encoding Practices): `query` (the default) or
+//! `fragment`, as the Matrix Client-Server API requires both. Any other value
+//! is refused with `invalid_request`, sent back in the query.
 
 use std::fmt;
 
@@ -13,6 +18,40 @@ use super::{OAuthConfig, pairs, single};
 use crate::client::{
     Approval, AuthorizationCheck, CheckRefusal, Resources, ServiceClient, ServiceError, Transport,
 };
+
+/// Where a redirect back puts its parameters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ResponseMode {
+    /// `?code=…&state=…&iss=…`, after any query the redirect URI has.
+    #[default]
+    Query,
+    /// `#code=…&state=…&iss=…`, the redirect URI's own query kept as is.
+    Fragment,
+}
+
+impl ResponseMode {
+    /// Every mode, as discovery advertises them (`response_modes_supported`).
+    pub const SUPPORTED: [&'static str; 2] = ["query", "fragment"];
+
+    /// The `response_mode` value; `None` for one this endpoint does not serve.
+    #[must_use]
+    pub fn from_param(value: &str) -> Option<Self> {
+        match value {
+            "query" => Some(Self::Query),
+            "fragment" => Some(Self::Fragment),
+            _ => None,
+        }
+    }
+
+    /// The wire value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Query => "query",
+            Self::Fragment => "fragment",
+        }
+    }
+}
 
 /// A parsed authorization request. The shapes Strongroom checks are kept
 /// raw: [`decide`] reads its verdict.
@@ -27,6 +66,9 @@ pub struct AuthorizationParams {
     pub scope: String,
     /// Sent back unchanged on every redirect; `None` when absent or repeated.
     pub state: Option<String>,
+    /// Where every redirect back puts its parameters: `query` when absent,
+    /// repeated or unsupported (the last two are refused).
+    pub response_mode: ResponseMode,
     /// A refusal found here (a repeated parameter, a missing or malformed
     /// field), sent back as a redirect once Strongroom confirmed the client
     /// and its redirect URI.
@@ -88,6 +130,8 @@ pub struct ValidatedAuthorization {
     pub code_challenge: String,
     pub scope: String,
     pub state: Option<String>,
+    /// Where the redirect back puts `code` (or `error`), `state` and `iss`.
+    pub response_mode: ResponseMode,
     /// Show as an unverified label unless `client_origin` is `preregistered`.
     pub client_name: String,
     pub client_origin: String,
@@ -100,6 +144,7 @@ impl fmt::Debug for ValidatedAuthorization {
             .field("redirect_uri", &self.redirect_uri)
             .field("resource", &self.resource)
             .field("scope", &self.scope)
+            .field("response_mode", &self.response_mode)
             .field("client_origin", &self.client_origin)
             .finish_non_exhaustive()
     }
@@ -160,6 +205,17 @@ pub fn parse(query: &str) -> Result<AuthorizationParams, LocalError> {
         refuse("invalid_request");
     }
     let state = state.ok().flatten().map(str::to_owned);
+    let response_mode = match single(&pairs, "response_mode") {
+        Ok(None) => ResponseMode::Query,
+        Ok(Some(value)) => ResponseMode::from_param(value).unwrap_or_else(|| {
+            refuse("invalid_request");
+            ResponseMode::Query
+        }),
+        Err(()) => {
+            refuse("invalid_request");
+            ResponseMode::Query
+        }
+    };
     let resources: Vec<String> =
         pairs.iter().filter(|(key, _)| key == "resource").map(|(_, value)| value.clone()).collect();
     if response_type.is_empty() || code_challenge.is_empty() || code_challenge_method.is_empty() {
@@ -184,6 +240,7 @@ pub fn parse(query: &str) -> Result<AuthorizationParams, LocalError> {
         resources,
         scope,
         state,
+        response_mode,
         problem,
     })
 }
@@ -240,6 +297,7 @@ pub fn decide(
     let back = |redirect_uri: &str, error: &str| {
         Decision::Redirect(redirect_back(
             redirect_uri,
+            params.response_mode,
             &[("error", error)],
             params.state.as_deref(),
             config.issuer(),
@@ -289,6 +347,7 @@ pub fn decide(
         code_challenge: params.code_challenge.clone(),
         scope,
         state: params.state.clone(),
+        response_mode: params.response_mode,
         client_name: approval.client_name,
         client_origin: approval.client_origin,
     })
@@ -319,10 +378,15 @@ pub async fn authorize<T: Transport>(
 }
 
 /// `redirect_uri` with `params`, then `state` when the client sent one, then
-/// `iss` (RFC 9207), appended to whatever query it already has.
+/// `iss` (RFC 9207).
+///
+/// Appended to whatever query it already has in [`ResponseMode::Query`], or
+/// as its fragment in [`ResponseMode::Fragment`] (a registered redirect URI
+/// never has one).
 #[must_use]
 pub fn redirect_back(
     redirect_uri: &str,
+    mode: ResponseMode,
     params: &[(&str, &str)],
     state: Option<&str>,
     issuer: &str,
@@ -335,6 +399,10 @@ pub fn redirect_back(
         query.append_pair("state", state);
     }
     query.append_pair("iss", issuer);
-    let separator = if redirect_uri.contains('?') { '&' } else { '?' };
+    let separator = match mode {
+        ResponseMode::Fragment => '#',
+        ResponseMode::Query if redirect_uri.contains('?') => '&',
+        ResponseMode::Query => '?',
+    };
     format!("{redirect_uri}{separator}{}", query.finish())
 }

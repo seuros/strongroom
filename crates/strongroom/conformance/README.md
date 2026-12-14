@@ -15,14 +15,18 @@ The shared redirect URI rules.
 
 - `registration[]`: `{ "uri": string, "valid": bool }`. Whether the URI may be
   registered: `https` with a host; `http` on `127.0.0.1` or `[::1]`;
-  `http://localhost`; no fragment, no userinfo, at most 512 bytes, visible
+  `http://localhost`; a native app's private-use scheme (RFC 8252 §7.1): a
+  lower-case reverse domain name (at least two dot-separated labels of `a-z`,
+  `0-9` and `-`, the first starting with a letter, no label starting or ending
+  with `-`) then `:/` and a path, never `://`; no fragment, no userinfo, at most 512 bytes, visible
   ASCII only, and no query parameter named (case-insensitively, after
   percent-decoding) `code`, `state`, `iss`, `error`, `error_description` or
   `error_uri`.
 - `matching[]`: `{ "registered": string, "requested": string, "matches": bool }`.
   Exact string comparison, except that a registered loopback IP literal
-  (`127.0.0.1`, `[::1]`) matches the same URI on any port. `requested` must
-  itself be registrable.
+  (`127.0.0.1`, `[::1]`), or a `localhost` URI registered without a port,
+  matches the same URI on any port (RFC 8252 §7.3). `requested` must itself be
+  registrable.
 
 ## `registration.json`
 
@@ -76,7 +80,9 @@ a document only checks the list is there.
   back as `invalid_scope`. The approved set is what the transaction stores
   and `/codes` receives.
 - `cases[]`: `{ "name", "query": string, "check", "check_request"?, "expect" }`.
-  - `query` is the raw query string, as the browser sent it.
+  - `query` is the raw query string, as the browser sent it. Its
+    `response_mode` is `query` (the default) or `fragment`; any other value,
+    or a repeated one, is `invalid_request`, sent back in the query.
   - `check` is Strongroom's answer to `POST .../delegation/authorizations/check`:
     `{ "status": int, "body": object }`, or `null` when the adapter must not
     call Strongroom at all (the request has no trustworthy client or
@@ -88,16 +94,18 @@ a document only checks the list is there.
     send to that route (one `resource` is a string).
   - `expect` is exactly one of:
     - `{ "consent": { "client_id", "redirect_uri", "resource", "code_challenge",
-      "scope", "state": string|null, "client_name", "client_origin" } }`: show
+      "scope", "state": string|null, "client_name", "client_origin",
+      "response_mode": "query"|"fragment" } }`: show
       the consent page; keep this as the authorization transaction.
     - `{ "local_error": code }`: show an error page, never redirect. Codes:
       `missing_client`, `missing_redirect_uri`, `unknown_client`,
       `redirect_mismatch`, `invalid_request` (a refusal without a validated
       `redirect_uri`, whatever its reason), `temporarily_unavailable`.
-    - `{ "redirect": { "to": string, "params": object } }`: a `302` whose
-      `Location` is `to` (always a URI Strongroom returned: the approval's or
-      the refusal's `redirect_uri`, never the submitted one), then `?` (or `&`
-      when `to` already has a query),
+    - `{ "redirect": { "to": string, "params": object, "mode"?: "fragment" } }`:
+      a `302` whose `Location` is `to` (always a URI Strongroom returned: the
+      approval's or the refusal's `redirect_uri`, never the submitted one),
+      then `?` (or `&` when `to` already has a query), or `#` when `mode` is
+      `fragment`,
       then exactly these parameters, compared as a set after
       form-decoding: `error`, `state` (only when the client sent exactly one)
       and `iss` (the configured issuer, always).

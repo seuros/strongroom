@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::authorize::{self, Decision, LocalError, ValidatedAuthorization};
+use super::authorize::{self, Decision, LocalError, ResponseMode, ValidatedAuthorization};
 use super::transaction::{
     self, AuthorizationTransaction, MemoryTransactionStore, TransactionId, TransactionStore,
 };
@@ -59,6 +59,7 @@ fn configuration_is_canonical_and_documents_follow_it() {
     assert_eq!(server["token_endpoint_auth_methods_supported"], json!(["none"]));
     assert_eq!(server["grant_types_supported"], json!(["authorization_code", "refresh_token"]));
     assert_eq!(server["response_types_supported"], json!(["code"]));
+    assert_eq!(server["response_modes_supported"], json!(["query", "fragment"]));
     assert_eq!(server["authorization_response_iss_parameter_supported"], true);
     // Advertised only when the application says Strongroom accepts them.
     assert!(server.get("client_id_metadata_document_supported").is_none());
@@ -108,6 +109,15 @@ fn registration_requires_explicit_none_and_valid_redirects() {
     )
     .expect("unnamed");
     assert_eq!(unnamed.client_name, "127.0.0.1");
+    // A native app's private-use scheme (RFC 8252 §7.1); it names no host.
+    let native = registration::validate(
+        json!({"token_endpoint_auth_method": "none", "redirect_uris": ["com.example.app:/cb"]})
+            .to_string()
+            .as_bytes(),
+    )
+    .expect("native");
+    assert_eq!(native.redirect_uris, ["com.example.app:/cb"]);
+    assert_eq!(native.client_name, "Unnamed client");
     for (body, error) in [
         (json!({"redirect_uris": [REDIRECT]}), "invalid_client_metadata"),
         (
@@ -139,11 +149,118 @@ fn registration_requires_explicit_none_and_valid_redirects() {
             json!({"token_endpoint_auth_method": "none", "redirect_uris": ["https://a.test/cb?code=1"]}),
             "invalid_redirect_uri",
         ),
+        (
+            json!({"token_endpoint_auth_method": "none", "redirect_uris": ["com.example.app://cb"]}),
+            "invalid_redirect_uri",
+        ),
+        (
+            json!({"token_endpoint_auth_method": "none", "redirect_uris": ["myapp:/cb"]}),
+            "invalid_redirect_uri",
+        ),
         (json!([]), "invalid_client_metadata"),
     ] {
         let refused = registration::validate(body.to_string().as_bytes()).expect_err("refused");
         assert_eq!((refused.status, refused.error), (400, error), "{body}");
     }
+}
+
+#[test]
+fn response_mode_is_query_or_fragment_and_anything_else_is_refused() {
+    assert_eq!(authorize::parse(&query("")).expect("parsed").response_mode, ResponseMode::Query);
+    for (extra, mode) in [
+        ("&response_mode=query", ResponseMode::Query),
+        ("&response_mode=fragment", ResponseMode::Fragment),
+    ] {
+        let parsed = authorize::parse(&query(extra)).expect("parsed");
+        assert_eq!((parsed.response_mode, parsed.problem), (mode, None), "{extra}");
+    }
+    // Unsupported, empty or repeated: refused, and the refusal goes back in the query.
+    for extra in [
+        "&response_mode=form_post",
+        "&response_mode=FRAGMENT",
+        "&response_mode=",
+        "&response_mode=fragment&response_mode=fragment",
+    ] {
+        let parsed = authorize::parse(&query(extra)).expect("parsed");
+        assert_eq!(
+            (parsed.response_mode, parsed.problem),
+            (ResponseMode::Query, Some("invalid_request")),
+            "{extra}"
+        );
+    }
+    assert_eq!(ResponseMode::default(), ResponseMode::Query);
+    assert_eq!(ResponseMode::from_param("fragment").map(ResponseMode::as_str), Some("fragment"));
+    assert!(
+        ResponseMode::SUPPORTED.iter().all(|mode| {
+            ResponseMode::from_param(mode).map(ResponseMode::as_str) == Some(*mode)
+        })
+    );
+}
+
+#[test]
+fn fragment_mode_puts_every_redirect_back_in_the_fragment() {
+    let config = config();
+    let issuer = "iss=https%3A%2F%2Frog.usaid.com";
+    let fragment = authorize::parse(&query("&response_mode=fragment")).expect("parsed");
+    let Decision::Consent(consent) = authorize::decide(&config, &fragment, Ok(Ok(approval())))
+    else {
+        panic!("consent");
+    };
+    assert_eq!(consent.response_mode, ResponseMode::Fragment);
+    // An error redirect from Strongroom's refusal, and one found here.
+    let refused = refusal("invalid_target", "unlisted_resource", Some(REDIRECT));
+    assert_eq!(
+        authorize::decide(&config, &fragment, Ok(Err(refused))),
+        Decision::Redirect(format!("{REDIRECT}#error=invalid_target&state=xyz&{issuer}"))
+    );
+    let plain = authorize::parse(&query("&response_mode=fragment").replace("S256", "plain"))
+        .expect("parsed");
+    assert_eq!(
+        authorize::decide(&config, &plain, Ok(Ok(approval()))),
+        Decision::Redirect(format!("{REDIRECT}#error=invalid_request&state=xyz&{issuer}"))
+    );
+    // The redirect URI's own query stays; the parameters go in the fragment.
+    assert_eq!(
+        authorize::redirect_back(
+            "com.example.app:/cb?a=1",
+            ResponseMode::Fragment,
+            &[("code", "c")],
+            Some("s t"),
+            ISSUER
+        ),
+        format!("com.example.app:/cb?a=1#code=c&state=s+t&{issuer}")
+    );
+    // An unsupported mode is refused in the query, the one mode certain to work.
+    let unsupported = authorize::parse(&query("&response_mode=form_post")).expect("parsed");
+    assert_eq!(
+        authorize::decide(&config, &unsupported, Ok(Ok(approval()))),
+        Decision::Redirect(format!("{REDIRECT}?error=invalid_request&state=xyz&{issuer}"))
+    );
+}
+
+#[tokio::test]
+async fn fragment_mode_survives_the_transaction_to_approval_and_denial() {
+    let fake = Scripted::default();
+    fake.answer(201, &json!({"code": "sra1_CODE", "expires_at": "2026-12-04T15:00:00Z"}))
+        .answer(400, &json!({"error": "invalid_target"}));
+    let client = client(fake);
+    let config = config();
+    let request = ValidatedAuthorization { response_mode: ResponseMode::Fragment, ..validated() };
+    let transaction =
+        AuthorizationTransaction::new(request, "b", transaction::DEFAULT_TTL).expect("tx");
+    let issuer = "iss=https%3A%2F%2Frog.usaid.com";
+    assert_eq!(
+        transaction::approve(&client, &config, &transaction, "sr1_SESSION").await,
+        Ok(format!("{REDIRECT}#code=sra1_CODE&state=xyz&{issuer}"))
+    );
+    assert_eq!(
+        transaction::approve(&client, &config, &transaction, "sr1_SESSION").await,
+        Ok(format!("{REDIRECT}#error=invalid_target&state=xyz&{issuer}"))
+    );
+    assert_eq!(
+        transaction::deny(&config, &transaction),
+        format!("{REDIRECT}#error=access_denied&state=xyz&{issuer}")
+    );
 }
 
 #[test]
@@ -241,7 +358,13 @@ fn decisions_redirect_only_once_strongroom_vouched_for_client_and_redirect() {
         Decision::Local(LocalError::UnknownClient)
     );
     assert_eq!(
-        authorize::redirect_back("http://127.0.0.1:5000/cb?a=1", &[("code", "c")], None, ISSUER),
+        authorize::redirect_back(
+            "http://127.0.0.1:5000/cb?a=1",
+            ResponseMode::Query,
+            &[("code", "c")],
+            None,
+            ISSUER
+        ),
         "http://127.0.0.1:5000/cb?a=1&code=c&iss=https%3A%2F%2Frog.usaid.com"
     );
     let shown = format!("{:?}", Decision::Redirect(format!("{REDIRECT}?code=sra1_SECRET")));
@@ -421,6 +544,7 @@ fn validated() -> ValidatedAuthorization {
         code_challenge: CHALLENGE.into(),
         scope: "mcp".into(),
         state: Some("xyz".into()),
+        response_mode: ResponseMode::Query,
         client_name: "Claude".into(),
         client_origin: "dynamic".into(),
     }

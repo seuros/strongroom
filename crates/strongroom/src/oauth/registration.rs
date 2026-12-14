@@ -74,8 +74,9 @@ pub(super) fn profile(
         && redirect_uris.iter().all(|uri| crate::redirect::validate_redirect_uri(uri).is_ok());
     if !valid {
         return Err(INVALID_REDIRECT.described(
-            "redirect_uris must be 1 to 5 distinct https, loopback http or http://localhost URIs \
-             without fragment, userinfo or reserved query parameters",
+            "redirect_uris must be 1 to 5 distinct https, loopback http, http://localhost or \
+             reverse-domain private-use scheme:/path URIs without fragment, userinfo or reserved \
+             query parameters",
         ));
     }
     let client_name = match metadata.get("client_name") {

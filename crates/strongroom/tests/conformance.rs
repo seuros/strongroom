@@ -14,7 +14,7 @@ use strongroom::client::{
     WireRequest, WireResponse,
 };
 use strongroom::client_id::validate_client_id_url;
-use strongroom::oauth::authorize::{self, Decision, ValidatedAuthorization};
+use strongroom::oauth::authorize::{self, Decision, ResponseMode, ValidatedAuthorization};
 use strongroom::oauth::transaction::{
     AuthorizationTransaction, MemoryTransactionStore, TransactionId, TransactionStore,
 };
@@ -206,9 +206,14 @@ async fn authorization() {
                 let to = expect["redirect"]["to"]
                     .as_str()
                     .unwrap_or_else(|| panic!("{name}: {location}"));
+                let separator = match expect["redirect"]["mode"].as_str() {
+                    Some("fragment") => '#',
+                    _ if to.contains('?') => '&',
+                    _ => '?',
+                };
                 let query = location
                     .strip_prefix(to)
-                    .and_then(|rest| rest.strip_prefix('?'))
+                    .and_then(|rest| rest.strip_prefix(separator))
                     .unwrap_or_else(|| panic!("{name}: {location}"));
                 let params: BTreeMap<String, String> =
                     url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
@@ -229,7 +234,7 @@ fn consented(consent: &ValidatedAuthorization) -> Value {
         "client_id": consent.client_id, "redirect_uri": consent.redirect_uri,
         "resource": consent.resource, "code_challenge": consent.code_challenge,
         "scope": consent.scope, "state": consent.state, "client_name": consent.client_name,
-        "client_origin": consent.client_origin,
+        "client_origin": consent.client_origin, "response_mode": consent.response_mode.as_str(),
     })
 }
 
@@ -362,6 +367,7 @@ async fn transactions() {
                     code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
                     scope: String::new(),
                     state: None,
+                    response_mode: ResponseMode::Query,
                     client_name: "c".into(),
                     client_origin: "dynamic".into(),
                 },

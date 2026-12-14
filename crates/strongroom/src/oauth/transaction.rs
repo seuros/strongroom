@@ -197,7 +197,8 @@ pub enum ApprovalError {
 ///
 /// Asks Strongroom for a code with the transaction's fields and the member's
 /// own session token, and answers the `Location` to
-/// send the browser to (`code`, `state`, `iss`). A refusal Strongroom
+/// send the browser to (`code`, `state`, `iss`, in the request's
+/// `response_mode`). A refusal Strongroom
 /// attributes to the request is redirected back as an OAuth error.
 ///
 /// # Errors
@@ -223,6 +224,7 @@ pub async fn approve<T: Transport>(
         Ok(issued) => {
             return Ok(redirect_back(
                 &request.redirect_uri,
+                request.response_mode,
                 &[("code", issued.code.expose())],
                 request.state.as_deref(),
                 config.issuer(),
@@ -235,6 +237,7 @@ pub async fn approve<T: Transport>(
     };
     Ok(redirect_back(
         &request.redirect_uri,
+        request.response_mode,
         &[("error", error)],
         request.state.as_deref(),
         config.issuer(),
@@ -247,6 +250,7 @@ pub fn deny(config: &OAuthConfig, transaction: &AuthorizationTransaction) -> Str
     let request = &transaction.request;
     redirect_back(
         &request.redirect_uri,
+        request.response_mode,
         &[("error", OAuthError::new(302, "access_denied").error)],
         request.state.as_deref(),
         config.issuer(),

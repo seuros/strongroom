@@ -68,7 +68,8 @@
           "scope": "mcp",
           "state": "xyz",
           "client_name": "Claude",
-          "client_origin": "dynamic"
+          "client_origin": "dynamic",
+          "response_mode": "query"
         }
       }
     },
@@ -101,7 +102,8 @@
           "scope": "files:read",
           "state": "xyz",
           "client_name": "Claude",
-          "client_origin": "dynamic"
+          "client_origin": "dynamic",
+          "response_mode": "query"
         }
       }
     },
@@ -562,7 +564,8 @@
           "scope": "files:read",
           "state": "xyz",
           "client_name": "Claude",
-          "client_origin": "dynamic"
+          "client_origin": "dynamic",
+          "response_mode": "query"
         }
       }
     },
@@ -586,7 +589,8 @@
           "scope": "files:read",
           "state": "xyz",
           "client_name": "Claude",
-          "client_origin": "dynamic"
+          "client_origin": "dynamic",
+          "response_mode": "query"
         }
       }
     },
@@ -654,7 +658,8 @@
           "scope": "reports:read",
           "state": "xyz",
           "client_name": "Claude",
-          "client_origin": "dynamic"
+          "client_origin": "dynamic",
+          "response_mode": "query"
         }
       }
     },
@@ -678,7 +683,8 @@
           "scope": "reports:read",
           "state": "xyz",
           "client_name": "Claude",
-          "client_origin": "dynamic"
+          "client_origin": "dynamic",
+          "response_mode": "query"
         }
       }
     },
@@ -702,7 +708,8 @@
           "scope": "reports:read reports:write",
           "state": "xyz",
           "client_name": "Claude",
-          "client_origin": "dynamic"
+          "client_origin": "dynamic",
+          "response_mode": "query"
         }
       }
     },
@@ -735,7 +742,8 @@
           "scope": "mcp",
           "state": "xyz",
           "client_name": "Example",
-          "client_origin": "metadata_document"
+          "client_origin": "metadata_document",
+          "response_mode": "query"
         }
       }
     },
@@ -765,6 +773,146 @@
       },
       "expect": {
         "local_error": "invalid_request"
+      }
+    },
+    {
+      "name": "response_mode=query is the default, spelled out",
+      "query": "response_type=code&client_id=0193a0b0-0000-7000-8000-000000000001&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=mcp&state=xyz&response_mode=query",
+      "check": {
+        "status": 200,
+        "body": {
+          "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+          "client_name": "Claude",
+          "client_origin": "dynamic"
+        }
+      },
+      "expect": {
+        "consent": {
+          "client_id": "0193a0b0-0000-7000-8000-000000000001",
+          "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+          "resource": "https://rog.usaid.com/mcp",
+          "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+          "scope": "mcp",
+          "state": "xyz",
+          "client_name": "Claude",
+          "client_origin": "dynamic",
+          "response_mode": "query"
+        }
+      }
+    },
+    {
+      "name": "response_mode=fragment reaches consent",
+      "query": "response_type=code&client_id=0193a0b0-0000-7000-8000-000000000001&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=mcp&state=xyz&response_mode=fragment",
+      "check": {
+        "status": 200,
+        "body": {
+          "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+          "client_name": "Claude",
+          "client_origin": "dynamic"
+        }
+      },
+      "expect": {
+        "consent": {
+          "client_id": "0193a0b0-0000-7000-8000-000000000001",
+          "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+          "resource": "https://rog.usaid.com/mcp",
+          "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+          "scope": "mcp",
+          "state": "xyz",
+          "client_name": "Claude",
+          "client_origin": "dynamic",
+          "response_mode": "fragment"
+        }
+      }
+    },
+    {
+      "name": "response_mode=fragment: an error goes back in the fragment",
+      "query": "response_type=code&client_id=0193a0b0-0000-7000-8000-000000000001&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=mcp&state=xyz&resource=https%3A%2F%2Frog.usaid.com%2Ffiles&response_mode=fragment",
+      "check": {
+        "status": 200,
+        "body": {
+          "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+          "client_name": "Claude",
+          "client_origin": "dynamic"
+        }
+      },
+      "expect": {
+        "redirect": {
+          "to": "https://claude.ai/api/mcp/auth_callback",
+          "params": {
+            "error": "invalid_scope",
+            "iss": "https://rog.usaid.com",
+            "state": "xyz"
+          },
+          "mode": "fragment"
+        }
+      }
+    },
+    {
+      "name": "response_mode=fragment: the redirect URI keeps its own query",
+      "query": "response_type=code&client_id=0193a0b0-0000-7000-8000-000000000001&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback%3Fflow%3D1&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=mcp&state=xyz&resource=https%3A%2F%2Frog.usaid.com%2Ffiles&response_mode=fragment",
+      "check": {
+        "status": 200,
+        "body": {
+          "redirect_uri": "https://claude.ai/api/mcp/auth_callback?flow=1",
+          "client_name": "Claude",
+          "client_origin": "dynamic"
+        }
+      },
+      "expect": {
+        "redirect": {
+          "to": "https://claude.ai/api/mcp/auth_callback?flow=1",
+          "params": {
+            "error": "invalid_scope",
+            "iss": "https://rog.usaid.com",
+            "state": "xyz"
+          },
+          "mode": "fragment"
+        }
+      }
+    },
+    {
+      "name": "an unsupported response_mode: invalid_request, in the query",
+      "query": "response_type=code&client_id=0193a0b0-0000-7000-8000-000000000001&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=mcp&state=xyz&response_mode=form_post",
+      "check": {
+        "status": 200,
+        "body": {
+          "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+          "client_name": "Claude",
+          "client_origin": "dynamic"
+        }
+      },
+      "expect": {
+        "redirect": {
+          "to": "https://claude.ai/api/mcp/auth_callback",
+          "params": {
+            "error": "invalid_request",
+            "iss": "https://rog.usaid.com",
+            "state": "xyz"
+          }
+        }
+      }
+    },
+    {
+      "name": "a repeated response_mode: invalid_request, in the query",
+      "query": "response_type=code&client_id=0193a0b0-0000-7000-8000-000000000001&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=mcp&state=xyz&response_mode=fragment&response_mode=fragment",
+      "check": {
+        "status": 200,
+        "body": {
+          "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+          "client_name": "Claude",
+          "client_origin": "dynamic"
+        }
+      },
+      "expect": {
+        "redirect": {
+          "to": "https://claude.ai/api/mcp/auth_callback",
+          "params": {
+            "error": "invalid_request",
+            "iss": "https://rog.usaid.com",
+            "state": "xyz"
+          }
+        }
       }
     }
   ]

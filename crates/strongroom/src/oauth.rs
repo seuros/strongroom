@@ -230,6 +230,7 @@ impl OAuthConfig {
             "revocation_endpoint_auth_methods_supported": ["none"],
             "scopes_supported": self.scopes_supported,
             "response_types_supported": ["code"],
+            "response_modes_supported": authorize::ResponseMode::SUPPORTED,
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": [crate::pkce::S256],
             "token_endpoint_auth_methods_supported": ["none"],
