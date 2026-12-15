@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::{HttpAnswer, OAuthError, pairs, single, unavailable};
+use super::{ClientForm, HttpAnswer, OAuthError, unavailable};
 use crate::client::{
     ExchangeRequest, GrantTokens, RefreshRequest, Resources, ServiceClient, ServiceError, Transport,
 };
@@ -107,31 +107,20 @@ pub fn is_form(content_type: &[&[u8]]) -> bool {
 /// repeat), `invalid_client` (a client secret: only public clients exist),
 /// `unsupported_grant_type`.
 pub fn parse(body: &[u8]) -> Result<TokenRequest, OAuthError> {
-    let input = std::str::from_utf8(body).map_err(|_| OAuthError::invalid_request())?;
-    let pairs = pairs(input);
-    let one = |name: &str| single(&pairs, name).map_err(|()| OAuthError::invalid_request());
-    let required = |name: &str| {
-        one(name)?.filter(|value| !value.is_empty()).ok_or_else(OAuthError::invalid_request)
-    };
-    if one("client_secret")?.is_some() {
-        return Err(
-            OAuthError::new(401, "invalid_client").described("only public clients are supported")
-        );
-    }
-    let resources: Vec<String> =
-        pairs.iter().filter(|(key, _)| key == "resource").map(|(_, value)| value.clone()).collect();
-    match required("grant_type")? {
+    let form = ClientForm::parse(body)?;
+    let resources = form.all("resource");
+    match form.required("grant_type")? {
         "authorization_code" => Ok(TokenRequest::AuthorizationCode {
-            client_id: required("client_id")?.to_owned(),
-            code: required("code")?.to_owned(),
-            code_verifier: required("code_verifier")?.to_owned(),
-            redirect_uri: one("redirect_uri")?.map(str::to_owned),
+            client_id: form.required("client_id")?.to_owned(),
+            code: form.required("code")?.to_owned(),
+            code_verifier: form.required("code_verifier")?.to_owned(),
+            redirect_uri: form.one("redirect_uri")?.map(str::to_owned),
             resources,
         }),
         "refresh_token" => Ok(TokenRequest::RefreshToken {
-            client_id: required("client_id")?.to_owned(),
-            refresh_token: required("refresh_token")?.to_owned(),
-            scope: one("scope")?.map(str::to_owned),
+            client_id: form.required("client_id")?.to_owned(),
+            refresh_token: form.required("refresh_token")?.to_owned(),
+            scope: form.one("scope")?.map(str::to_owned),
             resources,
         }),
         _ => Err(OAuthError::new(400, "unsupported_grant_type")),

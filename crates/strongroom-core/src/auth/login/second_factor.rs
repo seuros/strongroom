@@ -3,9 +3,9 @@ use ring::rand;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    AuthError, Error, FromRow, ISSUE_SESSION_SQL, IdentityState, LOGIN_CONTEXT_SQL, LoginContext,
-    LoginPolicy, LoginRequest, LoginResult, MfaChallenge, PgPool, Postgres, SessionState,
-    SessionToken, Transaction, Uuid,
+    AuthError, Error, FromRow, IdentityState, LOGIN_CONTEXT_SQL, LoginContext, LoginPolicy,
+    LoginRequest, LoginResult, MfaChallenge, NewSession, PgPool, Postgres, Transaction, Uuid,
+    issue_session,
 };
 use crate::auth::passkey::{self, Ceremony};
 use crate::auth::session::SessionScope;
@@ -452,31 +452,21 @@ async fn finish(
     log(tx, challenge.id, if factor.amr == "recovery" { "MfaRecoveryUsed" } else { "MfaVerified" })
         .await?;
     sqlx::query(CLEARED).bind(challenge.user_id).execute(&mut **tx).await?;
-    let token = SessionToken::generate().map_err(|_| Error::SessionTokenGeneration)?;
-    let (session_id, expires_at): (Uuid, jiff_sqlx::Timestamp) = sqlx::query_as(ISSUE_SESSION_SQL)
-        .bind(challenge.user_id)
-        .bind(challenge.org_id)
-        .bind(challenge.app_id)
-        .bind(SessionState::Issued)
-        .bind(ttl.as_secs())
-        .bind(&token.digest().as_bytes()[..])
-        .bind(challenge.credential_id)
-        .bind(challenge.identity_id)
-        .bind([if challenge.kind == "oidc" { "fed" } else { "pwd" }, factor.amr])
-        .fetch_one(&mut **tx)
-        .await?;
+    let session = NewSession {
+        user_id: challenge.user_id,
+        org_id: challenge.org_id,
+        app_id: challenge.app_id,
+        credential_id: challenge.credential_id,
+        identity_id: challenge.identity_id,
+        amr: &[if challenge.kind == "oidc" { "fed" } else { "pwd" }, factor.amr],
+    };
+    let issued = issue_session(tx, session, ttl, identity_verified).await?;
     if let Some(credential) = factor.credential {
         sqlx::query("UPDATE sessions SET factor_credential_id = $2 WHERE id = $1")
-            .bind(session_id)
+            .bind(issued.session_id)
             .bind(credential)
             .execute(&mut **tx)
             .await?;
     }
-    Ok(LoginResult {
-        session_id,
-        user_id: challenge.user_id,
-        token,
-        expires_at: expires_at.to_jiff(),
-        identity_verified,
-    })
+    Ok(issued)
 }

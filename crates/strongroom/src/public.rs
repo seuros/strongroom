@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::client::{
-    BaseUrlError, HttpTransport, InvalidNamespace, Method, TransportError, WireRequest,
+    BaseUrlError, ErrorBody, HttpTransport, InvalidNamespace, Method, TransportError, WireRequest,
     WireResponse,
 };
 use crate::login::{LoginResponse, MfaRequired, SessionIssued};
@@ -174,13 +174,7 @@ impl PublicError {
     /// Maps a non-success answer to its documented meaning.
     #[must_use]
     pub fn from_answer(status: u16, body: &[u8], retry_after: Option<Duration>) -> Self {
-        #[derive(Deserialize)]
-        struct Body {
-            error: Option<String>,
-            reason: Option<String>,
-        }
-        let Body { error, reason } =
-            serde_json::from_slice(body).unwrap_or(Body { error: None, reason: None });
+        let ErrorBody { error, reason } = ErrorBody::parse(body);
         let wait = retry_after.unwrap_or(Duration::from_secs(1));
         match (status, error.as_deref()) {
             (400, other) => Self::InvalidRequest { reason: other.map(str::to_owned) },

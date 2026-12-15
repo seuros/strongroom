@@ -50,6 +50,15 @@ fn rotated(outcome: Rotation) -> IssuedSession {
     }
 }
 
+/// Asserts the plain credential refusal, which says nothing about why.
+fn refused<T>(result: Result<T, Error>) {
+    match result {
+        Err(Error::Auth(AuthError::InvalidCredentials)) => {}
+        Err(other) => panic!("expected a credential refusal, got {other:?}"),
+        Ok(_) => panic!("expected a credential refusal, got success"),
+    }
+}
+
 #[path = "postgres/account_control.rs"]
 mod account_control;
 #[path = "postgres/admin_factors.rs"]

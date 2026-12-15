@@ -888,15 +888,18 @@ fn feed_query(query: Option<&str>) -> Result<(Option<EventCursor>, EventLimit), 
                 after = Some(cursor.parse::<EventCursor>().map_err(|_| INVALID)?);
             }
             ("limit", value) if limit.is_none() => {
-                let canonical =
-                    value.bytes().all(|b| b.is_ascii_digit()) && !value.starts_with('0');
-                let parsed = value.parse().ok().filter(|_| canonical).and_then(EventLimit::new);
-                limit = Some(parsed.ok_or(INVALID)?);
+                limit = Some(page_size(value).and_then(EventLimit::new).ok_or(INVALID)?);
             }
             _ => return Err(INVALID),
         }
     }
     Ok((after, limit.unwrap_or(EventLimit::DEFAULT)))
+}
+
+/// A page size as the query spells it: decimal digits, no sign, no leading zero.
+fn page_size(value: &str) -> Option<u16> {
+    let canonical = value.bytes().all(|b| b.is_ascii_digit()) && !value.starts_with('0');
+    value.parse().ok().filter(|_| canonical)
 }
 
 impl From<&RegistrationReceipt> for RegistrationResponse {

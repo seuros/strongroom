@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use super::{HttpAnswer, OAuthError, pairs, single, unavailable};
+use super::{ClientForm, HttpAnswer, OAuthError, unavailable};
 use crate::client::{ServiceClient, ServiceError, Transport};
 
 /// A parsed revocation request. `Debug` never shows the token.
@@ -35,21 +35,11 @@ impl std::fmt::Debug for RevocationRequest {
 /// `invalid_request` (a missing, empty or repeated parameter),
 /// `invalid_client` (a client secret: only public clients exist).
 pub fn parse(body: &[u8]) -> Result<RevocationRequest, OAuthError> {
-    let input = std::str::from_utf8(body).map_err(|_| OAuthError::invalid_request())?;
-    let pairs = pairs(input);
-    let one = |name: &str| single(&pairs, name).map_err(|()| OAuthError::invalid_request());
-    let required = |name: &str| {
-        one(name)?.filter(|value| !value.is_empty()).ok_or_else(OAuthError::invalid_request)
-    };
-    if one("client_secret")?.is_some() {
-        return Err(
-            OAuthError::new(401, "invalid_client").described("only public clients are supported")
-        );
-    }
-    one("token_type_hint")?;
+    let form = ClientForm::parse(body)?;
+    form.one("token_type_hint")?;
     Ok(RevocationRequest {
-        client_id: required("client_id")?.to_owned(),
-        token: required("token")?.to_owned(),
+        client_id: form.required("client_id")?.to_owned(),
+        token: form.required("token")?.to_owned(),
     })
 }
 

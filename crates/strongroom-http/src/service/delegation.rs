@@ -29,16 +29,16 @@ use strongroom_core::auth::delegation::{
     register_client, revoke_grant, revoke_token,
 };
 use strongroom_core::auth::personal_token::{
-    PersonalTokenExtension, PersonalTokenIssue, PersonalTokenRequest, PersonalTokenRevocation,
-    PersonalTokenSummary, create_personal_token, list_personal_tokens, renew_personal_token,
-    revoke_personal_token, rotate_personal_token,
+    IssuedPersonalToken, PersonalTokenExtension, PersonalTokenIssue, PersonalTokenRequest,
+    PersonalTokenRevocation, PersonalTokenSummary, create_personal_token, list_personal_tokens,
+    renew_personal_token, revoke_personal_token, rotate_personal_token,
 };
 use strongroom_core::auth::session::{SessionScope, SessionToken};
 use strongroom_core::config::{Config, DelegationConfig};
 use uuid::Uuid;
 
 use super::documents::{Documents, Refusal};
-use super::{ServiceAccount, ServiceState, parsed_as};
+use super::{ServiceAccount, ServiceState, page_size, parsed_as};
 use crate::fetch::Fetcher;
 use crate::metrics::DelegationOutcome;
 use crate::public::admission::{Limiter, RouteBudget};
@@ -498,13 +498,7 @@ async fn personal(ctx: Context<'_>, route: Route, req: Request) -> Result<Respon
             };
             match db.run(|pool| create_personal_token(pool, scope, policy, request)).await? {
                 PersonalTokenIssue::Issued(issued) => {
-                    let token = issued.token.expose();
-                    let body = PersonalTokenResponse {
-                        token_id: issued.token_id,
-                        token: &token,
-                        expires_at: issued.expires_at,
-                    };
-                    Ok(json(StatusCode::CREATED, body, None))
+                    Ok(personal_token(StatusCode::CREATED, &issued))
                 }
                 PersonalTokenIssue::InvalidSession => Err(INVALID_SESSION),
                 PersonalTokenIssue::InvalidTarget => Err(INVALID_TARGET),
@@ -537,13 +531,7 @@ async fn personal(ctx: Context<'_>, route: Route, req: Request) -> Result<Respon
                     Ok(json(StatusCode::OK, Renewed { expires_at }, None))
                 }
                 PersonalTokenExtension::Rotated(issued) => {
-                    let token = issued.token.expose();
-                    let body = PersonalTokenResponse {
-                        token_id: issued.token_id,
-                        token: &token,
-                        expires_at: issued.expires_at,
-                    };
-                    Ok(json(StatusCode::OK, body, None))
+                    Ok(personal_token(StatusCode::OK, &issued))
                 }
                 PersonalTokenExtension::NotFound => Err(NOT_FOUND),
                 PersonalTokenExtension::InvalidSession => Err(INVALID_SESSION),
@@ -589,10 +577,7 @@ fn list_query(req: &Request) -> Result<(Uuid, Option<ListCursor>, ListLimit), Ap
                 cursor = Some(wire.parse::<ListCursor>().map_err(|_| INVALID)?);
             }
             ("limit", value) if limit.is_none() => {
-                let canonical =
-                    value.bytes().all(|b| b.is_ascii_digit()) && !value.starts_with('0');
-                let parsed = value.parse().ok().filter(|_| canonical).and_then(ListLimit::new);
-                limit = Some(parsed.ok_or(INVALID)?);
+                limit = Some(page_size(value).and_then(ListLimit::new).ok_or(INVALID)?);
             }
             _ => return Err(INVALID),
         }
@@ -636,6 +621,17 @@ fn granted(grant: &IssuedGrant) -> Response {
         scope: &grant.scope,
     };
     json(StatusCode::OK, body, None)
+}
+
+/// A personal token's secret, shown this once.
+fn personal_token(status: StatusCode, issued: &IssuedPersonalToken) -> Response {
+    let token = issued.token.expose();
+    let body = PersonalTokenResponse {
+        token_id: issued.token_id,
+        token: &token,
+        expires_at: issued.expires_at,
+    };
+    json(status, body, None)
 }
 
 fn no_content() -> Response {

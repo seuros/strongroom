@@ -3,7 +3,7 @@
 use std::fmt;
 
 use jiff::Timestamp;
-use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::auth::password::{
@@ -134,7 +134,7 @@ SELECT id FROM upgraded";
 ///
 /// The expiry is computed and returned by the database, so the caller reports
 /// exactly the stored microsecond value rather than an app-clock estimate.
-pub(super) const ISSUE_SESSION_SQL: &str = "\
+const ISSUE_SESSION_SQL: &str = "\
 WITH issued AS (
     INSERT INTO sessions
         (user_id, org_id, app_id, state, issued_at, expires_at, created_at, updated_at,
@@ -150,6 +150,46 @@ WITH issued AS (
     FROM issued
 )
 SELECT id, expires_at FROM issued";
+
+/// A session to issue: whose, in which namespace, the credential and identity
+/// it is bound to, and the methods that proved it (`amr`).
+pub(super) struct NewSession<'a> {
+    pub user_id: Uuid,
+    pub org_id: Uuid,
+    pub app_id: Uuid,
+    pub credential_id: Uuid,
+    pub identity_id: Uuid,
+    pub amr: &'a [&'a str],
+}
+
+/// Issues `session` for `ttl` with a fresh token, through [`ISSUE_SESSION_SQL`].
+pub(super) async fn issue_session(
+    conn: &mut PgConnection,
+    session: NewSession<'_>,
+    ttl: SessionTtl,
+    identity_verified: bool,
+) -> Result<LoginResult, Error> {
+    let token = SessionToken::generate().map_err(|_| Error::SessionTokenGeneration)?;
+    let (session_id, expires_at): (Uuid, jiff_sqlx::Timestamp) = sqlx::query_as(ISSUE_SESSION_SQL)
+        .bind(session.user_id)
+        .bind(session.org_id)
+        .bind(session.app_id)
+        .bind(SessionState::Issued)
+        .bind(ttl.as_secs())
+        .bind(&token.digest().as_bytes()[..])
+        .bind(session.credential_id)
+        .bind(session.identity_id)
+        .bind(session.amr)
+        .fetch_one(conn)
+        .await?;
+    Ok(LoginResult {
+        session_id,
+        user_id: session.user_id,
+        expires_at: expires_at.to_jiff(),
+        token,
+        identity_verified,
+    })
+}
 
 /// Verifies a password login and issues a session under `policy`.
 ///
@@ -303,30 +343,18 @@ async fn attempt_login(
         return Ok(Some(PasswordLogin::MfaRequired(challenge)));
     }
 
-    let token = SessionToken::generate().map_err(|_| Error::SessionTokenGeneration)?;
-    let digest = token.digest();
-    let (session_id, expires_at): (Uuid, jiff_sqlx::Timestamp) = sqlx::query_as(ISSUE_SESSION_SQL)
-        .bind(locked.user_id)
-        .bind(request.org_id)
-        .bind(request.app_id)
-        .bind(SessionState::Issued)
-        .bind(policy.ttl.as_secs())
-        .bind(&digest.as_bytes()[..])
-        .bind(locked.credential_id)
-        .bind(locked.identity_id)
-        .bind(["pwd"])
-        .fetch_one(&mut *tx)
-        .await?;
-
-    tx.commit().await?;
-
-    Ok(Some(PasswordLogin::Session(LoginResult {
-        session_id,
+    let session = NewSession {
         user_id: locked.user_id,
-        expires_at: expires_at.to_jiff(),
-        token,
-        identity_verified: locked.identity_state == IdentityState::Verified,
-    })))
+        org_id: request.org_id,
+        app_id: request.app_id,
+        credential_id: locked.credential_id,
+        identity_id: locked.identity_id,
+        amr: &["pwd"],
+    };
+    let verified = locked.identity_state == IdentityState::Verified;
+    let issued = issue_session(&mut tx, session, policy.ttl, verified).await?;
+    tx.commit().await?;
+    Ok(Some(PasswordLogin::Session(issued)))
 }
 
 pub(super) async fn has_login_factor(

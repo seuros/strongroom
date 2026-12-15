@@ -7,7 +7,8 @@ use uuid::Uuid;
 pub use webauthn_rs::prelude::Webauthn as RelyingParty;
 use webauthn_rs::prelude::{AuthenticationResult, Passkey, Webauthn, WebauthnError};
 
-use super::login::{ISSUE_SESSION_SQL, LoginResult};
+use super::events::record_app_rejection;
+use super::login::{LoginResult, NewSession, issue_session};
 use super::session::{SessionScope, SessionToken};
 use crate::config::SessionTtl;
 use crate::{AuthError, Error};
@@ -103,13 +104,7 @@ pub async fn record_rejection(
     scope: SessionScope,
     reason: &'static str,
 ) -> Result<(), Error> {
-    sqlx::query(
-        "INSERT INTO events (org_id, app_id, actor_type, subject_type, subject_id, event_type, at, meta)
-         SELECT org_id, id, 'system', 'app', id, 'PasskeyRejected', clock_timestamp(),
-                jsonb_build_object('reason', $3::text)
-         FROM apps WHERE org_id = $1 AND id = $2",
-    ).bind(scope.org_id).bind(scope.app_id).bind(reason).execute(pool).await?;
-    Ok(())
+    record_app_rejection(pool, scope, "PasskeyRejected", reason).await
 }
 
 /// Starts discoverable authentication, storing state only on the server.
@@ -261,27 +256,17 @@ pub async fn finish_login(
         return Err(refused());
     }
     event(&mut tx, scope, user, id, "PasskeyLogin").await?;
-    let token = SessionToken::generate().map_err(|_| Error::SessionTokenGeneration)?;
-    let (session_id, expiry): (Uuid, jiff_sqlx::Timestamp) = sqlx::query_as(ISSUE_SESSION_SQL)
-        .bind(user)
-        .bind(scope.org_id)
-        .bind(scope.app_id)
-        .bind(crate::machines::session::SessionState::Issued)
-        .bind(ttl.as_secs())
-        .bind(&token.digest().as_bytes()[..])
-        .bind(id)
-        .bind(identity)
-        .bind(["hwk"])
-        .fetch_one(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(LoginResult {
-        session_id,
+    let session = NewSession {
         user_id: user,
-        expires_at: expiry.to_jiff(),
-        token,
-        identity_verified: true,
-    })
+        org_id: scope.org_id,
+        app_id: scope.app_id,
+        credential_id: id,
+        identity_id: identity,
+        amr: &["hwk"],
+    };
+    let issued = issue_session(&mut tx, session, ttl, true).await?;
+    tx.commit().await?;
+    Ok(issued)
 }
 
 const fn counter_valid(previous: i64, next: i64) -> bool {

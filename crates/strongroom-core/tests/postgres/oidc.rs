@@ -162,14 +162,6 @@ async fn federated_member(pool: &PgPool, subject: &str) -> LoginResult {
     login
 }
 
-fn refused<T>(result: Result<T, Error>) {
-    match result {
-        Err(Error::Auth(AuthError::InvalidCredentials)) => {}
-        Err(other) => panic!("expected a credential refusal, got {other:?}"),
-        Ok(_) => panic!("expected a credential refusal, got success"),
-    }
-}
-
 /// Row counts for every table a federated login or signup may write.
 async fn footprint(pool: &PgPool) -> [i64; 8] {
     let row: (i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(

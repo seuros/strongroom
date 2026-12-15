@@ -168,13 +168,7 @@ impl ServiceError {
     /// Maps a non-success answer to its documented code.
     #[must_use]
     pub fn from_answer(status: u16, body: &[u8], retry_after: Option<Duration>) -> Self {
-        #[derive(serde::Deserialize)]
-        struct Body {
-            error: Option<String>,
-            reason: Option<String>,
-        }
-        let Body { error, reason } =
-            serde_json::from_slice(body).unwrap_or(Body { error: None, reason: None });
+        let ErrorBody { error, reason } = ErrorBody::parse(body);
         let wait = retry_after.unwrap_or(Duration::from_secs(1));
         match (status, error.as_deref()) {
             (400, Some("invalid_grant")) => Self::InvalidGrant,
@@ -198,6 +192,20 @@ impl ServiceError {
             (503, _) => Self::Busy { retry_after: wait },
             (status, code) => Self::Unexpected { status, code: code.map(str::to_owned) },
         }
+    }
+}
+
+/// A refusal's `error` code and `reason`, on both listeners; neither when the
+/// body is not the documented JSON.
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct ErrorBody {
+    pub error: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl ErrorBody {
+    pub(crate) fn parse(body: &[u8]) -> Self {
+        serde_json::from_slice(body).unwrap_or_default()
     }
 }
 
@@ -300,6 +308,16 @@ impl<T: Transport> ServiceClient<T> {
 
     async fn get<R: DeserializeOwned>(&self, path: &str) -> Result<R, ServiceError> {
         decode(&self.call(Method::Get, path, None).await?)
+    }
+
+    /// A revocation's answer: whether anything live ended.
+    async fn revoked(&self, path: &str, body: &serde_json::Value) -> Result<bool, ServiceError> {
+        #[derive(serde::Deserialize)]
+        struct Revoked {
+            revoked: bool,
+        }
+        let answer: Revoked = self.post(path, body).await?;
+        Ok(answer.revoked)
     }
 
     // Accounts.
@@ -437,13 +455,8 @@ impl<T: Transport> ServiceClient<T> {
         user_id: Uuid,
         family_id: Uuid,
     ) -> Result<bool, ServiceError> {
-        #[derive(serde::Deserialize)]
-        struct Revoked {
-            revoked: bool,
-        }
         let body = serde_json::json!({ "user_id": user_id, "family_id": family_id });
-        let answer: Revoked = self.post("/sessions/revocations", &body).await?;
-        Ok(answer.revoked)
+        self.revoked("/sessions/revocations", &body).await
     }
 
     /// `POST /revocations`: sign the member out everywhere (which also ends
@@ -619,13 +632,8 @@ impl<T: Transport> ServiceClient<T> {
     ///
     /// `invalid_request`, `429`, `503`.
     pub async fn revoke_token(&self, client_id: &str, token: &str) -> Result<bool, ServiceError> {
-        #[derive(serde::Deserialize)]
-        struct Revoked {
-            revoked: bool,
-        }
         let body = serde_json::json!({ "client_id": client_id, "token": token });
-        let answer: Revoked = self.post("/delegation/token-revocations", &body).await?;
-        Ok(answer.revoked)
+        self.revoked("/delegation/token-revocations", &body).await
     }
 
     /// `POST /delegation/grants/revocations`: the member ends one grant of
@@ -637,13 +645,8 @@ impl<T: Transport> ServiceClient<T> {
     ///
     /// `invalid_request`, `429`, `503`.
     pub async fn revoke_grant(&self, user_id: Uuid, grant_id: Uuid) -> Result<bool, ServiceError> {
-        #[derive(serde::Deserialize)]
-        struct Revoked {
-            revoked: bool,
-        }
         let body = serde_json::json!({ "user_id": user_id, "grant_id": grant_id });
-        let answer: Revoked = self.post("/delegation/grants/revocations", &body).await?;
-        Ok(answer.revoked)
+        self.revoked("/delegation/grants/revocations", &body).await
     }
 
     /// `POST /delegation/revocations`: disconnect a client for a member. Mint

@@ -118,16 +118,10 @@ pub struct PersonalTokenSummary {
     pub last_used_at: Option<Timestamp>,
 }
 
+/// What [`CREATE_SQL`] and [`EXTEND_SQL`] answer: an outcome, and the token
+/// when one was issued or renewed.
 #[derive(FromRow)]
-struct IssueRow {
-    outcome: String,
-    token_id: Option<Uuid>,
-    user_id: Option<Uuid>,
-    expires_at: Option<jiff_sqlx::Timestamp>,
-}
-
-#[derive(FromRow)]
-struct ExtendRow {
+struct OutcomeRow {
     outcome: String,
     token_id: Option<Uuid>,
     user_id: Option<Uuid>,
@@ -189,7 +183,7 @@ pub async fn create_personal_token(
     }
     let token = PersonalAccessToken::generate()?;
     let mut tx = begin(pool).await?;
-    let row: IssueRow = sqlx::query_as(CREATE_SQL)
+    let row: OutcomeRow = sqlx::query_as(CREATE_SQL)
         .bind(scope.org_id)
         .bind(scope.app_id)
         .bind(&request.session.digest().as_bytes()[..])
@@ -267,7 +261,7 @@ async fn extend(
 ) -> Result<PersonalTokenExtension, DelegationError> {
     let digest = replacement.as_ref().map(PersonalAccessToken::digest);
     let mut tx = begin(pool).await?;
-    let row: ExtendRow = sqlx::query_as(EXTEND_SQL)
+    let row: OutcomeRow = sqlx::query_as(EXTEND_SQL)
         .bind(scope.org_id)
         .bind(scope.app_id)
         .bind(&session.digest().as_bytes()[..])

@@ -25,6 +25,23 @@ use crate::error::Error;
 /// new one needs no index rebuild.
 pub const FEED_EXCLUDED: [&str; 2] = ["Issue", "Rotate"];
 
+/// Records a refused ceremony as the app's `event` (`PasskeyRejected`,
+/// `OidcRejected`), with `reason` and nothing the caller presented.
+pub(super) async fn record_app_rejection(
+    pool: &PgPool,
+    scope: SessionScope,
+    event: &'static str,
+    reason: &'static str,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO events (org_id, app_id, actor_type, subject_type, subject_id, event_type, at, meta)
+         SELECT org_id, id, 'system', 'app', id, $3, clock_timestamp(),
+                jsonb_build_object('reason', $4::text)
+         FROM apps WHERE org_id = $1 AND id = $2",
+    ).bind(scope.org_id).bind(scope.app_id).bind(event).bind(reason).execute(pool).await?;
+    Ok(())
+}
+
 /// A position in the feed: after this event. Opaque on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventCursor {

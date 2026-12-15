@@ -56,14 +56,6 @@ const fn no_proof() -> rp::StepUp<'static> {
     rp::StepUp { password: None, code: None, key: None, passkey: None }
 }
 
-fn refused<T>(result: Result<T, Error>) {
-    match result {
-        Err(Error::Auth(AuthError::InvalidCredentials)) => {}
-        Err(other) => panic!("expected a credential refusal, got {other:?}"),
-        Ok(_) => panic!("expected a credential refusal, got success"),
-    }
-}
-
 /// A software authenticator. `Clone` copies its keys and its signature counter,
 /// the way a cloned hardware key would.
 struct Device(SoftToken);

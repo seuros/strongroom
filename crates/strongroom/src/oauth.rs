@@ -400,5 +400,37 @@ pub(crate) fn single<'a>(pairs: &'a [(String, String)], name: &str) -> Result<Op
     }
 }
 
+/// A public client's form body to the token or revocation endpoint.
+struct ClientForm(Vec<(String, String)>);
+
+impl ClientForm {
+    /// `invalid_request` unless UTF-8; `invalid_client` for a client secret:
+    /// only public clients exist.
+    fn parse(body: &[u8]) -> Result<Self, OAuthError> {
+        let input = std::str::from_utf8(body).map_err(|_| OAuthError::invalid_request())?;
+        let form = Self(pairs(input));
+        if form.one("client_secret")?.is_some() {
+            return Err(OAuthError::new(401, "invalid_client")
+                .described("only public clients are supported"));
+        }
+        Ok(form)
+    }
+
+    /// The value of `name`, if any; a repeated one is `invalid_request`.
+    fn one(&self, name: &str) -> Result<Option<&str>, OAuthError> {
+        single(&self.0, name).map_err(|()| OAuthError::invalid_request())
+    }
+
+    /// The one non-empty value of `name`, or `invalid_request`.
+    fn required(&self, name: &str) -> Result<&str, OAuthError> {
+        self.one(name)?.filter(|value| !value.is_empty()).ok_or_else(OAuthError::invalid_request)
+    }
+
+    /// Every value of `name`, in order.
+    fn all(&self, name: &str) -> Vec<String> {
+        self.0.iter().filter(|(key, _)| key == name).map(|(_, value)| value.clone()).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -4,12 +4,12 @@ use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::VerifiedIdentity;
+use crate::auth::events::record_app_rejection;
 use crate::auth::login::{
-    ISSUE_SESSION_SQL, LoginResult, PasswordLogin, has_login_factor, second_factor,
+    LoginResult, NewSession, PasswordLogin, has_login_factor, issue_session, second_factor,
 };
 use crate::auth::session::{SessionScope, SessionToken};
 use crate::config::SessionTtl;
-use crate::machines::session::SessionState;
 use crate::{AuthError, Error};
 
 #[derive(FromRow)]
@@ -78,13 +78,7 @@ pub async fn record_rejection(
     scope: SessionScope,
     reason: &'static str,
 ) -> Result<(), Error> {
-    sqlx::query(
-        "INSERT INTO events (org_id, app_id, actor_type, subject_type, subject_id, event_type, at, meta)
-         SELECT org_id, id, 'system', 'app', id, 'OidcRejected', clock_timestamp(),
-                jsonb_build_object('reason', $3::text)
-         FROM apps WHERE org_id = $1 AND id = $2",
-    ).bind(scope.org_id).bind(scope.app_id).bind(reason).execute(pool).await?;
-    Ok(())
+    record_app_rejection(pool, scope, "OidcRejected", reason).await
 }
 
 const SIGNUP: &str = "\
@@ -204,26 +198,15 @@ async fn issue(
     ttl: SessionTtl,
     binding: Binding,
 ) -> Result<LoginResult, Error> {
-    let token = SessionToken::generate().map_err(|_| Error::SessionTokenGeneration)?;
-    let (session_id, expires_at): (Uuid, jiff_sqlx::Timestamp) = sqlx::query_as(ISSUE_SESSION_SQL)
-        .bind(binding.user_id)
-        .bind(scope.org_id)
-        .bind(scope.app_id)
-        .bind(SessionState::Issued)
-        .bind(ttl.as_secs())
-        .bind(&token.digest().as_bytes()[..])
-        .bind(binding.credential_id)
-        .bind(binding.identity_id)
-        .bind(["fed"])
-        .fetch_one(&mut **tx)
-        .await?;
-    Ok(LoginResult {
-        session_id,
+    let session = NewSession {
         user_id: binding.user_id,
-        expires_at: expires_at.to_jiff(),
-        token,
-        identity_verified: true,
-    })
+        org_id: scope.org_id,
+        app_id: scope.app_id,
+        credential_id: binding.credential_id,
+        identity_id: binding.identity_id,
+        amr: &["fed"],
+    };
+    issue_session(tx, session, ttl, true).await
 }
 
 /// Fresh proof supplied with a credential-management request.
