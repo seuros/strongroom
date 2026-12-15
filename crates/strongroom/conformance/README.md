@@ -60,8 +60,10 @@ a document only checks the list is there.
   `not_json` (not a JSON object), `client_id_mismatch` (`client_id` missing or
   not the URL byte for byte), `shared_secret` (`client_secret` or
   `client_secret_expires_at` present), `profile` (anything `registration.json`
-  would refuse) and `too_large` (over 5120 bytes; no vector, a runner checks it
-  with its own padding).
+  would refuse, with two allowances: another `token_endpoint_auth_method` is
+  accepted when `token_endpoint_auth_methods_supported` lists `none`, and
+  grant types beside `authorization_code` are ignored) and `too_large` (over
+  5120 bytes; no vector, a runner checks it with its own padding).
 
 ## `authorization.json`
 

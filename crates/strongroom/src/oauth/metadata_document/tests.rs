@@ -83,6 +83,49 @@ fn a_document_holds_no_secret_and_stays_in_the_profile() {
     assert_eq!(validate(URL, &body).expect_err("auth method").code(), "profile");
 }
 
+/// One document describes its client to every authorization server, so it
+/// may prefer a method and list grants this one does not have.
+#[test]
+fn a_document_that_can_be_a_public_client_is_one_here() {
+    let body = document(|document| {
+        document.insert("token_endpoint_auth_method".to_owned(), json!("private_key_jwt"));
+        document.insert(
+            "token_endpoint_auth_methods_supported".to_owned(),
+            json!(["none", "private_key_jwt"]),
+        );
+        document.insert(
+            "grant_types".to_owned(),
+            json!([
+                "authorization_code",
+                "refresh_token",
+                "urn:ietf:params:oauth:grant-type:jwt-bearer"
+            ]),
+        );
+        document.insert("jwks_uri".to_owned(), json!("https://app.example.test/jwks.json"));
+    });
+    assert!(validate(URL, &body).is_ok());
+
+    for (key, value) in [
+        ("token_endpoint_auth_methods_supported", json!(["private_key_jwt"])),
+        ("token_endpoint_auth_methods_supported", json!(["none", 1])),
+        ("token_endpoint_auth_methods_supported", json!("none")),
+    ] {
+        let body = document(|document| {
+            document.insert("token_endpoint_auth_method".to_owned(), json!("private_key_jwt"));
+            document.insert(key.to_owned(), value.clone());
+        });
+        assert_eq!(validate(URL, &body).expect_err(key).code(), "profile", "{value}");
+    }
+    for grants in
+        [json!(["refresh_token"]), json!(["authorization_code", 1]), json!("authorization_code")]
+    {
+        let body = document(|document| {
+            document.insert("grant_types".to_owned(), grants.clone());
+        });
+        assert_eq!(validate(URL, &body).expect_err("grants").code(), "profile", "{grants}");
+    }
+}
+
 #[test]
 fn only_a_small_json_object_is_read() {
     assert_eq!(validate(URL, b"[]"), Err(DocumentError::NotJson));

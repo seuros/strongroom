@@ -4,6 +4,13 @@
 //! defaults an omitted one to `client_secret_basic`); `grant_types` a subset
 //! of `authorization_code` and `refresh_token`; `response_types` of `code`;
 //! one to five redirect URIs under the shared rules.
+//!
+//! A Client ID Metadata Document meets the same profile with two allowances,
+//! because one document describes its client to every authorization server
+//! and is not a request to this one: it may prefer another
+//! `token_endpoint_auth_method` when its
+//! `token_endpoint_auth_methods_supported` lists `none`, and it may list
+//! grant types beside `authorization_code` that are never issued here.
 
 use serde_json::{Value, json};
 
@@ -30,7 +37,18 @@ pub fn validate(body: &[u8]) -> Result<ClientMetadata, OAuthError> {
     let Ok(Value::Object(metadata)) = serde_json::from_slice::<Value>(body) else {
         return Err(INVALID_METADATA.described("the body must be a JSON object"));
     };
-    profile(&metadata, |redirect_uris| default_name(&redirect_uris[0]))
+    profile(&metadata, Source::Registration, |redirect_uris| default_name(&redirect_uris[0]))
+}
+
+/// How the metadata reached Strongroom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    /// A registration request: the client asks this server, and is held to
+    /// exactly what it can have.
+    Registration,
+    /// A Client ID Metadata Document: one description for every server, so
+    /// it must only allow the public-client flow, not name it alone.
+    Document,
 }
 
 /// The profile every client's metadata meets, however the client is known: a
@@ -38,14 +56,32 @@ pub fn validate(body: &[u8]) -> Result<ClientMetadata, OAuthError> {
 /// labels a client that gives no `client_name`, from its redirect URIs.
 pub(super) fn profile(
     metadata: &serde_json::Map<String, Value>,
+    source: Source,
     unnamed: impl FnOnce(&[String]) -> String,
 ) -> Result<ClientMetadata, OAuthError> {
-    match metadata.get("token_endpoint_auth_method") {
-        Some(Value::String(method)) if method == "none" => {}
-        _ => {
-            return Err(INVALID_METADATA
-                .described("token_endpoint_auth_method must be present and \"none\""));
-        }
+    // An array of strings, one of them `wanted`.
+    let lists = |field: &str, wanted: &str| {
+        matches!(
+            metadata.get(field),
+            Some(Value::Array(values))
+                if values.iter().all(Value::is_string)
+                    && values.iter().any(|value| value == wanted)
+        )
+    };
+    let public = matches!(metadata.get("token_endpoint_auth_method"), Some(Value::String(method)) if method == "none");
+    // A document that prefers a signed assertion elsewhere can still say it
+    // works as a public client: the method this server advertises and uses.
+    let may_be_public =
+        source == Source::Document && lists("token_endpoint_auth_methods_supported", "none");
+    if !public && !may_be_public {
+        return Err(match source {
+            Source::Registration => INVALID_METADATA
+                .described("token_endpoint_auth_method must be present and \"none\""),
+            Source::Document => INVALID_METADATA.described(
+                "token_endpoint_auth_method must be \"none\", or \
+                 token_endpoint_auth_methods_supported must list \"none\"",
+            ),
+        });
     }
     let subset = |field: &str, allowed: &[&str]| match metadata.get(field) {
         None => true,
@@ -54,9 +90,23 @@ pub(super) fn profile(
         }
         Some(_) => false,
     };
-    if !subset("grant_types", &["authorization_code", "refresh_token"]) {
-        return Err(INVALID_METADATA
-            .described("grant_types must be a subset of authorization_code and refresh_token"));
+    match source {
+        Source::Registration => {
+            if !subset("grant_types", &["authorization_code", "refresh_token"]) {
+                return Err(INVALID_METADATA.described(
+                    "grant_types must be a subset of authorization_code and refresh_token",
+                ));
+            }
+        }
+        // Whatever else the client can do elsewhere, here it gets the
+        // authorization code grant and its refresh tokens, so it must be
+        // able to use the first.
+        Source::Document => {
+            if metadata.contains_key("grant_types") && !lists("grant_types", "authorization_code") {
+                return Err(INVALID_METADATA
+                    .described("grant_types must be strings and include authorization_code"));
+            }
+        }
     }
     if !subset("response_types", &["code"]) {
         return Err(INVALID_METADATA.described("response_types must be a subset of code"));

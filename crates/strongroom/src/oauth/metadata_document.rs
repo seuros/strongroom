@@ -7,12 +7,16 @@
 //! its own: its `client_id` is the URL it was fetched from, compared as a
 //! string, and it holds no shared secret. Fetching is Strongroom's business,
 //! never an adapter's: this module only judges the bytes.
+//!
+//! One document serves every authorization server its client meets, so it is
+//! read for what it allows, not for what it prefers; the two allowances are
+//! in [`registration`]. Such a client is still only ever a public client here.
 
 use std::fmt;
 
 use serde_json::Value;
 
-use super::registration::{self, ClientMetadata};
+use super::registration::{self, ClientMetadata, Source};
 
 /// Largest document read, in bytes: the draft's recommended ceiling (§6.6).
 pub const MAX_DOCUMENT_BYTES: usize = 5 * 1024;
@@ -83,9 +87,11 @@ pub fn validate(client_id: &str, body: &[u8]) -> Result<ClientMetadata, Document
     if document.contains_key("client_secret") || document.contains_key("client_secret_expires_at") {
         return Err(DocumentError::SharedSecret);
     }
-    registration::profile(&document, |_| host_name(client_id)).map_err(|refusal| {
-        DocumentError::Profile(refusal.description.unwrap_or("the client metadata was refused"))
-    })
+    registration::profile(&document, Source::Document, |_| host_name(client_id)).map_err(
+        |refusal| {
+            DocumentError::Profile(refusal.description.unwrap_or("the client metadata was refused"))
+        },
+    )
 }
 
 /// The identifier's host, when it can be a client name.

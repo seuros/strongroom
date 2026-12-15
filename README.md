@@ -1495,6 +1495,13 @@ registration profile (`token_endpoint_auth_method: "none"`, one to five
 redirect URIs, `authorization_code` and `refresh_token`, `code`). A document
 without a `client_name` is labelled by its URL's host.
 
+A document describes its client to every authorization server, so it is read
+for what it allows. A client that prefers another method, `private_key_jwt`
+for one, is accepted when its `token_endpoint_auth_methods_supported` lists
+`none`, and grant types beside `authorization_code` are ignored. It is a
+public client here all the same: PKCE, no assertion, and only the two grants
+above. ChatGPT's document is one of these.
+
 The fetch, because the URL comes from a stranger:
 
 - `https` only, to public addresses only. Loopback, private, link-local,
