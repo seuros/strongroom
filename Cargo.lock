@@ -3993,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "strongroom"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "base64ct",
  "getrandom 0.4.4",
@@ -4012,7 +4012,7 @@ dependencies = [
 
 [[package]]
 name = "strongroom-core"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "argon2",
  "base64ct",
@@ -4044,7 +4044,7 @@ dependencies = [
 
 [[package]]
 name = "strongroom-http"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "argon2",
  "base64ct",
@@ -4074,7 +4074,7 @@ dependencies = [
 
 [[package]]
 name = "strongroomd"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "jiff 0.2.46",
