@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/seuros/strongroom/compare/v0.19.0...v0.20.0) (2026-12-15)
+
+
+### Features
+
+* **strongroom-admin:** replace-password reaches a member by username ([556ef33](https://github.com/seuros/strongroom/commit/556ef334feeb1b6840ad9e8c98e250e1e082129f))
+
 ## [0.19.0](https://github.com/seuros/strongroom/compare/v0.18.0...v0.19.0) (2026-12-15)
 
 
