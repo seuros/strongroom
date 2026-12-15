@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.19.0](https://github.com/seuros/strongroom/compare/v0.18.0...v0.19.0) (2026-12-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* **strongroom-core:** fresh installs only, no upgrade paths
+
+### Features
+
+* **strongroom:** Client ID Metadata Documents may allow, not only prefer, the public-client flow ([cbb85d2](https://github.com/seuros/strongroom/commit/cbb85d2c085229e75127386c2d4645610fd638da))
+
+
+### Code Refactoring
+
+* **strongroom-core:** fresh installs only, no upgrade paths ([c24a1bd](https://github.com/seuros/strongroom/commit/c24a1bd5f2a94c7ed3cce44683f444458e0b6c97))
+
 ## [0.18.0](https://github.com/seuros/strongroom/compare/v0.17.0...v0.18.0) (2026-12-14)
 
 
