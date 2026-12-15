@@ -130,6 +130,15 @@ module Strongroom
         rescue IOError, SystemCallError
           nil
         end
+
+        # A client's form POST: its Content-Type values and bounded body,
+        # yielded once both are acceptable; otherwise `invalid_request`.
+        def form(env)
+          content_types = env.key?("CONTENT_TYPE") ? [env["CONTENT_TYPE"]] : []
+          return OAuthError.invalid_request(TokenEndpoint::FORM_ONLY).answer unless TokenEndpoint.form?(content_types)
+          data = body(env) or return OAuthError.invalid_request.answer
+          yield content_types, data
+        end
       end
 
       # `GET /.well-known/oauth-authorization-server` (RFC 8414).
@@ -178,13 +187,7 @@ module Strongroom
         private
 
         def allowed = %w[POST]
-
-        def answer(adapter, env)
-          content_types = env.key?("CONTENT_TYPE") ? [env["CONTENT_TYPE"]] : []
-          return OAuthError.invalid_request(TokenEndpoint::FORM_ONLY).answer unless TokenEndpoint.form?(content_types)
-          data = body(env) or return OAuthError.invalid_request.answer
-          adapter.token(content_types, data)
-        end
+        def answer(adapter, env) = form(env) { |content_types, data| adapter.token(content_types, data) }
       end
 
       # `POST /oauth/revoke` (RFC 7009).
@@ -192,13 +195,7 @@ module Strongroom
         private
 
         def allowed = %w[POST]
-
-        def answer(adapter, env)
-          content_types = env.key?("CONTENT_TYPE") ? [env["CONTENT_TYPE"]] : []
-          return OAuthError.invalid_request(TokenEndpoint::FORM_ONLY).answer unless TokenEndpoint.form?(content_types)
-          data = body(env) or return OAuthError.invalid_request.answer
-          adapter.revoke(content_types, data)
-        end
+        def answer(adapter, env) = form(env) { |content_types, data| adapter.revoke(content_types, data) }
       end
     end
   end

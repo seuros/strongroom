@@ -51,8 +51,12 @@ module Strongroom
         charset.casecmp?("utf-8")
       end
 
-      # The parsed request, or the `OAuthError` to answer.
-      def parse(body)
+      # A public client's form body, as the token and revocation endpoints
+      # read it. Yields `one` (a parameter's single value, nil when absent),
+      # `required` (one present and non-empty) and every pair, and answers
+      # what the block does; a body that is not UTF-8, a repeated or missing
+      # required parameter, or any client secret is the `OAuthError` instead.
+      def public_client_form(body)
         text = body.to_s.dup.force_encoding(Encoding::UTF_8)
         return OAuthError.invalid_request unless text.valid_encoding?
         pairs = Form.pairs(text)
@@ -62,6 +66,13 @@ module Strongroom
           unless one.("client_secret").nil?
             next OAuthError.new(status: 401, error: "invalid_client", description: "only public clients are supported")
           end
+          yield one, required, pairs
+        end
+      end
+
+      # The parsed request, or the `OAuthError` to answer.
+      def parse(body)
+        public_client_form(body) do |one, required, pairs|
           resources = pairs.filter_map { |key, value| value if key == "resource" }.freeze
           case required.("grant_type")
           when "authorization_code"

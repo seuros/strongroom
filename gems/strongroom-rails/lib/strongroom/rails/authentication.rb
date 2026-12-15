@@ -40,34 +40,19 @@ module Strongroom
       end
 
       def strongroom_login(namespace:, identity:, password:, identity_kind: "email")
-        strongroom_verify_mutation!(:post)
-        strongroom_forget_delegation_binding
-        account = strongroom_registry.fetch(namespace)
-        issued = account.client.login(identity: identity, password: password, identity_kind: identity_kind)
-        return issued if issued.is_a?(Client::MfaRequired)
-        strongroom_publish(account, issued)
-      ensure
-        strongroom_resolver.forget(namespace)
+        strongroom_sign_in(namespace) do |client|
+          client.login(identity: identity, password: password, identity_kind: identity_kind)
+        end
       end
 
       def strongroom_submit_mfa(namespace:, challenge:, code:)
-        strongroom_verify_mutation!(:post)
-        strongroom_forget_delegation_binding
-        account = strongroom_registry.fetch(namespace)
-        strongroom_publish(account, account.client.submit_mfa(challenge: challenge, code: code))
-      ensure
-        strongroom_resolver.forget(namespace)
+        strongroom_sign_in(namespace) { |client| client.submit_mfa(challenge: challenge, code: code) }
       end
 
       def strongroom_federated_login(namespace:, provider:, id_token:, nonce:)
-        strongroom_verify_mutation!(:post)
-        strongroom_forget_delegation_binding
-        account = strongroom_registry.fetch(namespace)
-        issued = account.client.federated_login(provider: provider, id_token: id_token, nonce: nonce)
-        return issued if issued.is_a?(Client::MfaRequired)
-        strongroom_publish(account, issued)
-      ensure
-        strongroom_resolver.forget(namespace)
+        strongroom_sign_in(namespace) do |client|
+          client.federated_login(provider: provider, id_token: id_token, nonce: nonce)
+        end
       end
 
       # Passkey ceremonies return `{"ceremony" =>, "options" =>}`: render both
@@ -81,13 +66,9 @@ module Strongroom
 
       # Publishes the session a passkey login opened, as `strongroom_login`.
       def strongroom_finish_passkey_login(namespace:, ceremony:, assertion:)
-        strongroom_verify_mutation!(:post)
-        strongroom_forget_delegation_binding
-        account = strongroom_registry.fetch(namespace)
-        issued = account.client.finish_passkey_login(ceremony: ceremony, assertion: strongroom_ceremony_json(assertion))
-        strongroom_publish(account, issued)
-      ensure
-        strongroom_resolver.forget(namespace)
+        strongroom_sign_in(namespace) do |client|
+          client.finish_passkey_login(ceremony: ceremony, assertion: strongroom_ceremony_json(assertion))
+        end
       end
 
       # A passkey answering the `MfaRequired` of `strongroom_login` or
@@ -98,14 +79,10 @@ module Strongroom
       end
 
       def strongroom_finish_passkey_factor(namespace:, challenge:, ceremony:, assertion:)
-        strongroom_verify_mutation!(:post)
-        strongroom_forget_delegation_binding
-        account = strongroom_registry.fetch(namespace)
-        issued = account.client.finish_passkey_factor(challenge: challenge, ceremony: ceremony,
-          assertion: strongroom_ceremony_json(assertion))
-        strongroom_publish(account, issued)
-      ensure
-        strongroom_resolver.forget(namespace)
+        strongroom_sign_in(namespace) do |client|
+          client.finish_passkey_factor(challenge: challenge, ceremony: ceremony,
+            assertion: strongroom_ceremony_json(assertion))
+        end
       end
 
       # Member self-service: each acts on the request's session. Guarded
@@ -170,12 +147,7 @@ module Strongroom
       end
 
       def strongroom_rotate(namespace:)
-        strongroom_verify_mutation!(:post)
-        account = strongroom_registry.fetch(namespace)
-        token = strongroom_resolver.credential(namespace) or raise Unauthorized, "authentication failed"
-        strongroom_publish(account, account.client.rotate(token: token))
-      ensure
-        strongroom_resolver.forget(namespace)
+        strongroom_member(namespace) { |client, token, account| strongroom_publish(account, client.rotate(token: token)) }
       end
 
       # Changes the password of the request's session and replaces the cookie
@@ -184,14 +156,10 @@ module Strongroom
       # `Unauthorized`, an unverified identity `IdentityUnverified`, and
       # neither changes anything.
       def strongroom_change_password(namespace:, current_password:, new_password:)
-        strongroom_verify_mutation!(:post)
-        account = strongroom_registry.fetch(namespace)
-        token = strongroom_resolver.credential(namespace) or raise Unauthorized, "authentication failed"
-        changed = account.change_password(token: token, current_password: current_password,
-          new_password: new_password)
-        strongroom_publish(account, changed)
-      ensure
-        strongroom_resolver.forget(namespace)
+        strongroom_member(namespace) do |_client, token, account|
+          strongroom_publish(account, account.change_password(token: token, current_password: current_password,
+            new_password: new_password))
+        end
       end
 
       def strongroom_logout(namespace:)
@@ -246,13 +214,28 @@ module Strongroom
         origin == request.base_url || self.class.strongroom_trusted_origins.include?(origin)
       end
 
+      # Verifies a login's intent, drops the delegation binding (a new member
+      # may be signing in) and publishes the session the account's client,
+      # yielded, issues. An `MfaRequired` is returned unpublished.
+      def strongroom_sign_in(namespace)
+        strongroom_verify_mutation!(:post)
+        strongroom_forget_delegation_binding
+        account = strongroom_registry.fetch(namespace)
+        issued = yield account.client
+        return issued if issued.is_a?(Client::MfaRequired)
+        strongroom_publish(account, issued)
+      ensure
+        strongroom_resolver.forget(namespace)
+      end
+
       # Verifies mutation intent and yields the account's client with the
-      # request's session credential (Authorization or cookie, as rotation).
+      # request's session credential (Authorization or cookie), then the
+      # account itself.
       def strongroom_member(namespace)
         strongroom_verify_mutation!(:post)
         account = strongroom_registry.fetch(namespace)
         token = strongroom_resolver.credential(namespace) or raise Unauthorized, "authentication failed"
-        yield account.client, token
+        yield account.client, token, account
       ensure
         strongroom_resolver.forget(namespace)
       end

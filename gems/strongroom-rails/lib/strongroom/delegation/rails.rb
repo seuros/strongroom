@@ -311,13 +311,7 @@ module Strongroom
           # Installs the guard as a `before_action` (`only:`, `except:` pass
           # through).
           def strongroom_protect(resource:, scope: nil, adapter: nil, **options)
-            unless Resource.canonical?(resource)
-              raise ConfigurationError, "resource: must be a canonical resource URI from your configuration"
-            end
-            unless scope.nil? || (Scope.valid?(scope) && !scope.empty?)
-              raise ConfigurationError, "scope: must be a non-empty RFC 6749 scope"
-            end
-            resource, scope = resource.dup.freeze, scope&.dup&.freeze
+            resource, scope = Bearer.configured(resource, scope)
             before_action(**options) { strongroom_bearer_required!(resource: resource, scope: scope, adapter: adapter) }
           end
         end

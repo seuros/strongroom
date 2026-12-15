@@ -3,10 +3,4 @@
 
 require "strongroomd"
 
-begin
-  path = Strongroomd::Binary.path("strongroom-admin")
-  exec([path, "strongroom-admin"], *ARGV)
-rescue Strongroomd::BinaryError, SystemCallError => error
-  warn error.message
-  exit 1
-end
+Strongroomd::Binary.launch("strongroom-admin")

@@ -79,11 +79,8 @@ module Strongroom
       unless [identity, password, identity_kind].all? { |value| value.is_a?(String) }
         raise InvalidRequest, "credentials must be strings"
       end
-      body = JSON.generate(identity_kind: identity_kind, identity: identity, password: password)
-      raise InvalidRequest, "login request too large" if body.bytesize > 16_384
+      body = json_body({identity_kind: identity_kind, identity: identity, password: password}, "login")
       login_answer(request(:post, "auth/login", body: body, status: [200, 202]))
-    rescue JSON::GeneratorError
-      raise InvalidRequest, "invalid login payload", cause: nil
     end
 
     # Redeems an ID token the application obtained and whose `nonce` it kept
@@ -150,10 +147,7 @@ module Strongroom
     def submit_mfa(challenge:, code:)
       challenge = mfa_challenge(challenge)
       raise InvalidRequest, "invalid MFA proof" unless code.is_a?(String) && code.bytesize <= MFA_CODE_BYTES
-      body = JSON.generate(challenge: challenge, code: code)
-      authenticated(request(:post, "auth/mfa", body: body))
-    rescue JSON::GeneratorError
-      raise InvalidRequest, "invalid MFA payload", cause: nil
+      authenticated(request(:post, "auth/mfa", body: json_body({challenge: challenge, code: code}, "MFA")))
     end
 
     # Starts TOTP enrollment for `token`'s member and returns a redacted
@@ -327,13 +321,7 @@ module Strongroom
     end
 
     def rotate(token:)
-      response = request(:post, "auth/rotate", token: Token.coerce(token))
-      issue(response) do |successor|
-        declared = metadata(response)
-        current = session(token: successor)
-        raise ProtocolError, "inconsistent rotation response" unless same_session?(declared, current)
-        current
-      end
+      confirmed_rotation(request(:post, "auth/rotate", token: Token.coerce(token)), "rotation")
     end
 
     # Changes the password of the identity `token`'s session was issued for and
@@ -349,17 +337,8 @@ module Strongroom
       unless [current_password, new_password].all? { |value| value.is_a?(String) }
         raise InvalidRequest, "passwords must be strings"
       end
-      body = JSON.generate(current_password: current_password, new_password: new_password)
-      raise InvalidRequest, "password change request too large" if body.bytesize > 16_384
-      response = request(:post, "auth/password", token: Token.coerce(token), body: body)
-      issue(response) do |successor|
-        declared = metadata(response)
-        current = session(token: successor)
-        raise ProtocolError, "inconsistent password change response" unless same_session?(declared, current)
-        current
-      end
-    rescue JSON::GeneratorError
-      raise InvalidRequest, "invalid password change payload", cause: nil
+      body = json_body({current_password: current_password, new_password: new_password}, "password change")
+      confirmed_rotation(request(:post, "auth/password", token: Token.coerce(token), body: body), "password change")
     end
 
     def logout(token:)
@@ -414,15 +393,11 @@ module Strongroom
       raise InvalidRequest, "username registration requires a password" if identity_kind == "username" && passwordless
       fields = {external_id: external_id, identity_kind: identity_kind, identity: identity}
       fields[:password] = password unless passwordless
-      body = JSON.generate(fields)
-      raise InvalidRequest, "registration request too large" if body.bytesize > 16_384
-      response = service_request(:post, "registrations", body: body, statuses: [200, 201])
+      response = service_request(:post, "registrations", body: json_body(fields, "registration"), statuses: [200, 201])
       values = object(response, {"user_id" => :uuid, "identity_id" => :uuid, "identity_state" => :string})
       raise ProtocolError, "invalid registration response" unless IDENTITY_STATES.include?(values["identity_state"])
       Registration.new(user_id: values["user_id"], identity_id: values["identity_id"],
         identity_state: values["identity_state"], created: response.status == 201)
-    rescue JSON::GeneratorError
-      raise InvalidRequest, "invalid registration payload", cause: nil
     end
 
     # Withdraws a registration whose address was never verified: the account
@@ -460,14 +435,11 @@ module Strongroom
     # same way in every case.
     def issue_recovery(identity:)
       raise InvalidRequest, "identity must be a string" unless identity.is_a?(String)
-      body = JSON.generate(identity_kind: "email", identity: identity)
-      raise InvalidRequest, "recovery request too large" if body.bytesize > 16_384
+      body = json_body({identity_kind: "email", identity: identity}, "recovery")
       response = service_request(:post, "recoveries", body: body, statuses: [201])
       values = object(response, {"token" => :string, "expires_at" => :timestamp, "user_id" => :uuid})
       Recovery.new(token: RecoveryToken.new(values["token"]), expires_at: values["expires_at"],
         user_id: values["user_id"].freeze)
-    rescue JSON::GeneratorError
-      raise InvalidRequest, "invalid recovery payload", cause: nil
     end
 
     # Suspends the account of `user_id` in this namespace's org: every session
@@ -563,14 +535,11 @@ module Strongroom
       unless fields.values.all?(String) && [true, false].include?(mfa_required)
         raise InvalidRequest, "import fields must be strings and mfa_required a boolean"
       end
-      body = JSON.generate(fields.merge(mfa_required: mfa_required))
-      raise InvalidRequest, "import request too large" if body.bytesize > 16_384
+      body = json_body(fields.merge(mfa_required: mfa_required), "import")
       response = service_request(:post, "imports", body: body, statuses: [200, 201])
       values = object(response, {"user_id" => :uuid, "identity_id" => :uuid, "credential_id" => :uuid})
       Import.new(user_id: values["user_id"], identity_id: values["identity_id"],
         credential_id: values["credential_id"], created: response.status == 201)
-    rescue JSON::GeneratorError
-      raise InvalidRequest, "invalid import payload", cause: nil
     end
 
     # Replaces the password of the account an import bound to `source` and
@@ -583,9 +552,7 @@ module Strongroom
       fields = {source: source, external_id: external_id, expected_password_hash: expected_password_hash,
                 password_hash: password_hash}
       raise InvalidRequest, "replacement fields must be strings" unless fields.values.all?(String)
-      body = JSON.generate(fields)
-      raise InvalidRequest, "replacement request too large" if body.bytesize > 16_384
-      response = service_request(:post, "imports/password", body: body, statuses: [200])
+      response = service_request(:post, "imports/password", body: json_body(fields, "replacement"), statuses: [200])
       values = object(response, {"status" => :string, "user_id" => :uuid, "identity_id" => :uuid,
                                  "credential_id" => :uuid, "revoked_credential_id" => :uuid_or_nil})
       unless (values["status"] == "replaced") == !values["revoked_credential_id"].nil? &&
@@ -593,8 +560,6 @@ module Strongroom
         raise ProtocolError, "invalid service response"
       end
       PasswordReplacement.new(**values.transform_keys(&:to_sym))
-    rescue JSON::GeneratorError
-      raise InvalidRequest, "invalid replacement payload", cause: nil
     end
 
     # One page of the namespace's event feed, in commit-safe order.
@@ -662,6 +627,17 @@ module Strongroom
       raise error
     end
 
+    # The successor session a rotation or password change issued, confirmed
+    # through `/me` as the declared one; otherwise it is logged out.
+    def confirmed_rotation(response, what)
+      issue(response) do |successor|
+        declared = metadata(response)
+        current = session(token: successor)
+        raise ProtocolError, "inconsistent #{what} response" unless same_session?(declared, current)
+        current
+      end
+    end
+
     def same_login?(declared, current)
       declared["session_id"] == current.session_id && declared["user_id"] == current.user_id &&
         declared["identity_verified"] == current.identity_verified &&
@@ -705,9 +681,7 @@ module Strongroom
     end
 
     def request(method, suffix, token: nil, body: nil, status: 200, refusable: false)
-      headers = {"Accept" => "application/json", "Accept-Encoding" => "identity",
-                 "Cache-Control" => "no-store", "X-Strongroom-Request" => "1"}
-      headers["Content-Type"] = "application/json" if body
+      headers = kernel_headers(body, "X-Strongroom-Request" => "1")
       headers["Authorization"] = "Bearer #{token.reveal}" if token
       response = @transport.call(method, "/accounts/#{namespace}/#{suffix}", headers: headers, body: body)
       bounded!(response)
@@ -715,11 +689,7 @@ module Strongroom
       when 400 then raise InvalidRequest, "request refused" if refusable
       when 401 then raise Unauthorized, "authentication failed"
       when 403 then raise ProtocolError, "authentication request refused by service policy"
-      when 409 then conflict!(response)
-      when 422 then invalid_password!(response)
-      when 429 then raise RateLimited.new(retry_after: retry_after(response))
-      when 503 then raise Busy.new(retry_after: retry_after(response))
-      when 500..599 then raise Unavailable, "authentication service unavailable"
+      else kernel_refusal!(response)
       end
       expected!(response, Array(status))
       raise ProtocolError, "unexpected logout body" if status == 204 && !response.body.empty?
@@ -731,9 +701,7 @@ module Strongroom
     # `refuse` names the method that turns a refusal into a typed error.
     def service_request(method, suffix, statuses:, body: nil, refuse: :refused!)
       raise ConfigurationError, "no service_endpoint: or service_key: configured for #{namespace}" unless service?
-      headers = {"Accept" => "application/json", "Accept-Encoding" => "identity",
-                 "Cache-Control" => "no-store", SERVICE_KEY_HEADER => @service_key.reveal}
-      headers["Content-Type"] = "application/json" if body
+      headers = kernel_headers(body, SERVICE_KEY_HEADER => @service_key.reveal)
       response = @service_transport.call(method, "/accounts/#{namespace}/service/#{suffix}", headers: headers, body: body)
       bounded!(response)
       send(refuse, response) unless statuses.include?(response.status)
@@ -748,12 +716,28 @@ module Strongroom
         raise InvalidRequest.new("service request refused", reason: (code unless code == "invalid_request"))
       when 401, 403 then raise ProtocolError, "service key or caller refused by the kernel"
       when 404 then raise NotFound, "not found in this namespace"
+      else kernel_refusal!(response)
+      end
+    end
+
+    # What both listeners refuse alike: conflicts, password policy, rate
+    # limits and outages. Any other status is left to `expected!`.
+    def kernel_refusal!(response)
+      case response.status
       when 409 then conflict!(response)
       when 422 then invalid_password!(response)
       when 429 then raise RateLimited.new(retry_after: retry_after(response))
       when 503 then raise Busy.new(retry_after: retry_after(response))
       when 500..599 then raise Unavailable, "authentication service unavailable"
       end
+    end
+
+    # A JSON exchange's request headers, `extra` naming the caller.
+    def kernel_headers(body, extra)
+      headers = {"Accept" => "application/json", "Accept-Encoding" => "identity", "Cache-Control" => "no-store"}
+      headers.merge!(extra)
+      headers["Content-Type"] = "application/json" if body
+      headers
     end
 
     def invalid_password!(response)

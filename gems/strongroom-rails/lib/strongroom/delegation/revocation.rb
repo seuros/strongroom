@@ -22,15 +22,7 @@ module Strongroom
       # secret: only public clients exist). `token_type_hint` is read and
       # ignored: the token says what it is.
       def parse(body)
-        text = body.to_s.dup.force_encoding(Encoding::UTF_8)
-        return OAuthError.invalid_request unless text.valid_encoding?
-        pairs = Form.pairs(text)
-        one = ->(name) { (value = Form.single(pairs, name)) == :repeated ? throw(:refused, OAuthError.invalid_request) : value }
-        required = ->(name) { one.(name).then { |value| (value.nil? || value.empty?) ? throw(:refused, OAuthError.invalid_request) : value } }
-        catch(:refused) do
-          unless one.("client_secret").nil?
-            next OAuthError.new(status: 401, error: "invalid_client", description: "only public clients are supported")
-          end
+        TokenEndpoint.public_client_form(body) do |one, required|
           one.("token_type_hint")
           Request.new(client_id: required.("client_id"), token: required.("token"))
         end

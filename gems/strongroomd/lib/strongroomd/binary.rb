@@ -70,6 +70,15 @@ module Strongroomd
       raise BinaryError, "missing or invalid Strongroom binary manifest; reinstall the platform gem"
     end
 
+    # Replaces this process with the executable `name`, as its launcher in exe/
+    # does; when none can be run, says why and exits 1.
+    def launch(name, argv = ARGV)
+      exec([path(name), name], *argv)
+    rescue BinaryError, SystemCallError => error
+      warn error.message
+      exit 1
+    end
+
     def executable!(candidate, variable)
       return if File.file?(candidate) && File.executable?(candidate)
 

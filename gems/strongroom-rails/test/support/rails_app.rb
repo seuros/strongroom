@@ -63,8 +63,35 @@ class MockLegacyStrategy < Warden::Strategies::Base
 end
 Warden::Strategies.add(:mock_legacy, MockLegacyStrategy)
 
+# The session actions both controller stacks serve, so the concern is
+# exercised alike on ActionController::Base and ActionController::API.
+module SessionActions
+  def login = render_login(:users)
+  def me = render_account(:users)
+
+  def logout
+    strongroom_logout(namespace: :users)
+    head :no_content
+  end
+
+  def rotate = render(json: {id: strongroom_rotate(namespace: :users).id})
+
+  private
+
+  def render_login(namespace)
+    record = strongroom_login(namespace: namespace, identity: params.fetch(:identity), password: params.fetch(:password))
+    render json: {id: record.id}
+  end
+
+  def render_account(namespace)
+    record = strongroom_current_account(namespace: namespace)
+    record ? render(json: {id: record.id}) : head(:unauthorized)
+  end
+end
+
 class AdapterTestController < ActionController::Base
   include Strongroom::Rails::Authentication
+  include SessionActions
   protect_from_forgery with: :exception
 
   rescue_from Strongroom::Unauthorized do
@@ -86,35 +113,8 @@ class AdapterTestController < ActionController::Base
     render json: {token: form_authenticity_token}
   end
 
-  def login
-    record = strongroom_login(namespace: :users, identity: params.fetch(:identity), password: params.fetch(:password))
-    render json: {id: record.id}
-  end
-
-  def admin_login
-    record = strongroom_login(namespace: :admin, identity: params.fetch(:identity), password: params.fetch(:password))
-    render json: {id: record.id}
-  end
-
-  def me
-    record = strongroom_current_account(namespace: :users)
-    record ? render(json: {id: record.id}) : head(:unauthorized)
-  end
-
-  def admin_me
-    record = strongroom_current_account(namespace: :admin)
-    record ? render(json: {id: record.id}) : head(:unauthorized)
-  end
-
-  def logout
-    strongroom_logout(namespace: :users)
-    head :no_content
-  end
-
-  def rotate
-    record = strongroom_rotate(namespace: :users)
-    render json: {id: record.id}
-  end
+  def admin_login = render_login(:admin)
+  def admin_me = render_account(:admin)
 
   def change_password
     record = strongroom_change_password(namespace: :users, current_password: params.fetch(:current_password),
@@ -189,31 +189,12 @@ end
 
 class AdapterApiController < ActionController::API
   include Strongroom::Rails::Authentication
+  include SessionActions
   strongroom_trust_origins "https://app.example.com"
   rate_limit to: 3, within: 1.minute, by: -> { request.remote_ip }, only: :limited_login,
     store: ActiveSupport::Cache::MemoryStore.new
 
-  def login
-    record = strongroom_login(namespace: :users, identity: params.fetch(:identity), password: params.fetch(:password))
-    render json: {id: record.id}
-  end
-
   alias_method :limited_login, :login
-
-  def me
-    record = strongroom_current_account(namespace: :users)
-    record ? render(json: {id: record.id}) : head(:unauthorized)
-  end
-
-  def logout
-    strongroom_logout(namespace: :users)
-    head :no_content
-  end
-
-  def rotate
-    record = strongroom_rotate(namespace: :users)
-    render json: {id: record.id}
-  end
 
   def repeated
     warden = request.env.fetch("warden").authenticate(:strongroom, scope: :user)

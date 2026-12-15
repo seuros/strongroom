@@ -25,12 +25,15 @@ class GemRelease
   # Builds a gemspec outside Bundler, so the archive is RubyGems' own work on the staged files.
   def self.build(gemspec, output, directory:, env: {})
     FileUtils.mkdir_p(File.dirname(output))
-    command = [Gem.ruby, "-S", "gem", "build", gemspec, "--output", output]
-    built = defined?(Bundler) ? Bundler.with_unbundled_env { system(env, *command, chdir: directory) } :
-      system(env, *command, chdir: directory)
+    built = unbundled(env, Gem.ruby, "-S", "gem", "build", gemspec, "--output", output, chdir: directory)
     raise Error, "gem build failed: #{File.basename(output)}" unless built
 
     output
+  end
+
+  # `system` outside any Bundler environment, so `gem` acts as RubyGems alone would.
+  def self.unbundled(*command, **options)
+    defined?(Bundler) ? Bundler.with_unbundled_env { system(*command, **options) } : system(*command, **options)
   end
 
   def version(requested = nil)
@@ -155,8 +158,7 @@ class GemRelease
   # Pushes fetched, verified artifacts; versions RubyGems already has with the same bytes are skipped.
   def publish(artifacts, release_version = version)
     pending(artifacts, published_versions, release_version).each do |artifact|
-      command = [Gem.ruby, "-S", "gem", "push", artifact.path, "--host", HOST]
-      pushed = defined?(Bundler) ? Bundler.with_unbundled_env { system(*command) } : system(*command)
+      pushed = self.class.unbundled(Gem.ruby, "-S", "gem", "push", artifact.path, "--host", HOST)
       raise Error, "not pushed: #{File.basename(artifact.path)}; rerun gems:push_all to resume" unless pushed
     end
     puts "All #{gem} gems published for #{tag(release_version)}"

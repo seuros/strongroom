@@ -52,6 +52,18 @@ module Strongroom
           {"www-authenticate" => %(Bearer error="insufficient_scope", scope="#{scope}", resource_metadata="#{metadata}")})
       end
 
+      # A guard's `resource:` (a canonical resource URI) and `scope:` (nil or a
+      # non-empty scope), checked and frozen.
+      def configured(resource, scope)
+        unless Resource.canonical?(resource)
+          raise ConfigurationError, "resource: must be a canonical resource URI from your configuration"
+        end
+        unless scope.nil? || (Scope.valid?(scope) && !scope.empty?)
+          raise ConfigurationError, "scope: must be a non-empty RFC 6749 scope"
+        end
+        [resource.dup.freeze, scope&.dup&.freeze]
+      end
+
       # Strongroom could not answer: fail closed.
       def unavailable
         Answer.json(503, {"error" => "temporarily_unavailable"}, {"retry-after" => "1"})
@@ -147,16 +159,11 @@ module Strongroom
       # `adapter:` an `Adapter`, or a callable answering one (default: the
       # application's `config.x.strongroom_delegation`, looked up per request).
       def initialize(app, resource:, scope: nil, path: nil, adapter: nil)
-        unless Resource.canonical?(resource)
-          raise ConfigurationError, "resource: must be a canonical resource URI from your configuration"
-        end
-        unless scope.nil? || (Scope.valid?(scope) && !scope.empty?)
-          raise ConfigurationError, "scope: must be a non-empty RFC 6749 scope"
-        end
+        @resource, @scope = Bearer.configured(resource, scope)
         unless path.nil? || (path.is_a?(String) && path.start_with?("/") && !path.end_with?("/") && self.class.normalize(path) == path)
           raise ConfigurationError, "path: must be a normalized path starting with / and not ending with one"
         end
-        @app, @resource, @scope, @path, @adapter = app, resource.dup.freeze, scope&.dup&.freeze, path&.dup&.freeze, adapter
+        @app, @path, @adapter = app, path&.dup&.freeze, adapter
       end
 
       def call(env)

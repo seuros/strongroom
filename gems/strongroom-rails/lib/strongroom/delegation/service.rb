@@ -223,13 +223,7 @@ module Strongroom
         shaped(parse(response), schema)
       end
 
-      def delegation_body(fields)
-        body = JSON.generate(fields)
-        raise InvalidRequest, "delegation request too large" if body.bytesize > MAX_BODY_BYTES
-        body
-      rescue JSON::GeneratorError
-        raise InvalidRequest, "invalid delegation payload", cause: nil
-      end
+      def delegation_body(fields) = json_body(fields, "delegation")
 
       def strings!(fields)
         stray = fields.find { |_, value| !value.is_a?(String) }
