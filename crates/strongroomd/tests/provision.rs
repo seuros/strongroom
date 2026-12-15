@@ -187,6 +187,36 @@ async fn exercise_replacement(pool: PgPool, config_text: String) {
         assert!(refused(&denied).contains("must not grant group or other permissions"));
     }
     assert_eq!(snapshot(&pool).await, replaced);
+
+    // A member named by the username they sign in with, binding or not.
+    let named = private_file(
+        &IMPORT
+            .replace("user-42", "user-44")
+            .replace("identity_kind = \"email\"", "identity_kind = \"username\"")
+            .replace("imported@example.test", "mac-mini-2012"),
+    );
+    let created = cli(config, "provision", named.path(), true);
+    let receipt = tokens(stdout(&created).strip_prefix("created ").expect("created receipt"));
+    let (user, identity) = (receipt["user_id"], receipt["identity_id"]);
+    let by_username = |name: &str| {
+        private_file(
+            &REPLACEMENT
+                .replace("source = \"fixture\"\n", "")
+                .replace("external_id = \"user-42\"", &format!("username = \"{name}\"")),
+        )
+    };
+    let document = by_username("mac-mini-2012");
+    let preview = cli(config, "replace-password", document.path(), false);
+    assert_eq!(stdout(&preview), format!("would-replace: user_id={user} identity_id={identity}"));
+    let applied = cli(config, "replace-password", document.path(), true);
+    let report = tokens(stdout(&applied).strip_prefix("replaced: ").expect("replaced report"));
+    assert_eq!(
+        (report["user_id"], report["identity_id"], report["revoked_credential_id"]),
+        (user, identity, receipt["credential_id"])
+    );
+    let unknown = by_username("mac-mini-2013");
+    let denied = cli(config, "replace-password", unknown.path(), true);
+    assert!(refused(&denied).contains("holds this username"), "{denied:?}");
 }
 
 /// Runs `work` against a fresh migrated schema with the synthetic org/app,

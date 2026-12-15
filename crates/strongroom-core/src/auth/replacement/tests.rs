@@ -139,6 +139,7 @@ fn only_a_revoked_credential_makes_a_replacement() {
     }
     for (error, needle) in [
         (ReplacementError::UnknownBinding, "no provisioning binding"),
+        (ReplacementError::UnknownUsername, "holds this username"),
         (ReplacementError::NoActiveCredential, "no active password credential"),
         (ReplacementError::CredentialChanged, "no longer holds the expected hash"),
     ] {
@@ -185,4 +186,34 @@ fn service_replacements_are_scoped_and_always_conditional() {
     assert!(
         PasswordReplacement::from_toml(FIXTURE).expect("fixture").expected_password_hash.is_none()
     );
+}
+
+/// A document names its account one way: the import's binding or a username.
+#[test]
+fn a_document_names_a_binding_or_a_username_never_both() {
+    let named = FIXTURE
+        .lines()
+        .filter(|line| !line.starts_with("source") && !line.starts_with("external_id"))
+        .chain(["username = \"mac-mini-2012\""])
+        .collect::<Vec<_>>()
+        .join("\n");
+    let request = PasswordReplacement::from_toml(&named).expect("by username");
+    assert_eq!(format!("{request:?}"), "PasswordReplacement(<redacted>)");
+    for refused in [
+        format!("{FIXTURE}username = \"mac-mini-2012\"\n"),
+        format!("{named}\nsource = \"fixture\""),
+        format!("{named}\nexternal_id = \"user-42\""),
+        // Names nobody could have registered: the grammar is the registration's.
+        named.replace("mac-mini-2012", "Mac-Mini-2012"),
+        named.replace("mac-mini-2012", "ab"),
+        named.replace("mac-mini-2012", "-mac"),
+        named.replace("mac-mini-2012", "someone@example.test"),
+        named.replace("\"mac-mini-2012\"", "42"),
+    ] {
+        assert_matches!(
+            PasswordReplacement::from_toml(&refused),
+            Err(ReplacementError::InvalidDocument),
+            "{refused}"
+        );
+    }
 }

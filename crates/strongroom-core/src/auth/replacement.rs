@@ -1,7 +1,9 @@
-//! Replacing an imported principal's password, for trusted database operators.
+//! Replacing a principal's password, for trusted database operators.
 //!
-//! The principal is found through its provisioning binding alone, never by
-//! identity value. Its active password credential is revoked and a new one holds
+//! An imported principal is found through its provisioning binding, never by
+//! identity value. One that holds a username can also be named by it: a
+//! username has no address for a recovery link, and an account that registered
+//! itself has no provisioning binding. In both cases the active password credential is revoked and a new one holds
 //! the replacement hash; sessions bound to the old credential stop authenticating
 //! because every session read requires it to be active.
 
@@ -15,24 +17,66 @@ use zeroize::Zeroizing;
 
 use super::password::validate_import_hash;
 use super::provision::{MAX_DOCUMENT_BYTES, secret_hash, valid_binding};
+use crate::domain::identity::registrable_username;
 
-/// A new password hash for the principal an earlier import bound to this key.
+/// A new password hash for one principal: the one an earlier import bound to
+/// `source` and `external_id`, or the one holding `username`. A document names
+/// exactly one of the two.
 ///
 /// With `expected_password_hash`, the replacement only happens while the
 /// principal's active credential still holds that hash: once the kernel took
 /// the password over (a login upgraded the hash, a recovery or password change
 /// replaced it), an older hash from the importer must not overwrite it.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "Document")]
 pub struct PasswordReplacement {
     org_id: Uuid,
     app_id: Uuid,
-    source: String,
-    external_id: String,
+    target: Target,
+    password_hash: Zeroizing<String>,
+    expected_password_hash: Option<Zeroizing<String>>,
+}
+
+/// Whose password: never both locators, never neither.
+enum Target {
+    /// The provisioning binding an import recorded.
+    Binding { source: String, external_id: String },
+    /// The live username a member of the app signs in with.
+    Username(String),
+}
+
+/// The document as written, before its locator is known to be exactly one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    org_id: Uuid,
+    app_id: Uuid,
+    source: Option<String>,
+    external_id: Option<String>,
+    username: Option<String>,
     #[serde(deserialize_with = "secret_hash")]
     password_hash: Zeroizing<String>,
     #[serde(default, deserialize_with = "optional_secret_hash")]
     expected_password_hash: Option<Zeroizing<String>>,
+}
+
+impl TryFrom<Document> for PasswordReplacement {
+    type Error = ReplacementError;
+
+    fn try_from(document: Document) -> Result<Self, Self::Error> {
+        let target = match (document.source, document.external_id, document.username) {
+            (Some(source), Some(external_id), None) => Target::Binding { source, external_id },
+            (None, None, Some(username)) => Target::Username(username),
+            _ => return Err(ReplacementError::InvalidDocument),
+        };
+        Ok(Self {
+            org_id: document.org_id,
+            app_id: document.app_id,
+            target,
+            password_hash: document.password_hash,
+            expected_password_hash: document.expected_password_hash,
+        })
+    }
 }
 
 /// The service API's replacement: always conditional, and without `org_id`
@@ -69,7 +113,12 @@ pub enum ReplacementError {
          only imported accounts can have their password replaced"
     )]
     UnknownBinding,
-    #[error("the provisioned identity has no active password credential to replace")]
+    #[error(
+        "no member of this org_id/app_id holds this username: a former name \
+         left by a rename does not name its account"
+    )]
+    UnknownUsername,
+    #[error("the account has no active password credential to replace")]
     NoActiveCredential,
     /// The active credential no longer holds `expected_password_hash`: the
     /// kernel owns this password now. Nothing was written.
@@ -79,7 +128,7 @@ pub enum ReplacementError {
     Database(#[source] sqlx::Error),
 }
 
-/// `replace_provisioned_password`'s row: outcome, user, identity, active
+/// `replace_provisioned_password`'s and `replace_username_password`'s row: outcome, user, identity, active
 /// credential and, only when it replaced one, the credential it revoked.
 type ReplacementRow = (String, Uuid, Uuid, Uuid, Option<Uuid>);
 
@@ -97,8 +146,9 @@ impl PasswordReplacement {
     ///
     /// # Errors
     ///
-    /// Refuses malformed/oversized input, an invalid binding key, and any hash
-    /// the importer would refuse.
+    /// Refuses malformed/oversized input, a document naming both a binding and
+    /// a username or neither, an invalid binding key, a username nobody could
+    /// have registered, and any hash the importer would refuse.
     pub fn from_toml(document: &str) -> Result<Self, ReplacementError> {
         if document.len() > MAX_DOCUMENT_BYTES {
             return Err(ReplacementError::InvalidDocument);
@@ -123,8 +173,7 @@ impl PasswordReplacement {
         let request = Self {
             org_id,
             app_id,
-            source: scoped.source,
-            external_id: scoped.external_id,
+            target: Target::Binding { source: scoped.source, external_id: scoped.external_id },
             password_hash: scoped.password_hash,
             expected_password_hash: Some(scoped.expected_password_hash),
         };
@@ -133,7 +182,15 @@ impl PasswordReplacement {
     }
 
     fn validate(&self) -> Result<(), ReplacementError> {
-        (valid_binding(self.org_id, self.app_id, &self.source, &self.external_id)
+        let located = match &self.target {
+            Target::Binding { source, external_id } => {
+                valid_binding(self.org_id, self.app_id, source, external_id)
+            }
+            Target::Username(username) => {
+                !self.org_id.is_nil() && !self.app_id.is_nil() && registrable_username(username)
+            }
+        };
+        (located
             && validate_import_hash(&self.password_hash).is_ok()
             && self
                 .expected_password_hash
@@ -149,18 +206,20 @@ fn optional_secret_hash<'de, D: serde::Deserializer<'de>>(
     secret_hash(deserializer).map(Some)
 }
 
-/// Replaces the password of the principal provisioned under the request's binding.
+/// Replaces the password of the principal the request names, by provisioning
+/// binding or by username.
 ///
 /// Caller must be a trusted database operator, or the application's server on
-/// the service listener. The provisioning receipt is kept as is, so replaying
-/// the original import afterwards returns it without writing. No other state
+/// the service listener (which can only name a binding). The provisioning or
+/// registration receipt is kept as is, so replaying the original import or
+/// registration afterwards returns it without writing. No other state
 /// changes. `commit = false` executes the same locks, constraints and audit
 /// path, then rolls it back. A request for the hash already active is
 /// [`ReplacementOutcome::Unchanged`], whatever it expected.
 ///
 /// # Errors
 ///
-/// Refuses invalid input, an unknown binding, a principal without an active
+/// Refuses invalid input, an unknown binding or username, a principal without an active
 /// password credential, a credential that no longer holds the expected hash,
 /// or database errors.
 pub async fn replace_password(
@@ -173,19 +232,27 @@ pub async fn replace_password(
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await
         .map_err(ReplacementError::Database)?;
-    let row: ReplacementRow = sqlx::query_as(
-        "SELECT outcome, user_id, identity_id, credential_id, revoked_credential_id
-         FROM replace_provisioned_password($1,$2,$3,$4,$5,$6)",
-    )
-    .bind(request.org_id)
-    .bind(request.app_id)
-    .bind(&request.source)
-    .bind(&request.external_id)
-    .bind(request.password_hash.as_str())
-    .bind(request.expected_password_hash.as_ref().map(|expected| expected.as_str()))
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(classify)?;
+    let hash = request.password_hash.as_str();
+    let expected = request.expected_password_hash.as_ref().map(|expected| expected.as_str());
+    let query = match &request.target {
+        Target::Binding { source, external_id } => sqlx::query_as(
+            "SELECT outcome, user_id, identity_id, credential_id, revoked_credential_id
+             FROM replace_provisioned_password($1,$2,$3,$4,$5,$6)",
+        )
+        .bind(request.org_id)
+        .bind(request.app_id)
+        .bind(source)
+        .bind(external_id),
+        Target::Username(username) => sqlx::query_as(
+            "SELECT outcome, user_id, identity_id, credential_id, revoked_credential_id
+             FROM replace_username_password($1,$2,$3,$4,$5)",
+        )
+        .bind(request.org_id)
+        .bind(request.app_id)
+        .bind(username),
+    };
+    let row: ReplacementRow =
+        query.bind(hash).bind(expected).fetch_one(&mut *tx).await.map_err(classify)?;
     if commit { tx.commit().await } else { tx.rollback().await }
         .map_err(ReplacementError::Database)?;
     outcome(row)
@@ -216,6 +283,7 @@ fn classify(error: sqlx::Error) -> ReplacementError {
         match db.code().as_deref() {
             Some("P1003") => return ReplacementError::UnknownBinding,
             Some("P1004") => return ReplacementError::NoActiveCredential,
+            Some("P1023") => return ReplacementError::UnknownUsername,
             _ => {}
         }
     }

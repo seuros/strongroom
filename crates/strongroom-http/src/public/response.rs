@@ -151,7 +151,7 @@ impl From<ReplacementError> for ApiError {
     fn from(err: ReplacementError) -> Self {
         match err {
             ReplacementError::InvalidDocument => Self::INVALID_IMPORT,
-            ReplacementError::UnknownBinding => Self::NOT_FOUND,
+            ReplacementError::UnknownBinding | ReplacementError::UnknownUsername => Self::NOT_FOUND,
             ReplacementError::NoActiveCredential => Self::Conflict("no_active_credential"),
             ReplacementError::CredentialChanged => Self::Conflict("credential_changed"),
             ReplacementError::Database(db) => Error::Db(db).into(),

@@ -427,3 +427,130 @@ async fn a_conditional_replacement_never_overwrites_a_password_the_kernel_took_o
     );
     cleanup(&pool, &schema).await;
 }
+
+/// A replacement document naming the member by username.
+fn by_username(username: &str, hash: &str) -> String {
+    format!(
+        "org_id = \"{ORG}\"\napp_id = \"{APP}\"\nusername = \"{username}\"\n\
+         password_hash = \"{hash}\"\n"
+    )
+}
+
+async fn named_login(pool: &PgPool, username: &str, password: &str) -> Result<LoginResult, Error> {
+    login_with_password(
+        pool,
+        LoginRequest {
+            org_id: ORG,
+            app_id: APP,
+            identity_kind: "username",
+            identity: username,
+            password,
+        },
+        SessionTtl::from_secs(3600).expect("ttl"),
+    )
+    .await
+}
+
+/// A username account has no address for a recovery link and no provisioning
+/// binding: the operator names it by the username, and only by a live one.
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_registered_username_gets_a_new_password_from_the_operator() {
+    use strongroom_core::auth::account_control::change_username;
+    use strongroom_core::auth::registration::{RegistrationRequest, register_username};
+    use strongroom_core::config::PasswordPolicy;
+
+    use super::registration::{NEW_USER_PASSWORD, scope};
+
+    let (pool, schema) = seeded_database("replaceusername").await;
+    let request = RegistrationRequest {
+        external_id: "app-user-30",
+        identity_kind: "username",
+        identity: "mac-mini-2012",
+        password: Some(NEW_USER_PASSWORD),
+    };
+    let receipt = register_username(&pool, scope(0), request, &PasswordPolicy::default())
+        .await
+        .expect("registered");
+    let session = named_login(&pool, "mac-mini-2012", NEW_USER_PASSWORD).await.expect("login");
+    let before = snapshot(&pool).await;
+
+    // Nobody holds the name, the name is not one, or the document names two.
+    assert_matches!(
+        replace(&pool, &by_username("mac-mini-2013", REPLACED), true).await,
+        Err(ReplacementError::UnknownUsername)
+    );
+    for document in [
+        by_username("Mac-Mini-2012", REPLACED),
+        by_username("ab", REPLACED),
+        format!("{}source = \"fixture\"\n", by_username("mac-mini-2012", REPLACED)),
+        format!(
+            "{}source = \"fixture\"\nexternal_id = \"user-42\"\n",
+            by_username("mac-mini-2012", REPLACED)
+        ),
+    ] {
+        assert_matches!(
+            PasswordReplacement::from_toml(&document),
+            Err(ReplacementError::InvalidDocument),
+            "{document}"
+        );
+    }
+    // Another namespace's app does not reach the member.
+    let foreign =
+        by_username("mac-mini-2012", REPLACED).replace(&APP.to_string(), &ORG.to_string());
+    assert_matches!(replace(&pool, &foreign, true).await, Err(ReplacementError::UnknownUsername));
+
+    let preview =
+        replace(&pool, &by_username("mac-mini-2012", REPLACED), false).await.expect("preview");
+    assert_matches!(
+        preview,
+        ReplacementOutcome::Replaced { user_id, identity_id, .. }
+            if user_id == receipt.user_id && identity_id == receipt.identity_id
+    );
+    assert_eq!(snapshot(&pool).await, before, "a preview rolls back");
+
+    let applied =
+        replace(&pool, &by_username("mac-mini-2012", REPLACED), true).await.expect("applied");
+    let ReplacementOutcome::Replaced { user_id, identity_id, credential_id, .. } = applied else {
+        panic!("expected a replacement, got {applied:?}");
+    };
+    assert_eq!((user_id, identity_id), (receipt.user_id, receipt.identity_id));
+    // The old password and the session it issued are gone; the new one logs in.
+    assert_matches!(
+        named_login(&pool, "mac-mini-2012", NEW_USER_PASSWORD).await,
+        Err(Error::Auth(AuthError::InvalidCredentials))
+    );
+    assert!(load_session(&pool, &session.token).await.is_err());
+    let fresh = named_login(&pool, "mac-mini-2012", NEW_PASSWORD).await.expect("new password");
+    assert_eq!(fresh.user_id, receipt.user_id);
+    let audit: Vec<AuditRow> = sqlx::query_as(
+        "SELECT actor_type, subject_type, subject_id, (meta->>'revoked_credential_id')::uuid,
+                org_id, app_id
+         FROM events WHERE event_type = 'PasswordReplace'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("replacement audit");
+    assert_matches!(
+        audit.as_slice(),
+        [(actor, subject, Some(new), Some(_), Some(ORG), Some(APP))]
+            if actor == "provisioner" && subject == "credential" && *new == credential_id
+    );
+
+    // After a rename the new name finds the member; the name left behind is
+    // reserved for them and selects nobody.
+    change_username(&pool, scope(0), receipt.user_id, "mac-mini-2018").await.expect("renamed");
+    assert_matches!(
+        replace(&pool, &by_username("mac-mini-2012", LEGACY), true).await,
+        Err(ReplacementError::UnknownUsername)
+    );
+    assert_matches!(
+        replace(&pool, &by_username("mac-mini-2018", LEGACY), true).await,
+        Ok(ReplacementOutcome::Replaced { user_id, .. }) if user_id == receipt.user_id
+    );
+    named_login(&pool, "mac-mini-2018", OLD_PASSWORD).await.expect("the operator's hash");
+    assert!(
+        !publicly_executable(&pool, "replace_username_password(uuid,uuid,text,text,text)").await
+    );
+    cleanup(&pool, &schema).await;
+}

@@ -42,7 +42,9 @@ const REFRESH_RETRY_SQL: &str = include_str!("../../migrations/025_refresh_retry
 const GRANT_REVOCATION_SQL: &str = include_str!("../../migrations/026_grant_revocation.sql");
 const RETIRED_ENTRY_POINTS_SQL: &str =
     include_str!("../../migrations/027_retired_entry_points.sql");
-const UPGRADES: [(i64, &str); 26] = [
+const USERNAME_PASSWORD_REPLACEMENT_SQL: &str =
+    include_str!("../../migrations/028_username_password_replacement.sql");
+const UPGRADES: [(i64, &str); 27] = [
     (2, SESSION_ACCESS_SQL),
     (3, PASSWORD_CREDENTIALS_SQL),
     (4, SESSION_SECRETS_SQL),
@@ -69,6 +71,7 @@ const UPGRADES: [(i64, &str); 26] = [
     (25, REFRESH_RETRY_SQL),
     (26, GRANT_REVOCATION_SQL),
     (27, RETIRED_ENTRY_POINTS_SQL),
+    (28, USERNAME_PASSWORD_REPLACEMENT_SQL),
 ];
 const SCHEMA_PLACEHOLDER: &str = "{{schema}}";
 /// Longest wait for one table lock once the migration holds its advisory lock.

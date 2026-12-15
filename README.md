@@ -229,7 +229,9 @@ strongroom-admin replace-password new-password.toml --apply
 ```
 
 - The account is found through the binding `provision` recorded, never by
-  identity or email; a binding that was never provisioned is refused.
+  email; a binding that was never provisioned is refused. An account that
+  holds a username can be named by it instead, see
+  [a forgotten username password](#a-forgotten-username-password).
 - The document follows the import's rules: a regular file with no group or
   other permissions, at most 16 KiB, every key above required and unknown keys
   refused. The hash must pass the same checks as an import: bcrypt `$2a$`,
@@ -257,7 +259,7 @@ It prints one line, never a hash, in the receipt's `key=uuid` format:
 | `replaced: user_id=… identity_id=… credential_id=<new> revoked_credential_id=<old>` | Applied |
 | `unchanged: user_id=… identity_id=… credential_id=…` | The active credential already holds exactly this hash; nothing was written |
 
-A refusal (unknown binding, an account whose credential is not active, an
+A refusal (unknown binding or username, an account whose credential is not active, an
 invalid document or hash) exits non-zero with a message on stderr and nothing
 on stdout. `unchanged` compares stored hashes, so a retry right after an
 applied replacement is safe. A successful bcrypt login rewrites the stored hash
@@ -269,6 +271,46 @@ replacement per password change, or name the hash you replace in
 An importing namespace takes the same imports and replacements over the
 [service API](#imports-over-the-service-api), so the application's server needs
 neither the database nor this command.
+
+### A forgotten username password
+
+A member who signs in with a username has no address a recovery link could go
+to, and one who registered through the service API has no provisioning binding.
+The operator sets a new password for them with the same command, naming the
+account by `username` in place of `source` and `external_id`:
+
+```sh
+new_hash=$(htpasswd -nbBC 12 '' 'a temporary password' | tr -d ':\n')
+umask 077
+cat > reset.toml <<EOF
+org_id = "00000000-0000-7000-8000-000000000001"
+app_id = "00000000-0000-7000-8000-000000000002"
+username = "mac-mini-2012"
+password_hash = "$new_hash"
+EOF
+strongroom-admin replace-password reset.toml          # dry-run: rolled back
+strongroom-admin replace-password reset.toml --apply
+rm reset.toml
+```
+
+- `org_id` and `app_id` are the namespace's, from its `[accounts.<name>]` block.
+- The name is the one the member signs in with today, written exactly: 3 to 32
+  bytes of lowercase letters, digits, `_` and `-`. A name they left by renaming
+  is reserved for them but names nobody, and is refused like a name nobody
+  holds. So is a member of another namespace.
+- A document names a binding or a username, never both.
+- Everything else is as above: the same hash rules, outputs, `PasswordReplace`
+  event and optional `expected_password_hash`. The member's sessions from the
+  old password end, and so do their connected apps, pending authorization codes
+  and personal tokens, as after any password replacement. Passkeys and other
+  enrolled factors are untouched.
+- The command is the only way in. The service API has no such call: an
+  application's service key does not get to set a member's password.
+
+Whoever runs it is deciding that the person asking is the member. Strongroom
+cannot check that for an account with no address; the operator has to, by
+whatever the application knows about them. Give them a temporary password and
+have them change it at once.
 
 ### Legacy HMAC records
 
@@ -744,7 +786,9 @@ password, which the policy refuses.
 | `400 {"error": "invalid registration request"}` | A malformed `external_id` (1 to 256 bytes, no surrounding spaces or controls), an identity kind the namespace's `register_kinds` does not list, or an address that is not plausibly one |
 
 Receipts live in `registration_bindings`, apart from operator imports:
-`strongroom-admin replace-password` does not reach registered accounts.
+`strongroom-admin replace-password` does not reach a registered account
+through `source` and `external_id`. It reaches one that holds a username by
+that name, see [a forgotten username password](#a-forgotten-username-password).
 
 `identity_taken` is an enumeration oracle for the caller, and a fast one: it
 answers before any hashing. It is meant for the application's server; do not
@@ -823,10 +867,11 @@ and `login`; omitting it still selects email.
 - **It cannot be cancelled.** `registrations/cancel` answers
   `409 already_verified`: the name belongs to whoever registered it first.
   Suspend the account instead.
-- **There is no recovery.** Recovery links are for verified addresses, and
-  this account has none. `strongroom-admin replace-password` works only on
-  imported accounts. Someone who forgets the password needs another login
-  method already enrolled, such as a passkey. Say so where people sign up.
+- **There is no self-service recovery.** Recovery links are for verified
+  addresses, and this account has none. Someone who forgets the password
+  needs another login method already enrolled, such as a passkey, or the
+  operator, see [a forgotten username password](#a-forgotten-username-password).
+  Say so where people sign up.
 - Replay, `binding_conflict`, `identity_taken` and `invalid_password` answer
   as above. `identity_taken` is how the application learns a name is in use,
   and here it has to tell the person.

@@ -219,10 +219,12 @@ pub struct Provision {
     pub apply: bool,
 }
 
-/// Replace an imported account's password hash from an owner-only document.
+/// Replace an account's password hash from an owner-only document.
 ///
-/// The account is found through the binding `provision` recorded, never by
-/// identity. Its active password credential is revoked, which ends the sessions
+/// The document names the account by the binding `provision` recorded
+/// (`source` and `external_id`) or by the `username` its member signs in with,
+/// the only way to reach an account that registered itself and forgot its
+/// password. Its active password credential is revoked, which ends the sessions
 /// it issued, and a new one holds the hash. Previews and rolls back unless
 /// `--apply` is given.
 #[derive(Args, Debug)]

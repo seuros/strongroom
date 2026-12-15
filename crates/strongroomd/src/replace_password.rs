@@ -1,5 +1,6 @@
-//! Operator-only password replacement for an imported account, located through
-//! its provisioning binding. Same authority and document rules as `provision`.
+//! Operator-only password replacement, for an imported account located through
+//! its provisioning binding or a member located by username. Same authority
+//! and document rules as `provision`.
 
 use std::path::Path;
 
