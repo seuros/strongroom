@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.21.0](https://github.com/seuros/strongroom/compare/v0.20.0...v0.21.0) (2026-12-22)
+
+
+### Features
+
+* **admin:** replace-password finds a registered account by its registration binding ([2220079](https://github.com/seuros/strongroom/commit/2220079204f094f61e6f846ee7192ef9dcaebd21))
+
+
+### Bug Fixes
+
+* **sdk:** name the required scope in 401 challenges ([a5e3372](https://github.com/seuros/strongroom/commit/a5e3372701697cd4974bdcdb3d802d2cfc015bb1))
+
 ## [0.20.0](https://github.com/seuros/strongroom/compare/v0.19.0...v0.20.0) (2026-12-15)
 
 
