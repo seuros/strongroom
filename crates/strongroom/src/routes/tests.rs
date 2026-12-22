@@ -259,7 +259,8 @@ async fn the_bearer_layer_hands_the_principal_on_or_challenges() {
     assert_eq!(missing.status(), 401);
     assert_eq!(
         missing.headers()["www-authenticate"],
-        r#"Bearer resource_metadata="https://rog.usaid.com/.well-known/oauth-protected-resource/mcp""#
+        // The scope the layer requires, so a client asks for it at once (MCP 2025-11-25).
+        r#"Bearer scope="mcp", resource_metadata="https://rog.usaid.com/.well-known/oauth-protected-resource/mcp""#
     );
 }
 

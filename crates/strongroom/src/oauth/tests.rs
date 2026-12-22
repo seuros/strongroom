@@ -758,6 +758,19 @@ fn bearer_tokens_and_challenges() {
         invalid.header("www-authenticate"),
         Some(&*format!(r#"Bearer error="invalid_token", resource_metadata="{metadata}""#))
     );
+    let missing = bearer::unauthorized_scoped(RESOURCE, false, Some("archive"));
+    assert_eq!(missing.status, 401);
+    assert_eq!(
+        missing.header("www-authenticate"),
+        Some(&*format!(r#"Bearer scope="archive", resource_metadata="{metadata}""#))
+    );
+    let invalid = bearer::unauthorized_scoped(RESOURCE, true, Some("archive"));
+    assert_eq!(
+        invalid.header("www-authenticate"),
+        Some(&*format!(
+            r#"Bearer error="invalid_token", scope="archive", resource_metadata="{metadata}""#
+        ))
+    );
     let scope = bearer::insufficient_scope(RESOURCE, "mcp:write");
     assert_eq!(scope.status, 403);
     assert_eq!(

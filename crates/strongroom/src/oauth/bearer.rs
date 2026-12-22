@@ -36,15 +36,22 @@ pub fn bearer_token<'a>(authorization: &[&'a str]) -> Result<&'a str, BearerErro
 }
 
 /// `401` with `WWW-Authenticate: Bearer resource_metadata="..."`, and
-/// `error="invalid_token"` when a token was presented and refused.
+/// `error="invalid_token"` when a token was presented and refused. See
+/// [`unauthorized_scoped`] to name the scope the resource needs.
 #[must_use]
 pub fn unauthorized(resource: &str, invalid_token: bool) -> HttpAnswer {
+    unauthorized_scoped(resource, invalid_token, None)
+}
+
+/// [`unauthorized`], naming in the challenge the `scope` the resource needs
+/// (RFC 6750 section 3), which MCP 2025-11-25 asks a server to send so a
+/// client requests the right scope at once.
+#[must_use]
+pub fn unauthorized_scoped(resource: &str, invalid_token: bool, scope: Option<&str>) -> HttpAnswer {
     let metadata = OAuthConfig::resource_metadata_url(resource);
-    let challenge = if invalid_token {
-        format!(r#"Bearer error="invalid_token", resource_metadata="{metadata}""#)
-    } else {
-        format!(r#"Bearer resource_metadata="{metadata}""#)
-    };
+    let error = if invalid_token { r#"error="invalid_token", "# } else { "" };
+    let scope = scope.map_or_else(String::new, |scope| format!(r#"scope="{scope}", "#));
+    let challenge = format!(r#"Bearer {error}{scope}resource_metadata="{metadata}""#);
     let error = if invalid_token { "invalid_token" } else { "unauthorized" };
     let mut answer = HttpAnswer::json(401, &serde_json::json!({ "error": error }));
     answer.headers.push(("www-authenticate", challenge));
@@ -92,15 +99,19 @@ pub async fn protect<T: Transport>(
 ) -> Result<ActiveToken, HttpAnswer> {
     let token = match bearer_token(authorization) {
         Ok(token) => token,
-        Err(BearerError::Missing) => return Err(unauthorized(resource, false)),
-        Err(BearerError::Malformed) => return Err(unauthorized(resource, true)),
+        Err(BearerError::Missing) => {
+            return Err(unauthorized_scoped(resource, false, required_scope));
+        }
+        Err(BearerError::Malformed) => {
+            return Err(unauthorized_scoped(resource, true, required_scope));
+        }
     };
     match client.introspect(token, resource).await {
         Ok(Introspection::Active(active)) => match required_scope {
             Some(scope) if !active.allows(scope) => Err(insufficient_scope(resource, scope)),
             _ => Ok(active),
         },
-        Ok(Introspection::Inactive) => Err(unauthorized(resource, true)),
+        Ok(Introspection::Inactive) => Err(unauthorized_scoped(resource, true, required_scope)),
         Err(_) => Err(unavailable()),
     }
 }
