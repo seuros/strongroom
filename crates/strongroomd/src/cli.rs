@@ -222,9 +222,10 @@ pub struct Provision {
 /// Replace an account's password hash from an owner-only document.
 ///
 /// The document names the account by the binding `provision` recorded
-/// (`source` and `external_id`) or by the `username` its member signs in with,
-/// the only way to reach an account that registered itself and forgot its
-/// password. Its active password credential is revoked, which ends the sessions
+/// (`source` and `external_id`), by the `username` its member signs in with, or
+/// by the `external_id` the application registered it under (no `source`, no
+/// `username`): the ways to reach an account that registered itself and
+/// forgot its password. Its active password credential is revoked, which ends the sessions
 /// it issued, and a new one holds the hash. Previews and rolls back unless
 /// `--apply` is given.
 #[derive(Args, Debug)]

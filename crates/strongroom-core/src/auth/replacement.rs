@@ -3,8 +3,10 @@
 //! An imported principal is found through its provisioning binding, never by
 //! identity value. One that holds a username can also be named by it: a
 //! username has no address for a recovery link, and an account that registered
-//! itself has no provisioning binding. In both cases the active password credential is revoked and a new one holds
-//! the replacement hash; sessions bound to the old credential stop authenticating
+//! itself has no provisioning binding. So can a member found through the
+//! `external_id` the application registered it under: an email-only member has
+//! neither a binding nor a username. In every case the active password
+//! credential is revoked and a new one holds the replacement hash; sessions bound to the old credential stop authenticating
 //! because every session read requires it to be active.
 
 use std::fmt;
@@ -17,11 +19,14 @@ use zeroize::Zeroizing;
 
 use super::password::validate_import_hash;
 use super::provision::{MAX_DOCUMENT_BYTES, secret_hash, valid_binding};
+use super::registration::valid_external_id;
 use crate::domain::identity::registrable_username;
 
-/// A new password hash for one principal: the one an earlier import bound to
-/// `source` and `external_id`, or the one holding `username`. A document names
-/// exactly one of the two.
+/// A new password hash for one principal.
+///
+/// The principal is the one an earlier import bound to `source` and
+/// `external_id`, the one holding `username`, or the one registered under
+/// `external_id` alone. A document names exactly one of the three.
 ///
 /// With `expected_password_hash`, the replacement only happens while the
 /// principal's active credential still holds that hash: once the kernel took
@@ -37,12 +42,14 @@ pub struct PasswordReplacement {
     expected_password_hash: Option<Zeroizing<String>>,
 }
 
-/// Whose password: never both locators, never neither.
+/// Whose password: exactly one locator.
 enum Target {
     /// The provisioning binding an import recorded.
     Binding { source: String, external_id: String },
     /// The live username a member of the app signs in with.
     Username(String),
+    /// The registration binding the service API recorded.
+    Registration { external_id: String },
 }
 
 /// The document as written, before its locator is known to be exactly one.
@@ -66,6 +73,7 @@ impl TryFrom<Document> for PasswordReplacement {
     fn try_from(document: Document) -> Result<Self, Self::Error> {
         let target = match (document.source, document.external_id, document.username) {
             (Some(source), Some(external_id), None) => Target::Binding { source, external_id },
+            (None, Some(external_id), None) => Target::Registration { external_id },
             (None, None, Some(username)) => Target::Username(username),
             _ => return Err(ReplacementError::InvalidDocument),
         };
@@ -118,6 +126,11 @@ pub enum ReplacementError {
          left by a rename does not name its account"
     )]
     UnknownUsername,
+    #[error(
+        "no registration binds this external_id in this org_id/app_id: only an account \
+         the application registered can be named by it"
+    )]
+    UnknownRegistration,
     #[error("the account has no active password credential to replace")]
     NoActiveCredential,
     /// The active credential no longer holds `expected_password_hash`: the
@@ -128,7 +141,7 @@ pub enum ReplacementError {
     Database(#[source] sqlx::Error),
 }
 
-/// `replace_provisioned_password`'s and `replace_username_password`'s row: outcome, user, identity, active
+/// The replacement functions' shared row: outcome, user, identity, active
 /// credential and, only when it replaced one, the credential it revoked.
 type ReplacementRow = (String, Uuid, Uuid, Uuid, Option<Uuid>);
 
@@ -186,6 +199,9 @@ impl PasswordReplacement {
             Target::Binding { source, external_id } => {
                 valid_binding(self.org_id, self.app_id, source, external_id)
             }
+            Target::Registration { external_id } => {
+                !self.org_id.is_nil() && !self.app_id.is_nil() && valid_external_id(external_id)
+            }
             Target::Username(username) => {
                 !self.org_id.is_nil() && !self.app_id.is_nil() && registrable_username(username)
             }
@@ -207,7 +223,7 @@ fn optional_secret_hash<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Replaces the password of the principal the request names, by provisioning
-/// binding or by username.
+/// binding, by username or by registration binding.
 ///
 /// Caller must be a trusted database operator, or the application's server on
 /// the service listener (which can only name a binding). The provisioning or
@@ -219,7 +235,7 @@ fn optional_secret_hash<'de, D: serde::Deserializer<'de>>(
 ///
 /// # Errors
 ///
-/// Refuses invalid input, an unknown binding or username, a principal without an active
+/// Refuses invalid input, an unknown binding, username or registration, a principal without an active
 /// password credential, a credential that no longer holds the expected hash,
 /// or database errors.
 pub async fn replace_password(
@@ -242,6 +258,13 @@ pub async fn replace_password(
         .bind(request.org_id)
         .bind(request.app_id)
         .bind(source)
+        .bind(external_id),
+        Target::Registration { external_id } => sqlx::query_as(
+            "SELECT outcome, user_id, identity_id, credential_id, revoked_credential_id
+             FROM replace_registered_password($1,$2,$3,$4,$5)",
+        )
+        .bind(request.org_id)
+        .bind(request.app_id)
         .bind(external_id),
         Target::Username(username) => sqlx::query_as(
             "SELECT outcome, user_id, identity_id, credential_id, revoked_credential_id
@@ -284,6 +307,7 @@ fn classify(error: sqlx::Error) -> ReplacementError {
             Some("P1003") => return ReplacementError::UnknownBinding,
             Some("P1004") => return ReplacementError::NoActiveCredential,
             Some("P1023") => return ReplacementError::UnknownUsername,
+            Some("P1024") => return ReplacementError::UnknownRegistration,
             _ => {}
         }
     }

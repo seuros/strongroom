@@ -231,7 +231,9 @@ strongroom-admin replace-password new-password.toml --apply
 - The account is found through the binding `provision` recorded, never by
   email; a binding that was never provisioned is refused. An account that
   holds a username can be named by it instead, see
-  [a forgotten username password](#a-forgotten-username-password).
+  [a forgotten username password](#a-forgotten-username-password); one the
+  application registered, by the `external_id` it registered it under, see
+  [a registered account](#a-registered-account).
 - The document follows the import's rules: a regular file with no group or
   other permissions, at most 16 KiB, every key above required and unknown keys
   refused. The hash must pass the same checks as an import: bcrypt `$2a$`,
@@ -311,6 +313,40 @@ Whoever runs it is deciding that the person asking is the member. Strongroom
 cannot check that for an account with no address; the operator has to, by
 whatever the application knows about them. Give them a temporary password and
 have them change it at once.
+
+### A registered account
+
+An account created through the service API's registrations has no provisioning
+binding, and one that signs in by email has no username: an email-only member,
+or an administrator of an application, could not have their password reset by
+the operator at all. Name it by the `external_id` the application registered it
+under, with no `source` and no `username`:
+
+```sh
+new_hash=$(htpasswd -nbBC 12 '' 'a temporary password' | tr -d ':\n')
+umask 077
+cat > reset.toml <<EOF
+org_id = "00000000-0000-7000-8000-000000000001"
+app_id = "00000000-0000-7000-8000-000000000002"
+external_id = "app-user-31"
+password_hash = "$new_hash"
+EOF
+strongroom-admin replace-password reset.toml          # dry-run: rolled back
+strongroom-admin replace-password reset.toml --apply
+rm reset.toml
+```
+
+- A document names an account one of three ways: `source` with `external_id`
+  (a provisioning binding), `username`, or `external_id` alone (a registration
+  binding). Any other combination is refused.
+- `external_id` follows the registration's rules: 1 to 256 bytes, no
+  surrounding whitespace, no control characters. Nothing registered under it
+  in this `org_id` and `app_id` is refused, like an unknown binding.
+- Everything else is as for a username: the same hash rules, outputs,
+  `PasswordReplace` event, optional `expected_password_hash`, and the sweep of
+  the member's sessions, connected apps, pending codes and personal tokens.
+- As there, the operator is deciding that the person asking is the member.
+  Give them a temporary password and have them change it at once.
 
 ### Legacy HMAC records
 
@@ -788,7 +824,9 @@ password, which the policy refuses.
 Receipts live in `registration_bindings`, apart from operator imports:
 `strongroom-admin replace-password` does not reach a registered account
 through `source` and `external_id`. It reaches one that holds a username by
-that name, see [a forgotten username password](#a-forgotten-username-password).
+that name, see [a forgotten username password](#a-forgotten-username-password),
+and any registered account by its `external_id` alone, see
+[a registered account](#a-registered-account).
 
 `identity_taken` is an enumeration oracle for the caller, and a fast one: it
 answers before any hashing. It is meant for the application's server; do not

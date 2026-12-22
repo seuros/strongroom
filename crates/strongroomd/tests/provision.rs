@@ -6,8 +6,12 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sqlx::types::Uuid;
 use sqlx::{AssertSqlSafe, PgPool};
+use strongroom_core::auth::registration::{RegistrationRequest, register};
+use strongroom_core::auth::session::SessionScope;
 use strongroom_core::config::Config;
+use strongroom_core::config::{PasswordPolicy, UnverifiedGrace};
 use strongroom_core::db::{migrations, pool};
 use tempfile::NamedTempFile;
 
@@ -219,6 +223,55 @@ async fn exercise_replacement(pool: PgPool, config_text: String) {
     assert!(refused(&denied).contains("holds this username"), "{denied:?}");
 }
 
+/// An account the application registered, named by its `external_id` alone.
+async fn exercise_registered_replacement(pool: PgPool, config_text: String) {
+    let config_file = private_file(&config_text);
+    let config = config_file.path();
+    // An email-only account the application registered has no provisioning
+    // binding and no username: its external_id alone names it.
+    let registered = register(
+        &pool,
+        SessionScope {
+            org_id: Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0001),
+            app_id: Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0002),
+            unverified_grace: UnverifiedGrace::try_from(0).expect("grace"),
+        },
+        RegistrationRequest {
+            external_id: "app-user-31",
+            identity_kind: "email",
+            identity: "admin@example.test",
+            password: Some("correct horse battery"),
+        },
+        &PasswordPolicy::default(),
+    )
+    .await
+    .expect("registered");
+    let by_external = |id: &str| {
+        private_file(
+            &REPLACEMENT
+                .replace("source = \"fixture\"\n", "")
+                .replace("external_id = \"user-42\"", &format!("external_id = \"{id}\"")),
+        )
+    };
+    let document = by_external("app-user-31");
+    let preview = cli(config, "replace-password", document.path(), false);
+    assert_eq!(
+        stdout(&preview),
+        format!(
+            "would-replace: user_id={} identity_id={}",
+            registered.user_id, registered.identity_id
+        )
+    );
+    let applied = cli(config, "replace-password", document.path(), true);
+    let report = tokens(stdout(&applied).strip_prefix("replaced: ").expect("replaced report"));
+    assert_eq!(report["user_id"].to_string(), registered.user_id.to_string());
+    let retry = cli(config, "replace-password", document.path(), true);
+    assert!(stdout(&retry).starts_with("unchanged: "), "{retry:?}");
+    let unregistered = by_external("app-user-32");
+    let denied = cli(config, "replace-password", unregistered.path(), true);
+    assert!(refused(&denied).contains("no registration binds"), "{denied:?}");
+}
+
 /// Runs `work` against a fresh migrated schema with the synthetic org/app,
 /// dropping the schema even when `work` panics.
 async fn in_disposable_schema<Work, Done>(label: &str, work: Work)
@@ -259,6 +312,12 @@ async fn postgres_cli_provision_preview_apply_and_retry() {
 #[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
 async fn postgres_cli_replace_password_preview_apply_retry_and_refusals() {
     in_disposable_schema("replace", exercise_replacement).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_cli_replace_password_reaches_a_registered_account() {
+    in_disposable_schema("replacereg", exercise_registered_replacement).await;
 }
 
 /// `strongroom-admin <args>` with `config`, like an operator types it.

@@ -509,6 +509,34 @@ fn passwordless_registration_upgrade_is_scoped_private_and_keeps_signatures_and_
 }
 
 #[test]
+fn registered_password_replacement_is_scoped_private_and_locks_in_login_order() {
+    let sql = REGISTERED_PASSWORD_REPLACEMENT_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
+    assert!(!sql.contains("{{"));
+    assert!(!sql.contains("strongroom."));
+    assert!(sql.contains("CREATE FUNCTION another_project.replace_registered_password("));
+    assert!(sql.contains("REVOKE ALL ON FUNCTION another_project.replace_registered_password("));
+    assert_eq!(sql.matches("FROM PUBLIC;").count(), 1);
+    let mut previous = 0;
+    for step in [
+        "FOR UPDATE OF u;",
+        "FOR UPDATE OF i;",
+        "FOR SHARE OF a, app, ag;",
+        "FOR UPDATE OF c;",
+        "UPDATE another_project.credentials",
+        "UPDATE another_project.tokens",
+    ] {
+        let at = sql.find(step).unwrap_or_else(|| panic!("{step}"));
+        assert!(previous < at, "{step}");
+        previous = at;
+    }
+    assert_eq!(sql.matches("'P1024'").count(), 3);
+    assert!(sql.contains(
+        "PERFORM another_project.revoke_user_delegated_grants(p_org, holder_user, \
+         'password_replace');"
+    ));
+}
+
+#[test]
 fn username_password_replacement_is_scoped_private_and_locks_in_login_order() {
     let sql = USERNAME_PASSWORD_REPLACEMENT_SQL.replace(SCHEMA_PLACEHOLDER, "another_project");
     assert!(!sql.contains("{{"));

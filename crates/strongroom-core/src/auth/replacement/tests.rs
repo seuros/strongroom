@@ -28,10 +28,9 @@ fn replacement_documents_are_explicit_bounded_and_secret_safe() {
     let without = |key: &str| {
         FIXTURE.lines().filter(|line| !line.starts_with(key)).collect::<Vec<_>>().join("\n")
     };
-    let mut refused: Vec<String> = ["org_id", "app_id", "source", "external_id", "password_hash"]
-        .into_iter()
-        .map(without)
-        .collect();
+    // Without `source` the document names a registration, tested below.
+    let mut refused: Vec<String> =
+        ["org_id", "app_id", "external_id", "password_hash"].into_iter().map(without).collect();
     for (from, to) in [
         // The binding is the only locator: no identity, states or policy to change.
         ("source = ", "identity = \"imported@example.test\"\nsource = "),
@@ -140,6 +139,7 @@ fn only_a_revoked_credential_makes_a_replacement() {
     for (error, needle) in [
         (ReplacementError::UnknownBinding, "no provisioning binding"),
         (ReplacementError::UnknownUsername, "holds this username"),
+        (ReplacementError::UnknownRegistration, "no registration binds"),
         (ReplacementError::NoActiveCredential, "no active password credential"),
         (ReplacementError::CredentialChanged, "no longer holds the expected hash"),
     ] {
@@ -209,6 +209,39 @@ fn a_document_names_a_binding_or_a_username_never_both() {
         named.replace("mac-mini-2012", "-mac"),
         named.replace("mac-mini-2012", "someone@example.test"),
         named.replace("\"mac-mini-2012\"", "42"),
+    ] {
+        assert_matches!(
+            PasswordReplacement::from_toml(&refused),
+            Err(ReplacementError::InvalidDocument),
+            "{refused}"
+        );
+    }
+}
+
+/// `external_id` alone names the account its registration bound.
+#[test]
+fn an_external_id_alone_names_a_registered_account() {
+    let named =
+        FIXTURE.lines().filter(|line| !line.starts_with("source")).collect::<Vec<_>>().join("\n");
+    let request = PasswordReplacement::from_toml(&named).expect("by registration");
+    assert!(
+        matches!(&request.target, Target::Registration { external_id } if external_id == "user-42")
+    );
+    assert!(matches!(
+        PasswordReplacement::from_toml(FIXTURE).expect("fixture").target,
+        Target::Binding { .. }
+    ));
+    for refused in [
+        // A source without an external_id, or a username beside either.
+        named.replace("external_id = \"user-42\"", "source = \"fixture\""),
+        format!("{named}\nusername = \"mac-mini-2012\""),
+        named.replace("external_id = \"user-42\"", "external_id = \"\""),
+        named.replace("external_id = \"user-42\"", "external_id = \" user-42\""),
+        named.replace("external_id = \"user-42\"", "external_id = \"user\\u0007-42\""),
+        named.replace(
+            "external_id = \"user-42\"",
+            &format!("external_id = \"{}\"", "x".repeat(257)),
+        ),
     ] {
         assert_matches!(
             PasswordReplacement::from_toml(&refused),

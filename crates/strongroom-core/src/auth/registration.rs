@@ -146,7 +146,8 @@ pub async fn register(
 /// The identity is `Verified` on creation, because a username proves nothing
 /// that a link could confirm, and an unverified identity stops logging in once
 /// its grace ends. So [`cancel_registration`] refuses it, and no recovery link
-/// reaches it. The operator's `replace-password` only applies to imports.
+/// reaches it. The operator's `replace-password` names it by its username or
+/// its `external_id`.
 ///
 /// The name must satisfy
 /// [`registrable_username`],
@@ -271,7 +272,7 @@ pub async fn cancel_registration(
 }
 
 /// 1 to 256 bytes, no surrounding whitespace, no control characters.
-fn valid_external_id(external_id: &str) -> bool {
+pub(crate) fn valid_external_id(external_id: &str) -> bool {
     !external_id.is_empty()
         && external_id.len() <= 256
         && external_id.trim() == external_id
