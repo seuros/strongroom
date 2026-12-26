@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::config::{OidcAlgorithm, OidcProvider};
 
 pub(super) mod session;
+pub mod transaction;
 pub use session::{PasskeyProof, StepUp, federated_login, link, record_rejection, unlink};
 
 #[derive(Debug, Clone, Copy, thiserror::Error)]
@@ -43,6 +44,25 @@ pub struct VerifiedIdentity {
     replay_digest: [u8; 32],
 }
 crate::redacted::redacted_debug!(VerifiedIdentity);
+
+/// Construct a principal only after the trusted adapter has fetched the
+/// authenticated profile directly from the provider using its code exchange.
+/// Neither the subject nor nonce may come from the browser.
+#[must_use]
+pub fn authenticated_profile(
+    profile: crate::config::OAuthProfile,
+    id: std::num::NonZeroU64,
+    nonce: &str,
+) -> VerifiedIdentity {
+    let value = format!("{}|{id}", profile.namespace());
+    let replay_digest =
+        Sha256::digest(format!("strongroom:oauth:profile:v1:{value}:{nonce}")).into();
+    VerifiedIdentity {
+        value,
+        replay_digest,
+        replay_until: jiff::Timestamp::now().as_second() + 300,
+    }
+}
 
 #[derive(Deserialize)]
 struct Header {

@@ -786,6 +786,64 @@ fn environment_supplies_the_legacy_hmac_pepper() {
 }
 
 #[test]
+fn oidc_oauth_profiles_use_fixed_endpoints_and_scopes() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let secret = dir.path().join("client-secret");
+    std::fs::write(&secret, "fixture\n").expect("secret");
+    for (profile, scope) in [("github", "read:user"), ("discord", "identify")] {
+        let config = format!(
+            r#"{VALID}
+[[oidc.providers]]
+name = "social"
+oauth_profile = "{profile}"
+[oidc.providers.authorization_code]
+client_id = "client"
+client_secret_file = '{}'
+redirect_uri = "https://app.example/social"
+scopes = ["{scope}"]
+"#,
+            secret.display()
+        );
+        config.parse::<Config>().expect("profile");
+        assert!(config.replace(scope, "openid").parse::<Config>().is_err());
+        assert!(
+            format!("{config}\ntoken_endpoint = \"https://other.example/token\"")
+                .parse::<Config>()
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn managed_oidc_entra_requires_tenants_and_object_id_scope() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let secret = dir.path().join("client-secret");
+    std::fs::write(&secret, "fixture\n").expect("secret");
+    let config = format!(
+        r#"{VALID}
+[[oidc.providers]]
+name = "entra"
+issuer_template = "https://login.microsoftonline.com/{{tenantid}}/v2.0"
+allowed_tenants = ["12345678-1234-1234-1234-123456789012"]
+audiences = ["client"]
+algorithms = ["RS256"]
+jwks_uri = "https://login.microsoftonline.com/common/discovery/v2.0/keys"
+[oidc.providers.authorization_code]
+client_id = "client"
+client_secret_file = '{}'
+redirect_uri = "https://app.example/entra"
+scopes = ["openid", "profile"]
+"#,
+        secret.display()
+    );
+    config.parse::<Config>().expect("managed Entra");
+    assert!(config.replace(", \"profile\"", "").parse::<Config>().is_err());
+    assert!(
+        config.replace("\"12345678-1234-1234-1234-123456789012\"", "").parse::<Config>().is_err()
+    );
+}
+
+#[test]
 fn oidc_providers_need_https_key_sources_and_a_bounded_policy() {
     let provider = |body: &str| format!("{VALID}\n[[oidc.providers]]\n{body}\n");
     let base = r#"name = "corp"

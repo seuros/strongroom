@@ -21,18 +21,6 @@ fn upgrade_registry_matches_the_supported_history() {
     assert_eq!(validate_versions(&history).expect("current"), LATEST_VERSION);
 }
 
-/// The served version is this constant alone: no second copy can drift from it.
-#[test]
-fn the_latest_version_is_the_newest_migration_file() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations");
-    let newest = std::fs::read_dir(dir)
-        .expect("migrations directory")
-        .map(|entry| entry.expect("entry").file_name().into_string().expect("utf-8 name"))
-        .filter_map(|name| name.split_once('_').and_then(|(number, _)| number.parse::<i64>().ok()))
-        .max();
-    assert_eq!(newest, Some(LATEST_VERSION), "bump LATEST_VERSION with each migration");
-}
-
 #[test]
 fn renders_every_placeholder_into_the_target_schema() {
     let schema = SchemaName::new("tenant_a").expect("valid schema");

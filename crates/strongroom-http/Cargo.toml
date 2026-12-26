@@ -14,6 +14,7 @@ keywords = ["authentication", "http", "session", "cookie", "login"]
 categories = ["authentication", "web-programming::http-server"]
 
 [dependencies]
+base64ct.workspace = true
 # The shared OAuth rules: what a client metadata document must say.
 strongroom = { workspace = true, features = ["oauth"] }
 strongroom-core.workspace = true
@@ -39,7 +40,6 @@ uuid = { workspace = true, features = ["serde"] }
 # strongroom-core already depends on it without features.
 strongroom = { workspace = true, features = ["client", "oauth"] }
 argon2.workspace = true
-base64ct.workspace = true
 bcrypt.workspace = true
 rama = { workspace = true, features = ["tcp"] }
 ring.workspace = true

@@ -35,7 +35,7 @@ pub use limits::{
     VerifyLimits,
 };
 pub use network::TrustedProxy;
-pub use oidc::{OidcAlgorithm, OidcConfig, OidcProvider};
+pub use oidc::{AuthorizationCode, OAuthProfile, OidcAlgorithm, OidcConfig, OidcProvider};
 pub use passwords::{PasswordPolicy, PasswordRefusal};
 pub use tokens::{AudienceConfig, TokenTtl, TokensConfig};
 
