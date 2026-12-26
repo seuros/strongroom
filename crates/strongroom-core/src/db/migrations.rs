@@ -46,7 +46,7 @@ const USERNAME_PASSWORD_REPLACEMENT_SQL: &str =
     include_str!("../../migrations/028_username_password_replacement.sql");
 const REGISTERED_PASSWORD_REPLACEMENT_SQL: &str =
     include_str!("../../migrations/029_registered_password_replacement.sql");
-const UPGRADES: [(i64, &str); 28] = [
+const UPGRADES: [(i64, &str); 29] = [
     (2, SESSION_ACCESS_SQL),
     (3, PASSWORD_CREDENTIALS_SQL),
     (4, SESSION_SECRETS_SQL),
@@ -75,6 +75,7 @@ const UPGRADES: [(i64, &str); 28] = [
     (27, RETIRED_ENTRY_POINTS_SQL),
     (28, USERNAME_PASSWORD_REPLACEMENT_SQL),
     (29, REGISTERED_PASSWORD_REPLACEMENT_SQL),
+    (30, include_str!("../../migrations/030_oidc_transactions.sql")),
 ];
 const SCHEMA_PLACEHOLDER: &str = "{{schema}}";
 /// Longest wait for one table lock once the migration holds its advisory lock.

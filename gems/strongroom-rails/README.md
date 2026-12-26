@@ -574,6 +574,51 @@ cookie, as rotation does) and raise `Strongroom::Unauthorized` without one.
 Each helper has a `Strongroom::Client` method of the same name without the
 `strongroom_` prefix that takes `token:` instead of reading the request.
 
+### Managed Google Sign-In
+
+Enable [managed Google login](../../README.md#managed-google-sign-in) in SR.
+The same helpers work for [other OIDC issuers](../../README.md#managed-oidc-login),
+[Microsoft Entra](../../README.md#managed-microsoft-entra-sign-in) and
+[GitHub and Discord](../../README.md#github-and-discord-oauth-login).
+Use separate callback routes and a fixed provider name for each.
+Use an encrypted or server-side Rails session with `SameSite=Lax`. Start
+with a CSRF-protected `button_to` POST, not a link. Filter `code` and `state`
+in Rails and proxy logs. The callback reads only the provider query and
+the handle saved by the start action. Starting again replaces that handle.
+
+```ruby
+# config/routes.rb
+post "/auth/google", to: "google#create"
+get "/auth/google/callback", to: "google#callback"
+
+# app/controllers/google_controller.rb
+class GoogleController < ApplicationController
+  include Strongroom::Rails::Authentication
+
+  def create
+    url = strongroom_begin_oidc_login(namespace: :users, provider: "google")
+    redirect_to url, allow_other_host: true, status: :see_other
+  end
+
+  def callback
+    result = strongroom_complete_oidc_login(namespace: :users, provider: "google")
+    if result.is_a?(Strongroom::Client::MfaRequired)
+      session[:mfa_challenge] = result.challenge
+      redirect_to "/session/mfa"
+    else
+      redirect_to "/"
+    end
+  rescue Strongroom::Unauthorized
+    redirect_to "/login", alert: "Google sign-in was cancelled or expired."
+  end
+end
+```
+
+Use `data: { turbo: false }` on the login form for a full browser redirect.
+The Ruby client exposes `begin_oidc_login(provider:)` and
+`complete_oidc_login(provider:, transaction:, state:, code: nil, error: nil)`
+if you manage the browser session yourself.
+
 ### MFA at login
 
 `strongroom_login` and `strongroom_federated_login` return a
@@ -631,7 +676,7 @@ Removing TOTP leaves existing sessions alone.
 
 ### Federated login (OIDC)
 
-Your application owns the redirect, the authorization-code exchange, `state`
+For application-managed OIDC, your app owns the redirect, the code exchange, `state`
 and the nonce; keep the expected nonce server-side, never copy it from the ID
 token. The kernel verifies the ID token:
 

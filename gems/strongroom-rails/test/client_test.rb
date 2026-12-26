@@ -25,6 +25,30 @@ class ClientTest < Minitest::Test
       JSON.parse(transport.requests[1][:body]))
   end
 
+  def test_managed_oidc_redirects_require_https
+    urls = ["https://id.example/authorize", "http://id.example/authorize", "https://user@id.example/"]
+    transport = QueueTransport.new(*urls.map do |url|
+      response(status: 200, data: {"transaction" => "t" * 43, "authorization_url" => url})
+    end)
+    sr = client(transport)
+    assert_equal urls.first, sr.begin_oidc_login(provider: "corp")["authorization_url"]
+    2.times { assert_raises(Strongroom::ProtocolError) { sr.begin_oidc_login(provider: "corp") } }
+  end
+
+  def test_managed_google_login
+    pending = {"transaction" => "t" * 43, "authorization_url" => "https://accounts.google.com/auth"}
+    transport = QueueTransport.new(response(status: 200, data: pending),
+      response(status: 202, data: {"mfa_required" => true, "challenge" => "srm1_#{"A" * 43}"}))
+    sr = client(transport)
+    assert_equal pending, sr.begin_oidc_login(provider: "google")
+    assert sr.complete_oidc_login(provider: "google", transaction: pending["transaction"],
+      code: "code", state: "state").mfa_required?
+    assert_equal %w[/accounts/users/auth/oidc/google/begin /accounts/users/auth/oidc/google/complete],
+      transport.requests.map { |r| r[:path] }
+    assert_equal({"transaction" => "t" * 43, "code" => "code", "state" => "state"},
+      JSON.parse(transport.requests.last[:body]))
+  end
+
   def test_federated_login_handles_mfa_without_publishing_a_session
     transport = QueueTransport.new(
       response(status: 202, data: {"mfa_required" => true, "challenge" => "srm1_#{"A" * 43}"})

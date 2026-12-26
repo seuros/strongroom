@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "uri"
 
 module Strongroom
   class Client
@@ -81,6 +82,37 @@ module Strongroom
       end
       body = json_body({identity_kind: identity_kind, identity: identity, password: password}, "login")
       login_answer(request(:post, "auth/login", body: body, status: [200, 202]))
+    end
+
+    def begin_oidc_login(provider:)
+      path = managed_oidc_path(provider)
+      result = object(request(:post, "#{path}/begin", body: "{}"),
+        {"authorization_url" => :string, "transaction" => :string})
+      uri = URI.parse(result["authorization_url"])
+      unless uri.is_a?(URI::HTTPS) && !uri.host.to_s.empty? && !uri.userinfo && !uri.fragment &&
+          result["transaction"].match?(/\A[A-Za-z0-9_-]{43}\z/)
+        raise ProtocolError, "invalid OIDC login response"
+      end
+      result
+    rescue URI::InvalidURIError
+      raise ProtocolError, "invalid OIDC login response", cause: nil
+    end
+
+    def complete_oidc_login(provider:, transaction:, state:, code: nil, error: nil)
+      fields = {transaction: transaction, state: state, code: code, error: error}.compact
+      unless transaction.is_a?(String) && state.is_a?(String) &&
+          fields.values.all? { |v| v.is_a?(String) && !v.empty? } && fields.size == 3
+        raise InvalidRequest, "invalid OIDC callback"
+      end
+      login_answer(request(:post, "#{managed_oidc_path(provider)}/complete",
+        body: json_body(fields, "OIDC callback"), status: [200, 202]))
+    end
+
+    private def managed_oidc_path(provider)
+      unless provider.is_a?(String) && provider.match?(/\A[A-Za-z0-9_-]{1,255}\z/)
+        raise InvalidRequest, "invalid OIDC provider"
+      end
+      "auth/oidc/#{provider}"
     end
 
     # Redeems an ID token the application obtained and whose `nonce` it kept

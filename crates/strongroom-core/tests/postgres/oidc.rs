@@ -41,6 +41,47 @@ pub fn provider(allow_signup: bool) -> OidcProvider {
 
 #[tokio::test]
 #[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn oidc_transactions_are_bound_expiring_and_single_use() {
+    use strongroom_core::auth::oidc::transaction::Binding;
+    use strongroom_core::config::AuthorizationCode;
+    let (pool, schema) = seeded_database("oidctx").await;
+    let flow = AuthorizationCode {
+        client_id: "client".into(),
+        redirect_uri: "https://app.example.com/callback".into(),
+        client_secret_file: "unused".into(),
+        scopes: vec!["openid".into()],
+        authorization_endpoint: None,
+        token_endpoint: None,
+    };
+    let binding = Binding {
+        scope: SCOPE,
+        namespace: "users",
+        provider: "google",
+        issuer: "https://accounts.google.com",
+        flow: &flow,
+    };
+    let p = binding.begin(&pool).await.expect("begin");
+    let other = Binding { namespace: "admins", ..binding };
+    let changed = Binding { issuer: "https://other.example", ..binding };
+    assert!(changed.consume(&pool, &p.transaction, &p.state).await.is_err());
+    assert!(other.consume(&pool, &p.transaction, &p.state).await.is_err());
+    assert!(binding.consume(&pool, &p.transaction, "wrong").await.is_err());
+    let (nonce, verifier) =
+        binding.consume(&pool, &p.transaction, &p.state).await.expect("consume");
+    assert_eq!(nonce, p.nonce);
+    assert_eq!(verifier.len(), 43);
+    assert!(binding.consume(&pool, &p.transaction, &p.state).await.is_err());
+    let p = binding.begin(&pool).await.expect("begin again");
+    sqlx::query("UPDATE oidc_transactions SET expires_at = now()")
+        .execute(&pool)
+        .await
+        .expect("expire");
+    assert!(binding.consume(&pool, &p.transaction, &p.state).await.is_err());
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
 async fn oidc_links_once_and_unlink_revokes_bound_session() {
     let (pool, schema) = seeded_database("oidclink").await;
     let scope = SessionScope { org_id: ORG, app_id: APP, unverified_grace: UnverifiedGrace::NONE };

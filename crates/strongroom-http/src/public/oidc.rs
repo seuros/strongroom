@@ -8,6 +8,7 @@ use strongroom_core::AuthError;
 use strongroom_core::auth::{login::PasswordLogin, oidc};
 
 mod keys;
+mod managed;
 pub(super) use keys::Provider;
 
 #[derive(Deserialize)]
@@ -81,14 +82,32 @@ pub(super) async fn handle(
         audit_refusal(state, scope, result).await?;
         return Ok((StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response());
     }
-    let body: Redemption = serde_json::from_slice(&bytes).map_err(|_| ApiError::INVALID_JSON)?;
     let denied = || ApiError::Auth(AuthError::InvalidCredentials);
-    let provider = state
-        .oidc_providers
-        .iter()
-        .find(|p| p.policy.name == body.provider && account.oidc_providers.contains(&p.policy.name))
-        .ok_or_else(denied)?;
-    let assertion = match provider.verify(&body.id_token, &body.nonce).await {
+    let (provider, result, link) = match action {
+        Action::OidcBegin(i) => return managed::begin(state, account, i, &bytes).await,
+        Action::OidcComplete(i) => {
+            (&state.oidc_providers[i], managed::complete(state, account, i, &bytes).await, None)
+        }
+        _ => {
+            let body: Redemption =
+                serde_json::from_slice(&bytes).map_err(|_| ApiError::INVALID_JSON)?;
+            let provider = state
+                .oidc_providers
+                .iter()
+                .find(|p| {
+                    p.policy.oauth_profile.is_none()
+                        && p.policy.name == body.provider
+                        && account.oidc_providers.contains(&p.policy.name)
+                })
+                .ok_or_else(denied)?;
+            (
+                provider,
+                provider.verify(&body.id_token, &body.nonce).await,
+                matches!(action, Action::OidcLink).then_some(body),
+            )
+        }
+    };
+    let assertion = match result {
         Ok(assertion) => assertion,
         Err(error) => {
             if matches!(error, ApiError::Auth(_)) {
@@ -97,7 +116,7 @@ pub(super) async fn handle(
             return Err(error);
         }
     };
-    if matches!(action, Action::OidcLink) {
+    if let Some(body) = link {
         let member = member.ok_or(ApiError::INVALID_SESSION)?;
         let result = state
             .db

@@ -173,6 +173,7 @@ fn shared_router(state: &Arc<PublicState>) -> Router {
             Action::Verify => routes.registers,
             Action::Recover => routes.recovers,
             Action::ChangePassword => routes.scope.is_some(),
+            Action::OidcBegin(_) | Action::OidcComplete(_) => false,
             Action::Oidc | Action::OidcLink | Action::OidcUnlink => {
                 !routes.oidc_providers.is_empty()
             }
@@ -187,8 +188,25 @@ fn shared_router(state: &Arc<PublicState>) -> Router {
             }
             Action::Login | Action::Rotate | Action::Logout | Action::Me => true,
         });
-        for action in actions {
-            let path = format!("{}{}", routes.prefix(), action.path());
+        let managed = state
+            .oidc_providers
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.policy.authorization_code.is_some()
+                    && routes.oidc_providers.contains(&p.policy.name)
+            })
+            .flat_map(|(index, _)| [Action::OidcBegin(index), Action::OidcComplete(index)]);
+        for action in actions.chain(managed) {
+            let path = match action {
+                Action::OidcBegin(i) | Action::OidcComplete(i) => format!(
+                    "{}/auth/oidc/{}{}",
+                    routes.prefix(),
+                    state.oidc_providers[i].policy.name,
+                    action.path()
+                ),
+                _ => format!("{}{}", routes.prefix(), action.path()),
+            };
             let endpoint = Endpoint { state: Arc::clone(state), account, action };
             router = match action {
                 Action::Login
@@ -201,6 +219,8 @@ fn shared_router(state: &Arc<PublicState>) -> Router {
                 | Action::MfaConfirm
                 | Action::MfaRemove
                 | Action::Oidc
+                | Action::OidcBegin(_)
+                | Action::OidcComplete(_)
                 | Action::OidcLink
                 | Action::OidcUnlink
                 | Action::Passkey(_)
@@ -236,6 +256,8 @@ enum Action {
     MfaConfirm,
     MfaRemove,
     Oidc,
+    OidcBegin(usize),
+    OidcComplete(usize),
     OidcLink,
     OidcUnlink,
     Passkey(passkey::CeremonyAction),
@@ -284,6 +306,8 @@ impl Action {
             Self::MfaConfirm => "/auth/mfa/confirm",
             Self::MfaRemove => "/auth/mfa/remove",
             Self::Oidc => "/auth/oidc",
+            Self::OidcBegin(_) => "/begin",
+            Self::OidcComplete(_) => "/complete",
             Self::OidcLink => "/oidc/link",
             Self::OidcUnlink => "/oidc/unlink",
             Self::Passkey(action) => action.path(),
@@ -302,6 +326,8 @@ impl Action {
             | Self::MfaConfirm
             | Self::MfaRemove
             | Self::Oidc
+            | Self::OidcBegin(_)
+            | Self::OidcComplete(_)
             | Self::OidcLink
             | Self::OidcUnlink
             | Self::Passkey(_)
@@ -394,6 +420,8 @@ impl Endpoint {
             | Action::MfaConfirm
             | Action::MfaRemove
             | Action::Oidc
+            | Action::OidcBegin(_)
+            | Action::OidcComplete(_)
             | Action::OidcLink
             | Action::Passkey(_)
             | Action::OidcUnlink => {
@@ -414,7 +442,11 @@ impl Endpoint {
             Action::Recover => recovery::complete(state, account, audit.client(), req).await,
             Action::ChangePassword => password::change(state, account, audit.client(), req).await,
             Action::Token => token::mint(state, account, req).await,
-            action @ (Action::Oidc | Action::OidcLink | Action::OidcUnlink) => {
+            action @ (Action::Oidc
+            | Action::OidcBegin(_)
+            | Action::OidcComplete(_)
+            | Action::OidcLink
+            | Action::OidcUnlink) => {
                 oidc::handle(state, account, audit.client(), action, req).await
             }
             action @ (Action::Mfa | Action::MfaBegin | Action::MfaConfirm | Action::MfaRemove) => {

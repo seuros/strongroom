@@ -23,6 +23,7 @@ struct Cache {
 pub(in crate::public) struct Provider {
     pub policy: OidcProvider,
     cache: Mutex<Cache>,
+    pub(super) endpoints: Mutex<Option<(super::managed::Endpoints, Instant)>>,
     breaker: AsyncCircuitBreaker,
 }
 
@@ -43,6 +44,7 @@ impl Provider {
             ),
             policy,
             cache: Mutex::default(),
+            endpoints: Mutex::default(),
         }
     }
 
@@ -58,17 +60,17 @@ impl Provider {
             oidc::verify(&self.policy, keys, token, nonce, jiff::Timestamp::now().as_second())
         };
         let denied = |_| ApiError::Auth(AuthError::InvalidCredentials);
+        let recently_attempted =
+            cache.attempted.is_some_and(|last| last.elapsed() < Duration::from_secs(60));
         if let Some((keys, expiry)) = &cache.keys
             && *expiry > Instant::now()
         {
             let result = verify(keys);
-            if !matches!(result, Err(VerificationError::Key))
-                || cache.attempted.is_some_and(|last| last.elapsed() < Duration::from_secs(60))
-            {
+            if !matches!(result, Err(VerificationError::Key)) || recently_attempted {
                 return result.map_err(denied);
             }
         }
-        if cache.attempted.is_some_and(|last| last.elapsed() < Duration::from_secs(60)) {
+        if recently_attempted {
             return Err(ApiError::Saturated);
         }
         let ticket = self.breaker.admit().map_err(|_| ApiError::Saturated)?;
@@ -93,14 +95,11 @@ impl Provider {
         }
         let uri = if let Some(uri) = &self.policy.jwks_uri {
             uri.clone()
+        } else if self.policy.authorization_code.is_some() {
+            self.endpoints().await?.jwks_uri.ok_or_else(unavailable)?
         } else {
             let issuer = self.policy.issuer.as_deref().ok_or_else(unavailable)?;
-            let (bytes, _) = fetch(&format!(
-                "{}/.well-known/openid-configuration",
-                issuer.trim_end_matches('/')
-            ))
-            .await?;
-            let info: Discovery = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+            let (info, _): (Discovery, _) = discover(issuer).await?;
             if info.issuer != issuer {
                 return Err(unavailable());
             }
@@ -117,6 +116,18 @@ struct Discovery {
     jwks_uri: String,
 }
 
+pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(bytes).map_err(|_| ApiError::Saturated)
+}
+
+pub(super) async fn discover<T: serde::de::DeserializeOwned>(
+    base: &str,
+) -> Result<(T, Duration), ApiError> {
+    let (bytes, ttl) =
+        fetch(&format!("{}/.well-known/openid-configuration", base.trim_end_matches('/'))).await?;
+    Ok((decode(&bytes)?, ttl))
+}
+
 async fn fetch(uri: &str) -> Result<(Vec<u8>, Duration), ApiError> {
     let unavailable = || ApiError::Saturated;
     let url = url::Url::parse(uri).map_err(|_| unavailable())?;
@@ -129,9 +140,18 @@ async fn fetch(uri: &str) -> Result<(Vec<u8>, Duration), ApiError> {
         return Err(unavailable());
     }
     let req = Request::get(url.as_str()).body(Body::empty()).map_err(|_| unavailable())?;
+    send(req).await
+}
+
+pub(super) async fn send(req: Request) -> Result<(Vec<u8>, Duration), ApiError> {
+    let unavailable = || ApiError::Saturated;
+    let exchange = req.method() == rama::http::Method::POST;
     let client = DefaultHttpWebClient::default();
     let response = client.serve(req).await.map_err(|_| unavailable())?;
     drop(client);
+    if exchange && response.status() == StatusCode::BAD_REQUEST {
+        return Err(ApiError::Auth(AuthError::InvalidCredentials));
+    }
     if response.status() != StatusCode::OK {
         return Err(unavailable());
     }

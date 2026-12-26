@@ -49,6 +49,26 @@ module Strongroom
         strongroom_sign_in(namespace) { |client| client.submit_mfa(challenge: challenge, code: code) }
       end
 
+      def strongroom_begin_oidc_login(namespace:, provider:)
+        strongroom_verify_mutation!(:post)
+        result = strongroom_registry.fetch(namespace).client.begin_oidc_login(provider: provider)
+        session["strongroom.oidc.#{namespace}.#{provider}"] = result.fetch("transaction")
+        result.fetch("authorization_url")
+      end
+
+      # Only the verified POST above can establish the browser binding. SR
+      # checks it against the provider's state before returning a session.
+      def strongroom_complete_oidc_login(namespace:, provider:)
+        raise MUTATION_REFUSED, "expected GET callback" unless request.get?
+        transaction = session.delete("strongroom.oidc.#{namespace}.#{provider}")
+        raise MUTATION_REFUSED, "missing login transaction" unless transaction
+        query = request.query_parameters
+        strongroom_finish_sign_in(namespace) do |client|
+          client.complete_oidc_login(provider: provider, transaction: transaction,
+            state: query["state"], code: query["code"], error: query["error"])
+        end
+      end
+
       def strongroom_federated_login(namespace:, provider:, id_token:, nonce:)
         strongroom_sign_in(namespace) do |client|
           client.federated_login(provider: provider, id_token: id_token, nonce: nonce)
@@ -217,8 +237,12 @@ module Strongroom
       # Verifies a login's intent, drops the delegation binding (a new member
       # may be signing in) and publishes the session the account's client,
       # yielded, issues. An `MfaRequired` is returned unpublished.
-      def strongroom_sign_in(namespace)
+      def strongroom_sign_in(namespace, &block)
         strongroom_verify_mutation!(:post)
+        strongroom_finish_sign_in(namespace, &block)
+      end
+
+      def strongroom_finish_sign_in(namespace)
         strongroom_forget_delegation_binding
         account = strongroom_registry.fetch(namespace)
         issued = yield account.client

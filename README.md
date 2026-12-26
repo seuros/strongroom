@@ -38,7 +38,8 @@ It is:
 
 It is not:
 
-- an identity provider: federated login consumes ID tokens, and Strongroom sends
+- an identity provider: [federated login](#federated-login-oidc) relies on
+  upstream OIDC issuers or OAuth profiles. Strongroom sends
   no mail (the application mails the verification and recovery links
   Strongroom issues);
 - an OAuth2 or OpenID Connect server: Strongroom keeps OAuth grants for the
@@ -1826,7 +1827,21 @@ steps and used recovery codes cannot be replayed. Sessions record `pwd` plus
 
 ## Federated login (OIDC)
 
-The application owns the redirect, authorization-code exchange, and the
+Choose who exchanges the authorization code:
+
+| Mode | Providers | Application responsibility |
+|---|---|---|
+| Managed OIDC | [Google](#managed-google-sign-in), [Microsoft Entra](#managed-microsoft-entra-sign-in), [other OIDC issuers](#managed-oidc-login) | Start login, keep the transaction handle in the browser session, forward the callback |
+| Managed OAuth | [GitHub and Discord](#github-and-discord-oauth-login) | Same flow, using provider-specific profile lookup instead of an ID token |
+| Application-managed OIDC | Configured OIDC issuers | Exchange the code and submit the ID token and expected nonce |
+
+All modes return a Strongroom session or an MFA challenge. Managed flows
+require migration 030 and an HTTPS callback per provider. The daemon can
+stay private. See the [shared callback contract](#managed-login-api).
+
+### Application-managed OIDC
+
+By default the application owns the redirect, authorization-code exchange, and the
 one-time OAuth state and nonce. Keep the expected nonce server-side; never
 copy it from the ID token. Strongroom verifies the ID token and issues the
 session, or returns the same MFA challenge as password login.
@@ -1867,6 +1882,142 @@ or recovery). Rotation does not reset the freshness window.
 Never link by email, even when the provider marks it verified. Entra email
 claims are not stable ownership proofs (nOAuth); Strongroom uses the tenant
 issuer and `tid|oid`. Other providers use the exact issuer and `sub`.
+
+### Managed OIDC login
+
+SR can handle authorization codes for **exact HTTPS issuers** with OIDC
+discovery, S256 PKCE and signed ID tokens. For example, to use a Keycloak
+realm, add `corp` to the account's `oidc_providers` and configure:
+
+```toml
+[[oidc.providers]]
+name = "corp"
+issuer = "https://id.example.com/realms/team"
+audiences = ["strongroom-web"]
+algorithms = ["RS256"]
+allow_signup = false
+
+[oidc.providers.authorization_code]
+client_id = "strongroom-web"
+client_secret_file = "/run/secrets/corp_oidc"
+redirect_uri = "https://app.example.com/auth/corp/callback"
+scopes = ["openid", "profile", "email"]
+```
+
+Use a distinct callback route per provider, hardcoding its name in the
+handler. Use `corp` in both endpoint paths and Rails helpers. The issuer must match discovery
+exactly, including trailing slashes. Request only needed scopes; `openid`
+is required. SR uses `client_secret_post` when advertised, otherwise
+`client_secret_basic` (the discovery default).
+
+Authorization and token endpoints must use the issuer's origin by default.
+For a split-domain provider, pin the full `authorization_endpoint` and/or
+`token_endpoint` in the authorization-code table. Discovery must match
+each pin exactly. Use canonical HTTPS URLs without query or fragment.
+Google's cross-origin token endpoint is pinned automatically. The only
+supported issuer template is Microsoft Entra v2. OAuth-only providers
+require a different flow.
+
+### GitHub and Discord OAuth login
+
+Register a GitHub OAuth App or a Discord application with its own exact
+HTTPS callback. Enable the chosen names in the account's `oidc_providers`.
+The existing managed `begin` and `complete` routes and Rails helpers work
+unchanged. Use a fixed provider name for each callback.
+
+```toml
+[[oidc.providers]]
+name = "github"
+oauth_profile = "github"
+allow_signup = true
+
+[oidc.providers.authorization_code]
+client_id = "YOUR_GITHUB_CLIENT_ID"
+client_secret_file = "/run/secrets/github_oauth"
+redirect_uri = "https://app.example.com/auth/github/callback"
+scopes = ["read:user"]
+
+[[oidc.providers]]
+name = "discord"
+oauth_profile = "discord"
+allow_signup = true
+
+[oidc.providers.authorization_code]
+client_id = "YOUR_DISCORD_CLIENT_ID"
+client_secret_file = "/run/secrets/discord_oauth"
+redirect_uri = "https://app.example.com/auth/discord/callback"
+scopes = ["identify"]
+```
+
+These examples permit first-login signup. Set `allow_signup = false` to
+limit login to existing provider identities. SR uses fixed OAuth endpoints,
+exchanges the code itself and reads the authenticated user's numeric ID
+from GitHub `/user` or Discord `/users/@me`. It does not retain provider
+tokens, merge by email, or accept these profiles through the ID-token
+login or linking endpoints. An existing password account with the same
+email will remain separate.
+
+### Managed Microsoft Entra sign-in
+
+Register a multitenant **Web** application in Microsoft Entra. Register the
+exact callback below and save the client secret **value** in an SR-only file.
+Use the `entra` provider example above, replacing the audience with the
+application (client) ID and `allowed_tenants` with the directory IDs you
+trust. Add this table directly after that provider:
+
+```toml
+[oidc.providers.authorization_code]
+client_id = "YOUR_ENTRA_CLIENT_ID"
+client_secret_file = "/run/secrets/entra_oauth"
+redirect_uri = "https://app.example.com/auth/entra/callback"
+scopes = ["openid", "profile"]
+```
+
+Enable `entra` on the account. SR uses Microsoft's fixed `common` discovery, authorize
+and token endpoints. The template remains the expected issuer, not a URL
+derived from the callback. Managed login requires a nonempty tenant allowlist
+and `profile` for the object ID. The signed tenant, issuer, signing key and
+object ID are checked before login. Signup remains off unless enabled.
+
+### Managed Google Sign-In
+
+Create a **Web application** OAuth client in Google Cloud, configure the
+consent screen and register the exact HTTPS application callback below.
+Use its client ID as the sole audience in the Google provider above. Place
+the secret alone in a file readable only by the daemon. Immediately after
+the Google provider settings, before the next provider, add:
+
+```toml
+[oidc.providers.authorization_code]
+client_id = "YOUR_GOOGLE_CLIENT_ID"
+client_secret_file = "/run/secrets/google_oauth"
+redirect_uri = "https://app.example.com/auth/google/callback"
+scopes = ["openid", "email", "profile"]
+```
+
+Enable `google` on the account as above. Keep `allow_signup = false` for
+linked identities only.
+The daemon needs outbound HTTPS to Google, not a public callback.
+
+### Managed login API
+
+Replace `users` and `google` with the configured namespace and provider.
+These routes use the same request headers as password login.
+
+1. After a CSRF-protected login POST, send `{}` to
+   `POST /accounts/users/auth/oidc/google/begin`. Save `transaction` in the
+   protected browser session, **not** the URL. Redirect to `authorization_url`.
+2. On the app callback, remove the saved handle and POST
+   `{"transaction":"…","state":"…","code":"…"}` to
+   `/accounts/users/auth/oidc/google/complete`. Forward `error` instead of
+   `code` on cancellation. Never accept the handle from query parameters.
+3. Handle the normal session (200), MFA challenge (202), or refusal. Restart
+   after failure. Transactions expire in five minutes and can only be used
+   once. SR checks state, exchanges the code using S256 PKCE, and verifies
+   the ID token and nonce or fetches the authenticated OAuth profile.
+   SR does not retain provider access or refresh tokens.
+
+Keep callback query strings out of logs. See the [Rails example](gems/strongroom-rails/README.md#managed-google-sign-in).
 
 ## Passkeys (WebAuthn)
 
