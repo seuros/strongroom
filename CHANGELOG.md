@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.22.0](https://github.com/seuros/strongroom/compare/v0.21.0...v0.22.0) (2026-12-26)
+
+
+### Features
+
+* **auth:** manage OIDC and GitHub/Discord sign-in with app-owned callbacks ([dbe636b](https://github.com/seuros/strongroom/commit/dbe636bf248c48d62c624bc4a4ac9df8e5ffccfd))
+* **auth:** merge managed federated login and drop migration filename check ([a121f16](https://github.com/seuros/strongroom/commit/a121f1651773d462f41d929430693c3b6df5e000))
+
 ## [0.21.0](https://github.com/seuros/strongroom/compare/v0.20.0...v0.21.0) (2026-12-22)
 
 
