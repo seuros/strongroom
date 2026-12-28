@@ -260,19 +260,23 @@ impl OAuthConfig {
     /// the well-known prefix, then the resource's own path.
     #[must_use]
     pub fn protected_resource_metadata_path(resource: &str) -> String {
-        let url = url::Url::parse(resource);
-        let path = url.as_ref().map_or("", url::Url::path);
-        let path = if path == "/" { "" } else { path };
-        format!("{PROTECTED_RESOURCE_METADATA_PATH}{path}")
+        Self::metadata_location(resource, false)
     }
 
     /// The absolute URL of a resource's metadata document, for the
     /// `resource_metadata` parameter of a challenge.
     #[must_use]
     pub fn resource_metadata_url(resource: &str) -> String {
-        let origin = url::Url::parse(resource)
-            .map_or_else(|_| String::new(), |url| url.origin().ascii_serialization());
-        format!("{origin}{}", Self::protected_resource_metadata_path(resource))
+        Self::metadata_location(resource, true)
+    }
+
+    fn metadata_location(resource: &str, absolute: bool) -> String {
+        let Ok(url) = url::Url::parse(resource) else {
+            return PROTECTED_RESOURCE_METADATA_PATH.to_owned();
+        };
+        let origin = if absolute { url.origin().ascii_serialization() } else { String::new() };
+        let path = if url.path() == "/" { "" } else { url.path() };
+        [origin.as_str(), PROTECTED_RESOURCE_METADATA_PATH, path].concat()
     }
 }
 

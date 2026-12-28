@@ -89,6 +89,19 @@ fn configuration_is_canonical_and_documents_follow_it() {
 }
 
 #[test]
+fn metadata_location_keeps_the_origin_and_encoded_path_only() {
+    assert_eq!(
+        OAuthConfig::resource_metadata_url("https://example.org:8080/a%20b?q=1#fragment"),
+        "https://example.org:8080/.well-known/oauth-protected-resource/a%20b"
+    );
+    assert_eq!(
+        OAuthConfig::resource_metadata_url("https://example.org/"),
+        "https://example.org/.well-known/oauth-protected-resource"
+    );
+    assert_eq!(OAuthConfig::resource_metadata_url("invalid"), PROTECTED_RESOURCE_METADATA_PATH);
+}
+
+#[test]
 fn registration_requires_explicit_none_and_valid_redirects() {
     let ok = registration::validate(
         json!({"token_endpoint_auth_method": "none", "redirect_uris": [REDIRECT],

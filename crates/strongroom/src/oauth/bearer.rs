@@ -50,8 +50,10 @@ pub fn unauthorized(resource: &str, invalid_token: bool) -> HttpAnswer {
 pub fn unauthorized_scoped(resource: &str, invalid_token: bool, scope: Option<&str>) -> HttpAnswer {
     let metadata = OAuthConfig::resource_metadata_url(resource);
     let error = if invalid_token { r#"error="invalid_token", "# } else { "" };
-    let scope = scope.map_or_else(String::new, |scope| format!(r#"scope="{scope}", "#));
-    let challenge = format!(r#"Bearer {error}{scope}resource_metadata="{metadata}""#);
+    let challenge = scope.map_or_else(
+        || format!(r#"Bearer {error}resource_metadata="{metadata}""#),
+        |scope| format!(r#"Bearer {error}scope="{scope}", resource_metadata="{metadata}""#),
+    );
     let error = if invalid_token { "invalid_token" } else { "unauthorized" };
     let mut answer = HttpAnswer::json(401, &serde_json::json!({ "error": error }));
     answer.headers.push(("www-authenticate", challenge));
