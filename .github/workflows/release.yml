@@ -52,7 +52,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ fromJSON(needs.release-please.outputs.pr).headBranchName }}
-      - uses: dtolnay/rust-toolchain@1.99
+      - uses: dtolnay/rust-toolchain@1.100.1
       - run: cargo update --workspace
       - name: Commit the lock to the release PR
         run: |
@@ -205,7 +205,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "4.0"
-      - uses: dtolnay/rust-toolchain@1.99
+      - uses: dtolnay/rust-toolchain@1.100.1
       - run: gem install rake --no-document && cd gems/strongroomd && rake "gem:native[${{ matrix.platform }}]"
       - name: Installs without Rust and runs both binaries
         run: |

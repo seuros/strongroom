@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "Strongroom client SDK: the delegated-grant rules, a typed service-API client, a framework-neutral OAuth 2.1 adapter, offline audience-token verification and rama helpers"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords = ["authentication", "oauth", "pkce", "mcp", "session"]
 categories = ["authentication", "web-programming::http-client"]

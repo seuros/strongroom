@@ -94,7 +94,7 @@ three are the daemon's own.
 
 - From a GitHub release: each `v<version>` release attaches the platform gems,
   which carry `strongroomd` and `strongroom-admin` (with `SHA256SUMS`).
-- From source: `cargo build --release --locked -p strongroomd` (Rust 1.99+).
+- From source: `cargo build --release --locked -p strongroomd` (Rust 1.100.1+).
 - With Ruby: `gem "strongroomd"`. Platform gems for `x86_64-linux-gnu`,
   `aarch64-linux-gnu` and `arm64-darwin` bundle both binaries; `bundle exec strongroomd` and
   `bundle exec strongroom-admin` run them after checking their SHA-256 digests

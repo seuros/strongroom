@@ -23,7 +23,7 @@ else
   upkg install build-essential curl
 fi
 
-curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99
+curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
 . "$HOME/.cargo/env"
 
 gem install rake --no-document

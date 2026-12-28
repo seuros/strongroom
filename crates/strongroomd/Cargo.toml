@@ -8,7 +8,6 @@ rust-version.workspace = true
 description = "Strongroom daemons: the public authentication API server (strongroomd) and the local operator CLI (strongroom-admin)"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords = ["authentication", "daemon", "postgres", "session", "login"]
 categories = ["authentication", "command-line-utilities", "web-programming::http-server"]

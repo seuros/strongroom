@@ -260,8 +260,9 @@ impl OAuthConfig {
     /// the well-known prefix, then the resource's own path.
     #[must_use]
     pub fn protected_resource_metadata_path(resource: &str) -> String {
-        let path = url::Url::parse(resource).map(|url| url.path().to_owned()).unwrap_or_default();
-        let path = if path == "/" { "" } else { path.as_str() };
+        let url = url::Url::parse(resource);
+        let path = url.as_ref().map_or("", url::Url::path);
+        let path = if path == "/" { "" } else { path };
         format!("{PROTECTED_RESOURCE_METADATA_PATH}{path}")
     }
 
@@ -270,8 +271,7 @@ impl OAuthConfig {
     #[must_use]
     pub fn resource_metadata_url(resource: &str) -> String {
         let origin = url::Url::parse(resource)
-            .map(|url| url.origin().ascii_serialization())
-            .unwrap_or_default();
+            .map_or_else(|_| String::new(), |url| url.origin().ascii_serialization());
         format!("{origin}{}", Self::protected_resource_metadata_path(resource))
     }
 }

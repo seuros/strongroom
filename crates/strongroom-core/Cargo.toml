@@ -8,7 +8,6 @@ rust-version.workspace = true
 description = "Postgres-first authentication kernel: password verification, registration, email verification and password recovery links, password change, opaque sessions, account state, an event feed and schema migrations"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords = ["authentication", "postgres", "session", "password", "argon2"]
 categories = ["authentication", "database"]

@@ -1,5 +1,5 @@
 [tools]
-rust = { version = "1.99", components = "clippy,rustfmt" }
+rust = { version = "1.100.1", components = "clippy,rustfmt" }
 ruby = "4.0"
 
 [tasks."gem:linux"]
