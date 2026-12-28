@@ -25,9 +25,10 @@ const DEFAULT_FRESH: Duration = Duration::from_mins(5);
 /// every authorization a fetch.
 const MIN_FRESH: Duration = Duration::from_mins(1);
 const MAX_FRESH: Duration = Duration::from_hours(24);
-/// Identifiers remembered at once. Past it everything is forgotten: the next
-/// sight of each is one more fetch, under the admission budget.
+/// Identifiers remembered at once.
 const CAPACITY: usize = 4096;
+/// Make room for several admissions without discarding the whole cache.
+const EVICTION_BATCH: usize = CAPACITY / 16;
 
 /// Why a document did not describe a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,9 @@ impl std::fmt::Debug for Documents {
         f.debug_struct("Documents").finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 impl Documents {
     pub(super) fn new(fetcher: Fetcher) -> Self {
@@ -78,13 +82,19 @@ impl Documents {
     pub(super) fn remember(&self, client_id: &str, client: Uuid, fresh: Duration) {
         let now = Instant::now();
         let mut known = self.fresh.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = (client, now + fresh);
+        if let Some(current) = known.get_mut(client_id) {
+            *current = entry;
+            return;
+        }
         if known.len() >= CAPACITY {
             known.retain(|_, (_, until)| *until > now);
         }
         if known.len() >= CAPACITY {
-            known.clear();
+            // Arbitrary victims keep lookups free of recency bookkeeping.
+            known.extract_if(|_, _| true).take(EVICTION_BATCH).for_each(drop);
         }
-        known.insert(client_id.to_owned(), (client, now + fresh));
+        known.insert(client_id.to_owned(), entry);
     }
 
     /// Forgets `client_id`: its client is gone, so the next sight refetches.
