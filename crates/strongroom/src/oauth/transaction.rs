@@ -146,11 +146,14 @@ impl Default for MemoryTransactionStore {
 
 impl MemoryTransactionStore {
     fn keep(&self, transaction: AuthorizationTransaction) -> Result<(), StoreError> {
-        let now = SystemTime::now();
         let mut pending = self.pending();
-        pending.retain(|_, waiting| waiting.expires_at > now);
+        // Consumption checks expiry independently. Sweep only when we need space.
         if pending.len() >= self.capacity {
-            return Err(StoreError);
+            let now = SystemTime::now();
+            pending.retain(|_, waiting| waiting.expires_at > now);
+            if pending.len() >= self.capacity {
+                return Err(StoreError);
+            }
         }
         pending.insert(transaction.id.clone(), transaction);
         drop(pending);

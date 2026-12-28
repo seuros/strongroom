@@ -550,6 +550,16 @@ fn validated() -> ValidatedAuthorization {
     }
 }
 
+#[tokio::test]
+async fn full_store_reclaims_expired_transactions() {
+    let store = MemoryTransactionStore::new(1);
+    let expired = AuthorizationTransaction::new(validated(), "b", Duration::ZERO).expect("tx");
+    store.put(expired).await.expect("first");
+    let live =
+        AuthorizationTransaction::new(validated(), "b", transaction::DEFAULT_TTL).expect("tx");
+    store.put(live).await.expect("expired slot reclaimed");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn of_concurrent_consumers_exactly_one_wins_and_only_its_own_browser() {
     let store = Arc::new(MemoryTransactionStore::default());
