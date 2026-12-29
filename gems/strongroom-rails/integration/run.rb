@@ -213,7 +213,7 @@ class RealBackendValidation
            "STRONGROOM_TEST_GEM_VERSION" => package.spec.version.to_s,
            "GEM_HOME" => home, "GEM_PATH" => [home, *available_paths].uniq.join(File::PATH_SEPARATOR),
            "BUNDLE_GEMFILE" => gemfile}
-    runner = Gem.bin_path("padded_cell", "padded_cell", "~> 0.2.0")
+    runner = Gem.bin_path("padded_cell", "padded_cell")
     tests = [File.join(__dir__, "package_test.rb")]
     tests.concat(@package_only ? Dir[File.join(ROOT, "test/*_test.rb")].sort :
       [File.join(__dir__, "real_backend_test.rb")])

@@ -1144,7 +1144,7 @@ The two gems are versioned separately.
 
 ## Local checks (no installs, network or database required)
 
-Tests use `padded_cell` 0.2 with Minitest 6. With compatible gems already installed:
+Tests use `padded_cell` 0.6 with Minitest 6.1 or newer. With compatible gems already installed:
 
 ```sh
 rake test

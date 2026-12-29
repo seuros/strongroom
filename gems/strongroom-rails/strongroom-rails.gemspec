@@ -33,7 +33,7 @@ Gem::Specification.new do |spec|
   spec.add_dependency "json", ">= 2.7"
   spec.add_dependency "net-http", ">= 0.4"
   spec.add_development_dependency "minitest", "~> 6.0"
-  spec.add_development_dependency "padded_cell", "~> 0.2.0"
+  spec.add_development_dependency "padded_cell", "~> 0.6.0"
   spec.add_development_dependency "pg", "~> 1.6"
   spec.add_development_dependency "rack-test", "~> 2.1"
   spec.add_development_dependency "rake", "~> 13.0"
