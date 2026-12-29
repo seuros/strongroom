@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.23.0](https://github.com/seuros/strongroom/compare/v0.22.0...v0.23.0) (2026-12-29)
+
+
+### Features
+
+* **cli:** add file and URL completion hints to command specs ([4c96bec](https://github.com/seuros/strongroom/commit/4c96becb16e9bb5198df2223869d707636bc4a9a))
+
+
+### Bug Fixes
+
+* **deps:** upgrade workspace crates and handle fallible Jiff timestamps ([9f40eb3](https://github.com/seuros/strongroom/commit/9f40eb3e3772b9a3a726be90145f2e1ef995c828))
+
+
+### Performance Improvements
+
+* **http:** refresh client documents in place and evict in batches ([eecfb95](https://github.com/seuros/strongroom/commit/eecfb9587b9dc6b3cfc51d5175ef8b9650b77435))
+* **oauth:** parse resource URLs once and format scopes inline ([1e2c772](https://github.com/seuros/strongroom/commit/1e2c772abadfa06acceecf76b13aac62264d5fa0))
+* **oauth:** sweep expired transactions only at capacity ([bf58ef8](https://github.com/seuros/strongroom/commit/bf58ef81c29131cb09310f728b659b2ab3e232dc))
+
 ## [0.22.0](https://github.com/seuros/strongroom/compare/v0.21.0...v0.22.0) (2026-12-26)
 
 
