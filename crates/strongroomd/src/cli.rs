@@ -15,7 +15,13 @@ use usage_rs::{Args, Cli, Subcommands};
 #[usage(bin = "strongroomd", version, unknown_flags = "error", args_override_self = false)]
 pub struct Public {
     /// Configuration file
-    #[usage(long, env = "STRONGROOM_CONFIG", default = "strongroom.toml", value_name = "PATH")]
+    #[usage(
+        long,
+        env = "STRONGROOM_CONFIG",
+        default = "strongroom.toml",
+        value_name = "PATH",
+        value_hint = usage_rs::ValueHint::FilePath
+    )]
     pub config: PathBuf,
     /// Apply pending schema migrations before serving. Development only: it
     /// needs schema-owner credentials in the internet-facing process; use
@@ -35,7 +41,8 @@ pub struct Admin {
         global,
         env = "STRONGROOM_CONFIG",
         default = "strongroom.toml",
-        value_name = "PATH"
+        value_name = "PATH",
+        value_hint = usage_rs::ValueHint::FilePath
     )]
     pub config: PathBuf,
     #[usage(subcommand)]
@@ -100,7 +107,7 @@ pub struct DelegationClientAdd {
     #[usage(long, value_name = "NAME")]
     pub name: String,
     /// Redirect URI, 1 to 5 of them: https, or http on a loopback host
-    #[usage(long = "redirect-uri", value_name = "URI")]
+    #[usage(long, value_name = "URI", value_hint = usage_rs::ValueHint::Url)]
     pub redirect_uri: Vec<String>,
 }
 
@@ -212,7 +219,7 @@ pub struct FactorsRevoke {
 #[usage(effect = "write", args_override_self = false)]
 pub struct Provision {
     /// Provisioning document (TOML, mode 0600)
-    #[usage(arg, value_name = "DOCUMENT")]
+    #[usage(arg, value_name = "DOCUMENT", value_hint = usage_rs::ValueHint::FilePath)]
     pub document: PathBuf,
     /// Commit the import instead of rolling it back
     #[usage(long)]
@@ -232,7 +239,7 @@ pub struct Provision {
 #[usage(effect = "write", args_override_self = false)]
 pub struct ReplacePassword {
     /// Replacement document (TOML, mode 0600)
-    #[usage(arg, value_name = "DOCUMENT")]
+    #[usage(arg, value_name = "DOCUMENT", value_hint = usage_rs::ValueHint::FilePath)]
     pub document: PathBuf,
     /// Commit the replacement instead of rolling it back
     #[usage(long)]
