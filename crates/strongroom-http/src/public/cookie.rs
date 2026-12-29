@@ -78,7 +78,7 @@ impl SessionCookie {
             "{}={}; Expires={}{MAX_AGE}{max_age}{}",
             self.name,
             wire.as_str(),
-            HttpDate::from(SystemTime::from(expires_at)),
+            HttpDate::from(SystemTime::try_from(expires_at).unwrap_or(SystemTime::UNIX_EPOCH)),
             self.attributes,
         )
         .expect("formatting into a String cannot fail");

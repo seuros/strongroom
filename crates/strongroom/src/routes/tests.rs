@@ -234,7 +234,7 @@ impl Service<Request> for Echo {
     fn serve(&self, req: Request) -> impl Future<Output = Result<Response, Infallible>> + Send {
         let principal = req.extensions().get_ref::<Principal>().cloned();
         let user =
-            principal.map(|Principal(active)| active.user_id().to_string()).unwrap_or_default();
+            principal.map_or_else(String::new, |Principal(active)| active.user_id().to_string());
         std::future::ready(Ok(page(200, &user)))
     }
 }

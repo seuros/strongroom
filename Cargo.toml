@@ -14,24 +14,24 @@ readme = "README.md"
 strongroom = { path = "crates/strongroom", version = "0.22.0", default-features = false } # x-release-please-version
 strongroom-core = { path = "crates/strongroom-core", version = "0.22.0" } # x-release-please-version
 strongroom-http = { path = "crates/strongroom-http", version = "0.22.0" } # x-release-please-version
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "getrandom", "password-hash", "zeroize"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
 bcrypt = "0.19.3"
-breaker-machines = { version = "0.27.2", default-features = false, features = ["async"] }
-fair-machines = "0.7.0"
-getrandom = "0.4.3"
-jiff = { version = "0.2.39", features = ["serde"] }
-jiff-sqlx = { version = "0.2.1", features = ["postgres"] }
+breaker-machines = { version = "0.27.3", default-features = false, features = ["async"] }
+fair-machines = "0.7.1"
+getrandom = "0.4.4"
+jiff = { version = "1.1.1", features = ["serde"] }
+jiff-sqlx = { version = "1.0.0", features = ["postgres"] }
 probabilistic-machines = "0.6.0"
 rama = { version = "0.5.0", features = ["http"] }
 ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 rama-http-backend = "0.5.0"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.11.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
 hmac = "0.13.0"
-sqlx = { version = "0.9.0", default-features = false, features = [
+sqlx = { version = "0.9.1", default-features = false, features = [
     "derive",
     "postgres",
     "runtime-tokio",
@@ -44,20 +44,20 @@ sqlx = { version = "0.9.0", default-features = false, features = [
 state-machines = "0.36.2"
 subtle = "2.6.1"
 tempfile = "3.27.0"
-thiserror = "2.0.21"
+thiserror = "2.0.27"
 throttle-machines = { version = "0.6.1", features = ["std"] }
-tokio = "1.54.1"
-webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation", "conditional-ui"] }
-webauthn-authenticator-rs = { version = "0.6.2", default-features = false, features = ["softpasskey", "softtoken"] }
+tokio = "1.55.1"
+webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation", "conditional-ui"] }
+webauthn-authenticator-rs = { version = "0.6.3", default-features = false, features = ["softpasskey", "softtoken"] }
 # Test-only RSA key generation (ring verifies RS256 but cannot generate RSA keys).
 rsa = "0.10.0"
-toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-usage-rs = "7.1.5"
-uuid = "1.29.0"
-url = "2.5.8"
-zeroize = "1.9.1"
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+usage-rs = "7.8.0"
+uuid = "1.30.0"
+url = "2.5.9"
+zeroize = "1.9.2"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

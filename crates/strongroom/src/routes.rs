@@ -177,7 +177,7 @@ fn raw_header_values<'a>(req: &'a Request, name: &str) -> Vec<&'a [u8]> {
 }
 
 fn query(req: &Request) -> String {
-    req.uri().query().map(|query| query.as_encoded_str().into_owned()).unwrap_or_default()
+    req.uri().query().map_or_else(String::new, |query| query.as_encoded_str().into_owned())
 }
 
 impl<A, S, T> Service<Request> for Endpoint<A, S, T>
