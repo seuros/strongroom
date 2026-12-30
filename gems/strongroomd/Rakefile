@@ -1,12 +1,12 @@
 # frozen_string_literal: true
 
-require "rake/testtask"
+require "shellwords"
 
 $LOAD_PATH.unshift(File.expand_path("lib", __dir__))
 
-Rake::TestTask.new do |task|
-  task.libs << "test"
-  task.test_files = FileList["test/*_test.rb"]
+desc "Run the launcher tests"
+task :test do
+  sh "padded_cell", *ENV.fetch("TEST", "").split(","), *Shellwords.split(ENV.fetch("TESTOPTS", ""))
 end
 
 task default: :test

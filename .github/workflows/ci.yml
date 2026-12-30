@@ -137,6 +137,12 @@ jobs:
   # The launcher gem: platform mapping, manifest guard and the shared release tooling.
   strongroomd:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ['4.0', '4.1']
+    env:
+      MISE_RUBY_VERSION: ${{ matrix.ruby }}
     defaults:
       run:
         working-directory: gems/strongroomd
