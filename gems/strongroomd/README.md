@@ -6,8 +6,8 @@ its `strongroom-admin` operator CLI. For the Rails adapter, see
 [`strongroom-rails`](https://rubygems.org/gems/strongroom-rails); it carries no
 binary and does not depend on this gem.
 
-> **Status: pre-production.** Strongroom has not been audited and is not approved
-> for production traffic or real credential imports.
+> **Status: 0.x.** The API may change between 0.x releases. Strongroom has not
+> had an independent security audit.
 
 ```ruby
 gem "strongroomd"

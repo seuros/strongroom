@@ -8,8 +8,8 @@ passkeys are the kernel's, relayed by explicit helpers. Mail and automatic
 routes are deliberately absent, and the only JWTs are the kernel's own
 audience tokens.
 
-> **Status: pre-production.** Strongroom has not been audited and is not approved
-> for production traffic or real credential imports.
+> **Status: 0.x.** The API may change between 0.x releases. Strongroom has not
+> had an independent security audit.
 
 Requires Ruby **4.0+** and Rails **8.1+** (currently Rails 8.x).
 

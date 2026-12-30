@@ -44,8 +44,15 @@ In scope:
   org, in every app, and refuses an unverified identity), account suspension,
   reinstatement and session revocation (which leave no live session of the
   user in the org behind), the unverified-login grace policy, the daemon's
-  retention sweeps and their lock, the service listener and its keys, and the
-  event feed;
+  retention sweeps and their lock, the service listener and its keys, the
+  event feed, second factors (TOTP, recovery codes, login challenges and their
+  lockout), passkeys, federated login (ID-token verification, managed
+  authorization-code login, the GitHub and Discord profiles, linking and
+  unlinking), operator factor recovery, audience tokens and their key set, and
+  delegated grants (clients and their metadata documents, codes, access and
+  refresh tokens, personal access tokens);
+- the `strongroom` SDK's OAuth 2.1 adapter, service and public API clients, and
+  offline audience-token verification;
 - the `strongroom-rails` gem: its HTTP client (including the service API and
   its key), cookie handling, Rails helpers, resolver and Warden strategy;
 - the `strongroomd` gem: its platform gems and the launcher's manifest and
@@ -61,8 +68,9 @@ Out of scope:
 - mail delivery of verification and recovery links and the pages that confirm
   and complete them, which the application provides, including how the
   application answers its own users when asked for a recovery link;
-- features the README lists as not implemented (MFA, OAuth2/OIDC, a remote
-  admin API, distributed rate limits). Their absence is not a vulnerability,
+- features the README lists as not implemented (sending mail, importing MFA
+  enrollments, an OAuth2 or OpenID Connect server, a remote admin API,
+  distributed rate limits). Their absence is not a vulnerability,
   but a flaw in how the existing code behaves without them is;
 - vulnerabilities in dependencies that Strongroom does not make exploitable; report
   those upstream.

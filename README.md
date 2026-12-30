@@ -7,10 +7,10 @@ opaque session token; it never sees or stores password hashes, and it never
 holds session state. Strongroom verifies passwords, stores only digests of session
 tokens, and answers whether a token is a live session for a given org and app.
 
-> **Status: pre-production.** Strongroom has not been audited and is not approved
-> for production traffic or real credential imports. Defaults and limits are
-> provisional. The API, configuration and schema may change between 0.x
-> releases.
+> **Status: 0.x.** The API, configuration and schema may change between 0.x
+> releases; breaking changes are marked in the
+> [changelog](https://github.com/seuros/strongroom/blob/master/CHANGELOG.md).
+> Strongroom has not had an independent security audit.
 
 ## What it is, and what it is not
 
@@ -18,6 +18,9 @@ It is:
 
 - `strongroomd`, a daemon serving password login, session rotation, logout,
   session lookup and self-service password change over HTTP, plus
+  [TOTP second factors with recovery codes](#multi-factor-authentication),
+  [passkeys](#passkeys-webauthn), [federated login](#federated-login-oidc)
+  through OIDC issuers, GitHub and Discord,
   self-service registration, email verification links, password recovery links,
   account suspension and session revocation, imports of pre-hashed accounts
   and an account event feed for the application's server, short-lived
@@ -134,7 +137,7 @@ on your PATH. The steps below use a throwaway password.
 
    ```sh
    strongroom-admin migrate
-   # applied: schema created at version 11
+   # applied: schema created at version 30
    ```
 
 3. Create an org and an app. There is no API for this yet; use SQL:
@@ -193,7 +196,7 @@ on your PATH. The steps below use a throwaway password.
 
    curl -s http://127.0.0.1:8080/me -H 'Authorization: Bearer sr1_...'
    curl -s http://127.0.0.1:8081/admin/ready
-   # {"schema_version":13,"status":"ready"}
+   # {"schema_version":30,"status":"ready"}
    ```
 
 7. Sweep retired sessions and old audit events periodically (cron, systemd
@@ -591,6 +594,8 @@ routes.
 | `recovery_ttl_minutes` | `30` | Lifetime of a recovery link, 5 to 1440 |
 | `unverified_grace_hours` | `0` | How long after its creation an unverified identity may log in, 0 to 8760 |
 | `notify_events` | `false` | `NOTIFY strongroom_events` for the namespace's feed events; see [the event feed](#get-accountsnameserviceeventsaftercursorlimit1500) |
+| `oidc_providers` | `[]` | Names of the `[[oidc.providers]]` the namespace trusts; see [Federated login](#federated-login-oidc) |
+| `webauthn` | none | A `[accounts.<name>.webauthn]` table: [passkeys](#passkeys-webauthn) |
 | `delegation` | none | A `[accounts.<name>.delegation]` table: [delegated grants](#delegated-grants); needs `service_key_env` and a loopback `service_listen` |
 
 Names match `[a-z][a-z0-9_]*`, at most 32 bytes. Orgs, apps, tables and service
@@ -623,6 +628,13 @@ ttl_seconds = 600
 Audience names match `[a-z][a-z0-9._-]*`, at most 64 bytes, at most 16 of
 them. Generate a key with `openssl genpkey -algorithm ed25519`.
 
+### Second factors and federated login
+
+The top-level `mfa_key_file` enables TOTP; see
+[Multi-factor authentication](#multi-factor-authentication). Each
+`[[oidc.providers]]` entry declares a provider that namespaces opt into with
+`oidc_providers`; see [Federated login](#federated-login-oidc).
+
 ### Environment
 
 | Variable | Used by | Meaning |
@@ -651,6 +663,12 @@ them. Generate a key with `openssl genpkey -algorithm ed25519`.
 | `POST` | `/accounts/<name>/verify` | Confirms a verification link (registering namespaces only); see [Registration](#registration) |
 | `POST` | `/accounts/<name>/recovery` | Completes a password recovery (namespaces with a service key); see [Password recovery](#password-recovery) |
 | `POST` | `/accounts/<name>/token` | Mints an audience token from the current session (namespaces an audience names); see [Audience tokens](#audience-tokens) |
+| `POST` | `/auth/mfa` | Answers a login's MFA challenge with a TOTP or recovery code (with `mfa_key_file` or passkeys); see [Multi-factor authentication](#multi-factor-authentication) |
+| `POST` | `/accounts/<name>/auth/mfa/begin`, `.../confirm`, `.../remove` | Enrolls or removes TOTP (with `mfa_key_file`) |
+| `POST` | `/accounts/<name>/auth/oidc` | Logs in with an ID token the application obtained (namespaces with `oidc_providers`); see [Federated login](#federated-login-oidc) |
+| `POST` | `/accounts/<name>/auth/oidc/<provider>/begin`, `.../complete` | Managed login, for providers with an `authorization_code` table; see [Managed login API](#managed-login-api) |
+| `POST` | `/accounts/<name>/oidc/link`, `/accounts/<name>/oidc/unlink` | Links or unlinks a provider identity (namespaces with `oidc_providers`) |
+| `POST` | `/accounts/<name>/auth/passkey/...`, `/accounts/<name>/auth/mfa/passkey/...` | Passkey login, second factor and management (namespaces with a `webauthn` table); see [Passkeys](#passkeys-webauthn) |
 | `GET` | `/.well-known/jwks.json` | The key set that verifies audience tokens (when `[tokens]` is configured) |
 
 Each session route also answers `OPTIONS` preflights for allowed origins. With named
@@ -730,7 +748,7 @@ passwords, keys or tokens.
 | --- | --- | --- |
 | `GET` | `/admin/live` | `200` while the process serves |
 | `GET` | `/admin/ready`, `/admin/health` | `200` when the database answers at the expected schema version, else `503` |
-| `GET` | `/admin/metrics` | Prometheus text: `strongroom_login_total{outcome}`, `strongroom_registration_total{outcome}`, `strongroom_verification_issue_total{outcome}`, `strongroom_registration_cancel_total{outcome}`, `strongroom_verify_total{outcome}`, `strongroom_recovery_issue_total{outcome}`, `strongroom_recovery_total{outcome}`, `strongroom_password_change_total{outcome}`, `strongroom_account_control_total{outcome}`, `strongroom_import_total{outcome}`, `strongroom_delegation_total{outcome}`, `strongroom_session_busy_total`, `strongroom_rotations_rate_limited_total`, `strongroom_rotations_throttled_total`, `strongroom_connections_refused_total`, `strongroom_request_timeouts_total`, `strongroom_db_breaker_refusals_total`, `strongroom_db_breaker_open` |
+| `GET` | `/admin/metrics` | Prometheus text: `strongroom_login_total{outcome}`, `strongroom_registration_total{outcome}`, `strongroom_verification_issue_total{outcome}`, `strongroom_registration_cancel_total{outcome}`, `strongroom_verify_total{outcome}`, `strongroom_recovery_issue_total{outcome}`, `strongroom_recovery_total{outcome}`, `strongroom_password_change_total{outcome}`, `strongroom_account_control_total{outcome}`, `strongroom_import_total{outcome}`, `strongroom_delegation_total{outcome}`, `strongroom_audience_tokens_issued_total`, `strongroom_session_busy_total`, `strongroom_rotations_rate_limited_total`, `strongroom_rotations_throttled_total`, `strongroom_connections_refused_total`, `strongroom_request_timeouts_total`, `strongroom_db_breaker_refusals_total`, `strongroom_db_breaker_open` |
 
 ## Registration
 
