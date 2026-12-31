@@ -6,6 +6,7 @@
 *.gem
 /pkg/
 /gems/strongroom-rails/tmp/
+/gems/strongroomd/tmp/
 /gems/strongroom-rails/pkg/
 /gems/strongroom-rails/.bundle/
 /gems/strongroom-rails/Gemfile.lock
