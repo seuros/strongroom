@@ -1,11 +1,33 @@
 # Strongroom
 
-A Postgres-first authentication kernel: a security coprocessor for your
-application. Like a T2 or SMC chip beside the main CPU, it holds the secrets and
-answers narrow questions. Your application forwards a login and gets back an
-opaque session token; it never sees or stores password hashes, and it never
-holds session state. Strongroom verifies passwords, stores only digests of session
-tokens, and answers whether a token is a live session for a given org and app.
+One authentication server for all your apps, backed by PostgreSQL.
+
+You do not need a Strongroom per app. Run one, point many apps at it, and each
+gets its own users, sessions, cookie and login settings. It is a single small
+daemon plus a PostgreSQL database: a $5/month server can handle auth for
+all your small apps.
+
+```mermaid
+flowchart LR
+    shop[Shop] --> sr
+    blog[Blog] --> sr
+    admin[Admin panel] --> sr
+    weekend[Weekend project] --> sr
+    sr[Strongroom<br/>one $5 server] --> pg[(PostgreSQL<br/>password hashes, sessions)]
+```
+
+Vibe-coding 10 apps over the weekend? Go ahead. None of them stores a password
+hash, so when one leaks its database on Monday, your users' credentials are not
+in it.
+
+Your app forwards a login and gets back an opaque session token. It never sees
+or stores password hashes and never holds session state: Strongroom verifies
+passwords, stores only digests of session tokens, and answers whether a token
+is a live session for a given app.
+
+One daemon serves up to 16 [named namespaces](#accountsname), normally one per
+app. Namespaces do not share users: an account in `shop` is not an account in
+`blog`.
 
 > **Status: 0.x.** The API, configuration and schema may change between 0.x
 > releases; breaking changes are marked in the

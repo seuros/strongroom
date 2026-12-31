@@ -10,8 +10,8 @@ Gem::Specification.new do |spec|
   spec.authors = ["Seuros"]
   spec.email = ["terminale@gmail.com"]
   spec.summary = "The strongroomd authentication daemon and strongroom-admin CLI, prebuilt"
-  spec.description = "Prebuilt binaries of strongroomd, a Postgres-first authentication kernel that acts as the " \
-    "application's security coprocessor, and its strongroom-admin CLI. Each platform gem bundles both " \
+  spec.description = "Prebuilt binaries of strongroomd, one authentication server for all your apps, backed by " \
+    "PostgreSQL, and its strongroom-admin CLI. Each platform gem bundles both " \
     "executables with a SHA-256 manifest the launchers check before running them; the platformless gem runs " \
     "only an explicitly configured binary of the same version. Pair it with strongroom-rails."
   spec.homepage = repository

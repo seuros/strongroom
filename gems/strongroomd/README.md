@@ -1,8 +1,7 @@
 # strongroomd — prebuilt daemon binaries
 
-Prebuilt [`strongroomd`](https://github.com/seuros/strongroom), a Postgres-first
-authentication kernel that acts as your application's security coprocessor, and
-its `strongroom-admin` operator CLI. For the Rails adapter, see
+Prebuilt [`strongroomd`](https://github.com/seuros/strongroom), one
+authentication server for all your apps, backed by PostgreSQL, and its `strongroom-admin` operator CLI. For the Rails adapter, see
 [`strongroom-rails`](https://rubygems.org/gems/strongroom-rails); it carries no
 binary and does not depend on this gem.
 
