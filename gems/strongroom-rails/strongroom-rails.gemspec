@@ -7,11 +7,11 @@ repository = "https://github.com/seuros/strongroom"
 Gem::Specification.new do |spec|
   spec.name = "strongroom-rails"
   spec.version = Strongroom::Rails::VERSION
-  spec.authors = ["Seuros"]
+  spec.authors = ["Abdelkader Boudih"]
   spec.email = ["terminale@gmail.com"]
   spec.summary = "Explicit Rails login/session adapter for the Strongroom kernel"
-  spec.description = "Rails adapter for strongroomd, one authentication server for all your apps, backed by " \
-    "PostgreSQL: Rails never stores password hashes or session state. Ships a strict " \
+  spec.description = "Rails adapter for strongroomd, a security coprocessor for your apps: one authentication " \
+    "server for all of them, backed by PostgreSQL. Rails never stores password hashes or session state. Ships a strict " \
     "HTTP client, encrypted-cookie login, rotation and logout helpers for ActionController::Base and " \
     "ActionController::API, a request-level resolver and an optional Warden strategy. The daemon ships " \
     "separately, as the strongroomd gem or crate; this gem only speaks to it over HTTP."

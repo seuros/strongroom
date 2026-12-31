@@ -1,6 +1,7 @@
 # Strongroom
 
-One authentication server for all your apps, backed by PostgreSQL.
+A security coprocessor for your apps: one authentication server for all of
+them, backed by PostgreSQL.
 
 You do not need a Strongroom per app. Run one, point many apps at it, and each
 gets its own users, sessions, cookie and login settings. It is a single small

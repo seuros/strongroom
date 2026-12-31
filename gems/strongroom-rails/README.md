@@ -1,8 +1,8 @@
 # strongroom-rails — login and registration adapter
 
-Rails adapter for [Strongroom](https://github.com/seuros/strongroom), one
-authentication server for all your apps, backed by PostgreSQL ("the kernel"
-below). Rails never stores password hashes or session state. Registration and recovery links go through the
+Rails adapter for [Strongroom](https://github.com/seuros/strongroom), a
+security coprocessor for your apps: one authentication server for all of them,
+backed by PostgreSQL ("the kernel" below). Rails never stores password hashes or session state. Registration and recovery links go through the
 kernel's service API from your server; second factors, federated login and
 passkeys are the kernel's, relayed by explicit helpers. Mail and automatic
 routes are deliberately absent, and the only JWTs are the kernel's own

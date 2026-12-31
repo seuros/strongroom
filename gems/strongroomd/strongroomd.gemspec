@@ -7,11 +7,11 @@ repository = "https://github.com/seuros/strongroom"
 Gem::Specification.new do |spec|
   spec.name = "strongroomd"
   spec.version = Strongroomd::VERSION
-  spec.authors = ["Seuros"]
+  spec.authors = ["Abdelkader Boudih"]
   spec.email = ["terminale@gmail.com"]
   spec.summary = "The strongroomd authentication daemon and strongroom-admin CLI, prebuilt"
-  spec.description = "Prebuilt binaries of strongroomd, one authentication server for all your apps, backed by " \
-    "PostgreSQL, and its strongroom-admin CLI. Each platform gem bundles both " \
+  spec.description = "Prebuilt binaries of strongroomd, a security coprocessor for your apps (one authentication " \
+    "server for all of them, backed by PostgreSQL), and its strongroom-admin CLI. Each platform gem bundles both " \
     "executables with a SHA-256 manifest the launchers check before running them; the platformless gem runs " \
     "only an explicitly configured binary of the same version. Pair it with strongroom-rails."
   spec.homepage = repository
