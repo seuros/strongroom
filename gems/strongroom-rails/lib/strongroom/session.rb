@@ -49,9 +49,11 @@ module Strongroom
   # device, since a hardware key roams between them. `second_factor_only`
   # keys answer the second factor and step-up but never sign in alone.
   # `backup_eligible` says the authenticator may sync the credential,
-  # `backed_up` that it is synced now.
+  # `backed_up` that it is synced now. `aaguid` is the authenticator model
+  # its attestation proved, in a namespace that asks for one, and `model`
+  # that model's configured name; both are nil otherwise.
   Passkey = Data.define(:credential_id, :label, :created_at, :last_used_at, :second_factor_only, :backup_eligible,
-    :backed_up)
+    :backed_up, :aaguid, :model)
 
   # What revoking a device ended. `revoked` is false for a device that is not
   # the member's or was revoked already.

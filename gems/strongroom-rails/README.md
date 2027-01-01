@@ -415,7 +415,8 @@ On the client of any keyed namespace:
   (`state`, `changed`: false for a repeat, `revoked_sessions`).
 - `passkeys(user_id:)` lists the member's active passkeys and security keys
   (`Strongroom::Passkey`: `credential_id`, `label`, `created_at`,
-  `last_used_at`, `second_factor_only`, `backup_eligible`, `backed_up`).
+  `last_used_at`, `second_factor_only`, `backup_eligible`, `backed_up`, and
+  `aaguid` with `model` for a key whose model was attested).
 - `devices(user_id:)` lists the member's active devices (`Strongroom::Device`:
   `device_id`, `external_id`, `label`, `kind`, `last_seen_at`, live `sessions`
   and `grants`), `rename_device(user_id:, device_id:, label:)` relabels one and

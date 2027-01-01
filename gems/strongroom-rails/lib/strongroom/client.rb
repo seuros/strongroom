@@ -585,7 +585,8 @@ module Strongroom
               "grants" => :count}.freeze
     PASSKEY = {"credential_id" => :uuid, "label" => :string, "created_at" => :timestamp,
                "last_used_at" => :timestamp_or_nil, "second_factor_only" => :boolean,
-               "backup_eligible" => :boolean, "backed_up" => :boolean}.freeze
+               "backup_eligible" => :boolean, "backed_up" => :boolean, "aaguid" => :uuid_or_nil,
+               "model" => :string_or_nil}.freeze
     private_constant :DEVICE, :PASSKEY
 
     # The active devices of `user_id` in the namespace, most recently seen
@@ -940,7 +941,7 @@ module Strongroom
 
     def kind?(value, kind)
       case kind
-      when :timestamp_or_nil then value.nil? || value.is_a?(String)
+      when :timestamp_or_nil, :string_or_nil then value.nil? || value.is_a?(String)
       when :uuid then canonical_uuid?(value)
       when :boolean then value == true || value == false
       when :uuid_or_nil then value.nil? || canonical_uuid?(value)

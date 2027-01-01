@@ -285,15 +285,19 @@ class ServiceClientTest < Minitest::Test
 
   def test_passkeys_are_listed_with_what_each_key_can_do
     key = {"credential_id" => DEVICE, "label" => "YubiKey", "created_at" => "2026-12-01T00:00:00Z",
-           "last_used_at" => nil, "second_factor_only" => true, "backup_eligible" => false, "backed_up" => false}
-    used = key.merge("last_used_at" => "2026-12-02T00:00:00Z", "second_factor_only" => false)
+           "last_used_at" => nil, "second_factor_only" => true, "backup_eligible" => false, "backed_up" => false,
+           "aaguid" => nil, "model" => nil}
+    used = key.merge("last_used_at" => "2026-12-02T00:00:00Z", "second_factor_only" => false, "aaguid" => USER,
+      "model" => "YubiKey 5 NFC")
     c, service = registering(response(data: {"passkeys" => [key, used]}))
     first, second = c.passkeys(user_id: USER)
-    assert_equal [DEVICE, "YubiKey", Time.utc(2026, 12, 1), nil, true, false, false], first.to_h.values
-    assert_equal [Time.utc(2026, 12, 2), false], [second.last_used_at, second.second_factor_only]
+    assert_equal [DEVICE, "YubiKey", Time.utc(2026, 12, 1), nil, true, false, false, nil, nil], first.to_h.values
+    assert_equal [Time.utc(2026, 12, 2), false, USER, "YubiKey 5 NFC"],
+      [second.last_used_at, second.second_factor_only, second.aaguid, second.model]
     assert_equal [:get, "/accounts/users/service/passkeys?user_id=#{USER}"],
       service.requests.first.values_at(:method, :path)
-    [key.except("backed_up"), key.merge("second_factor_only" => nil), key.merge("last_used_at" => 1)].each do |bad|
+    [key.except("backed_up"), key.merge("second_factor_only" => nil), key.merge("last_used_at" => 1),
+      key.merge("aaguid" => "nope")].each do |bad|
       c, = registering(response(data: {"passkeys" => [bad]}))
       assert_raises(Strongroom::ProtocolError, bad.inspect) { c.passkeys(user_id: USER) }
     end
