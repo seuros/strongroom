@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.15.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.14.0...strongroom-rails-v0.15.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **rails:** ActiveSupport::Cache::FileStore is no longer a verified consent-transaction backend: concurrent deletes of one entry succeed for several callers on APFS, so a transaction could be consumed more than once. Rails 8.1.4, pg 1.7.1, padded_cell 0.6.1 and minitest 6.1 are now the minimum.
+
+### Features
+
+* **rails:** aaguid and model on Strongroom::Passkey ([9bbdbfa](https://github.com/seuros/strongroom/commit/9bbdbfafd76fefa4ab4aab94c3ecd07be6d5a310))
+* **rails:** devices, and raise the dependency floors ([73ca447](https://github.com/seuros/strongroom/commit/73ca4478823379b6daaa0a11ea6bebc3ec80b917))
+* **rails:** second_factor_only passkey registration and passkeys(user_id:) ([8fae2e6](https://github.com/seuros/strongroom/commit/8fae2e64ebcf8962c4494d1d75174e53056ab92f))
+
+
+### Bug Fixes
+
+* refuse control characters in a model name, and read older passkey listings ([65038b5](https://github.com/seuros/strongroom/commit/65038b55a0da3cd7ba9c7c49aab72438b3f43387))
+
 ## [0.14.0](https://github.com/seuros/strongroom/compare/strongroom-rails-v0.13.0...strongroom-rails-v0.14.0) (2026-12-26)
 
 
