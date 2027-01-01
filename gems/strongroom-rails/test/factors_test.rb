@@ -202,11 +202,16 @@ class FactorsClientTest < Minitest::Test
   end
 
   def test_passkey_registration_names_the_account_and_returns_redacted_codes
-    transport = QueueTransport.new(response(data: OPTIONS),
+    transport = QueueTransport.new(response(data: OPTIONS), response(data: OPTIONS),
       response(status: 201, data: {"credential_id" => CREDENTIAL, "recovery_codes" => CODES}))
     auth = client(transport)
     options = auth.begin_passkey_registration(token: wire, password: "pw", display_name: "Ada's laptop")
     assert_equal({"password" => "pw", "display_name" => "Ada's laptop"}, body(transport.requests.first))
+    auth.begin_passkey_registration(token: wire, password: "pw", second_factor_only: true)
+    assert_equal({"password" => "pw", "second_factor_only" => true}, body(transport.requests.last))
+    assert_raises(Strongroom::InvalidRequest) do
+      auth.begin_passkey_registration(token: wire, password: "pw", second_factor_only: "yes")
+    end
     registered = auth.finish_passkey_registration(token: wire, ceremony: options["ceremony"],
       attestation: {"id" => "new", "response" => {"attestationObject" => "AA"}}, label: "Laptop")
     assert_member_request(transport.requests.last, "auth/passkey/register/finish")

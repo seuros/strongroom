@@ -265,10 +265,16 @@ module Strongroom
 
     # Registers a passkey for `token`'s member. Needs a step-up proof, as
     # `link_oidc`; `display_name:` is the account name the authenticator shows.
-    def begin_passkey_registration(token:, password: nil, code: nil, ceremony: nil, assertion: nil, display_name: nil)
+    # `second_factor_only: true` is for a hardware key: it is asked for a
+    # non-resident credential where it supports one, sparing its slots, and
+    # answers the second factor and step-up but never signs in alone.
+    def begin_passkey_registration(token:, password: nil, code: nil, ceremony: nil, assertion: nil, display_name: nil,
+      second_factor_only: false)
       raise InvalidRequest, "invalid display name" unless display_name.nil? || passkey_name?(display_name)
+      raise InvalidRequest, "second_factor_only must be true or false" unless kind?(second_factor_only, :boolean)
       fields = step_up_proof(password, code, ceremony, assertion)
       fields[:display_name] = display_name unless display_name.nil?
+      fields[:second_factor_only] = true if second_factor_only
       passkey_options("auth/passkey/register/begin", fields, token: Token.coerce(token))
     end
 
@@ -577,24 +583,21 @@ module Strongroom
     DEVICE = {"device_id" => :uuid, "external_id" => :string, "label" => :string, "kind" => :string,
               "created_at" => :timestamp, "last_seen_at" => :timestamp, "sessions" => :count,
               "grants" => :count}.freeze
-    private_constant :DEVICE
+    PASSKEY = {"credential_id" => :uuid, "label" => :string, "created_at" => :timestamp,
+               "last_used_at" => :timestamp_or_nil, "second_factor_only" => :boolean,
+               "backup_eligible" => :boolean, "backed_up" => :boolean}.freeze
+    private_constant :DEVICE, :PASSKEY
 
     # The active devices of `user_id` in the namespace, most recently seen
     # first, at most 100: a `Strongroom::Device` each.
     def devices(user_id:)
-      raise InvalidRequest, "user_id must be a canonical UUID" unless canonical_uuid?(user_id)
-      listed = parse(service_request(:get, "devices?user_id=#{user_id}", statuses: [200]))
-      unless listed.is_a?(Hash) && listed.keys == ["devices"] && listed["devices"].is_a?(Array) &&
-          listed["devices"].size <= 100 && listed["devices"].all? { |entry|
-            entry.is_a?(Hash) && entry.keys.sort == DEVICE.keys.sort && DEVICE.all? { |key, kind| kind?(entry[key], kind) }
-          }
-        raise ProtocolError, "invalid service response"
-      end
-      listed["devices"].map { |entry|
-        Device.new(**entry.to_h { |key, value|
-          [key.to_sym, (DEVICE[key] == :timestamp) ? timestamp(value) : value.freeze]
-        })
-      }.freeze
+      listing("devices", user_id, DEVICE, Device)
+    end
+
+    # The user's active passkeys and security keys, oldest first, at most
+    # 64: a `Strongroom::Passkey` each. Remove one with `remove_passkey`.
+    def passkeys(user_id:)
+      listing("passkeys", user_id, PASSKEY, Passkey)
     end
 
     # Gives a device another label (1 to 128 bytes). Whether it changed.
@@ -916,8 +919,28 @@ module Strongroom
       result.to_h { |key, value| [key, schema[key] == :timestamp ? timestamp(value) : value] }
     end
 
+    # `GET <name>?user_id=`: `{<name> => [...]}`, at most 100 entries of
+    # exactly `schema`'s keys, each built into a `type`.
+    def listing(name, user_id, schema, type)
+      raise InvalidRequest, "user_id must be a canonical UUID" unless canonical_uuid?(user_id)
+      listed = parse(service_request(:get, "#{name}?user_id=#{user_id}", statuses: [200]))
+      unless listed.is_a?(Hash) && listed.keys == [name] && listed[name].is_a?(Array) && listed[name].size <= 100 &&
+          listed[name].all? { |entry|
+            entry.is_a?(Hash) && entry.keys.sort == schema.keys.sort && schema.all? { |key, kind| kind?(entry[key], kind) }
+          }
+        raise ProtocolError, "invalid service response"
+      end
+      listed[name].map { |entry|
+        type.new(**entry.to_h { |key, value|
+          stamp = %i[timestamp timestamp_or_nil].include?(schema[key]) && !value.nil?
+          [key.to_sym, stamp ? timestamp(value) : value.freeze]
+        })
+      }.freeze
+    end
+
     def kind?(value, kind)
       case kind
+      when :timestamp_or_nil then value.nil? || value.is_a?(String)
       when :uuid then canonical_uuid?(value)
       when :boolean then value == true || value == false
       when :uuid_or_nil then value.nil? || canonical_uuid?(value)

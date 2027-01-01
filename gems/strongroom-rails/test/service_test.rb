@@ -283,6 +283,22 @@ class ServiceClientTest < Minitest::Test
     assert_raises(Strongroom::InvalidRequest) { registering.first.revoke_device(user_id: USER, device_id: "x") }
   end
 
+  def test_passkeys_are_listed_with_what_each_key_can_do
+    key = {"credential_id" => DEVICE, "label" => "YubiKey", "created_at" => "2026-12-01T00:00:00Z",
+           "last_used_at" => nil, "second_factor_only" => true, "backup_eligible" => false, "backed_up" => false}
+    used = key.merge("last_used_at" => "2026-12-02T00:00:00Z", "second_factor_only" => false)
+    c, service = registering(response(data: {"passkeys" => [key, used]}))
+    first, second = c.passkeys(user_id: USER)
+    assert_equal [DEVICE, "YubiKey", Time.utc(2026, 12, 1), nil, true, false, false], first.to_h.values
+    assert_equal [Time.utc(2026, 12, 2), false], [second.last_used_at, second.second_factor_only]
+    assert_equal [:get, "/accounts/users/service/passkeys?user_id=#{USER}"],
+      service.requests.first.values_at(:method, :path)
+    [key.except("backed_up"), key.merge("second_factor_only" => nil), key.merge("last_used_at" => 1)].each do |bad|
+      c, = registering(response(data: {"passkeys" => [bad]}))
+      assert_raises(Strongroom::ProtocolError, bad.inspect) { c.passkeys(user_id: USER) }
+    end
+  end
+
   def test_usernames_closures_and_single_sessions_are_typed_service_calls
     live = {"session_id" => IDENTITY, "family_id" => FAMILY, "signed_in_at" => "2026-12-01T00:00:00Z",
             "rotated_at" => nil, "expires_at" => "2099-01-01T00:00:00Z", "amr" => %w[pwd otp]}

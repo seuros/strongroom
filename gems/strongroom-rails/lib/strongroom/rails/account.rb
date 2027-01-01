@@ -105,6 +105,11 @@ module Strongroom
         client.devices(user_id: user_id)
       end
 
+      # The user's active passkeys and security keys, oldest first.
+      def passkeys(user_id:)
+        client.passkeys(user_id: user_id)
+      end
+
       def rename_device(user_id:, device_id:, label:)
         client.rename_device(user_id: user_id, device_id: device_id, label: label)
       end

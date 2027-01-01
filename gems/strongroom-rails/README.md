@@ -413,6 +413,9 @@ On the client of any keyed namespace:
   working, and nothing authenticates until `reinstate(user_id:)`, which leaves
   those sessions and links ended. Both return a `Strongroom::AccountChange`
   (`state`, `changed`: false for a repeat, `revoked_sessions`).
+- `passkeys(user_id:)` lists the member's active passkeys and security keys
+  (`Strongroom::Passkey`: `credential_id`, `label`, `created_at`,
+  `last_used_at`, `second_factor_only`, `backup_eligible`, `backed_up`).
 - `devices(user_id:)` lists the member's active devices (`Strongroom::Device`:
   `device_id`, `external_id`, `label`, `kind`, `last_seen_at`, live `sessions`
   and `grants`), `rename_device(user_id:, device_id:, label:)` relabels one and
@@ -773,7 +776,12 @@ end
 helpers relay them as plain JSON to the kernel, which verifies them (nothing
 is assigned to a model, so no `permit` is needed). `label` and `display_name`
 are at most 128 bytes, not blank, with no control characters. Registration
-returns recovery codes only when the member holds no unused ones. Removing a
+returns recovery codes only when the member holds no unused ones. For a
+hardware key, pass `second_factor_only: true` to
+`strongroom_begin_passkey_registration`: the key is asked for a non-resident
+credential where it supports one, sparing its slots, and it answers the
+second factor and step-up but never signs in alone. A member holds at most
+64 active passkeys. Removing a
 passkey ends the sessions it opened or completed MFA for, and is refused when it
 would leave no way to log in.
 

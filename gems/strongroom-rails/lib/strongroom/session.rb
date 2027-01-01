@@ -45,6 +45,14 @@ module Strongroom
   # revocation, never a reason to trust a sign-in.
   Device = Data.define(:device_id, :external_id, :label, :kind, :created_at, :last_seen_at, :sessions, :grants)
 
+  # One active passkey or security key of a member: a credential, not a
+  # device, since a hardware key roams between them. `second_factor_only`
+  # keys answer the second factor and step-up but never sign in alone.
+  # `backup_eligible` says the authenticator may sync the credential,
+  # `backed_up` that it is synced now.
+  Passkey = Data.define(:credential_id, :label, :created_at, :last_used_at, :second_factor_only, :backup_eligible,
+    :backed_up)
+
   # What revoking a device ended. `revoked` is false for a device that is not
   # the member's or was revoked already.
   DeviceRevocation = Data.define(:revoked, :revoked_sessions, :revoked_grants)

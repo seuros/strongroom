@@ -145,10 +145,11 @@ module Strongroom
       end
 
       def strongroom_begin_passkey_registration(namespace:, display_name: nil, password: nil, code: nil, ceremony: nil,
-        assertion: nil)
+        assertion: nil, second_factor_only: false)
         proof = strongroom_step_up(password, code, ceremony, assertion)
         strongroom_member(namespace) do |client, token|
-          client.begin_passkey_registration(token: token, display_name: display_name, **proof)
+          client.begin_passkey_registration(token: token, display_name: display_name,
+            second_factor_only: second_factor_only, **proof)
         end
       end
 
