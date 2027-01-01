@@ -65,6 +65,8 @@ mod account_control;
 mod admin_factors;
 #[path = "postgres/delegation.rs"]
 mod delegation;
+#[path = "postgres/devices.rs"]
+mod devices;
 #[path = "postgres/events.rs"]
 mod events;
 #[path = "postgres/login_locks.rs"]

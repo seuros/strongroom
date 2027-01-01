@@ -87,6 +87,7 @@ macro_rules! persisted_machine {
 pub mod account;
 pub mod app_grant;
 pub mod credential;
+pub mod device;
 pub mod identity;
 pub mod session;
 pub mod token;

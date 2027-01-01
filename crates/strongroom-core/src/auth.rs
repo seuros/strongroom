@@ -4,6 +4,7 @@ pub mod account_control;
 pub mod admin_factors;
 pub mod audience_token;
 pub mod delegation;
+pub mod device;
 pub mod events;
 pub mod login;
 pub mod mfa;

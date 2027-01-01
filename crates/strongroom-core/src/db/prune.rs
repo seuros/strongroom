@@ -63,6 +63,9 @@ pub struct PruneReport {
     pub refresh_tokens: u64,
     /// Clients deleted that nothing references any more.
     pub clients: u64,
+    /// Devices deleted: revoked, or with nothing live on them, and unseen for
+    /// the session retention.
+    pub devices: u64,
     /// Eligible rows left behind: locked by another transaction, or beyond a
     /// stage's limit. Nonzero means more is due.
     pub deferred: u64,
@@ -181,8 +184,24 @@ WITH due AS (
 )
 DELETE FROM mfa_login_locks l USING due WHERE l.user_id = due.user_id";
 
+/// A revoked device is kept for the session retention, which is how long its
+/// identifier stays refused. An active one goes once nothing live is on it.
+const DELETE_DEVICES_SQL: &str = "\
+WITH due AS (
+    SELECT d.id FROM devices d
+    WHERE coalesce(d.revoked_at, d.last_seen_at) < clock_timestamp() - make_interval(days => $2)
+      AND (d.state = 'Revoked' OR NOT (
+          EXISTS (SELECT 1 FROM sessions s WHERE s.device_id = d.id
+                  AND s.state = 'Issued' AND s.expires_at > clock_timestamp())
+          OR EXISTS (SELECT 1 FROM delegated_grants g WHERE g.client_device_id = d.id
+                     AND g.state = 'Granted')))
+    ORDER BY d.last_seen_at
+    LIMIT $1 FOR UPDATE OF d SKIP LOCKED
+)
+DELETE FROM devices d USING due WHERE d.id = due.id";
+
 impl PruneReport {
-    const fn counts(self) -> [u64; 14] {
+    const fn counts(self) -> [u64; 15] {
         [
             self.expired,
             self.sessions,
@@ -197,6 +216,7 @@ impl PruneReport {
             self.personal_tokens,
             self.refresh_tokens,
             self.clients,
+            self.devices,
             self.deferred,
         ]
     }
@@ -205,7 +225,7 @@ impl PruneReport {
     /// left behind: nothing more was due.
     #[must_use]
     pub fn drained(self, limit: u32) -> bool {
-        self.deferred == 0 && self.counts()[..13].iter().all(|&count| count < u64::from(limit))
+        self.deferred == 0 && self.counts()[..14].iter().all(|&count| count < u64::from(limit))
     }
 
     /// Whether the sweep did anything at all, or left anything behind.
@@ -230,6 +250,7 @@ impl std::ops::AddAssign for PruneReport {
         self.personal_tokens += other.personal_tokens;
         self.refresh_tokens += other.refresh_tokens;
         self.clients += other.clients;
+        self.devices += other.devices;
         self.deferred += other.deferred;
     }
 }
@@ -454,6 +475,12 @@ async fn sweep(
     report.refresh_tokens = stage(&REFRESH_TOKENS).await?;
     report.clients = stage(&CLIENTS).await?;
     report.deferred += deferred;
+    report.devices = sqlx::query(DELETE_DEVICES_SQL)
+        .bind(rows)
+        .bind(i32::from(retention.sessions_days.get()))
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
     Ok(report)
 }
 

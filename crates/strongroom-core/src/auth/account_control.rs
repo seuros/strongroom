@@ -69,6 +69,9 @@ pub enum AccountControlError {
     /// The user has no username in the org (an email-only member, say).
     #[error("the user has no username")]
     NoUsername,
+    /// Not a device label: 1 to 128 bytes without control characters.
+    #[error("not a valid device label")]
+    InvalidLabel,
     /// Includes `lock_not_available` while one of the user's sessions is
     /// being rotated or logged out: retry.
     #[error(transparent)]
@@ -197,6 +200,8 @@ pub struct LiveSession {
     /// How it authenticated: `pwd`, then `otp` or `recovery` when a second
     /// factor answered.
     pub amr: Vec<String>,
+    /// The device the sign-in was linked to, if the application declared one.
+    pub device_id: Option<Uuid>,
 }
 
 #[derive(FromRow)]
@@ -207,6 +212,7 @@ struct SessionRow {
     rotated_at: Option<jiff_sqlx::Timestamp>,
     expires_at: jiff_sqlx::Timestamp,
     amr: Vec<String>,
+    device_id: Option<Uuid>,
 }
 
 impl From<SessionRow> for LiveSession {
@@ -218,18 +224,19 @@ impl From<SessionRow> for LiveSession {
             rotated_at: row.rotated_at.map(jiff_sqlx::Timestamp::to_jiff),
             expires_at: row.expires_at.to_jiff(),
             amr: row.amr,
+            device_id: row.device_id,
         }
     }
 }
 
-const MEMBER_SQL: &str = "\
+pub(super) const MEMBER_SQL: &str = "\
 SELECT EXISTS (
     SELECT 1 FROM accounts a
     JOIN apps app ON app.id = $2 AND app.org_id = a.org_id
     JOIN app_grants ag ON ag.user_id = a.user_id AND ag.app_id = app.id
     WHERE a.user_id = $3 AND a.org_id = $1)";
 const SESSIONS_SQL: &str = "\
-SELECT session_id, family_id, signed_in_at, rotated_at, expires_at, amr
+SELECT session_id, family_id, signed_in_at, rotated_at, expires_at, amr, device_id
 FROM list_user_sessions($1, $2, $3, $4)";
 const REVOKE_FAMILY_SQL: &str =
     "SELECT outcome, revoked_sessions FROM revoke_session_family($1, $2, $3, $4)";

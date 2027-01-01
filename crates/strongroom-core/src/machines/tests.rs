@@ -5,6 +5,7 @@ use crate::db::migrations::INIT_SCHEMA_SQL;
 use account::{AccountEvent, AccountState};
 use app_grant::{AppGrantEvent, AppGrantState};
 use credential::{CredentialEvent, CredentialState};
+use device::{DeviceEvent, DeviceState};
 use identity::{IdentityEvent, IdentityState};
 use session::{SessionEvent, SessionState};
 use token::{TokenEvent, TokenState};
@@ -112,6 +113,25 @@ fn credential_transitions() {
         (Pending, Cancel, Some(Revoked)),
         (Revoked, Confirm, None),
     ]);
+}
+
+#[test]
+fn device_states_match_the_schema_enum() {
+    let sql = include_str!("../../migrations/031_devices.sql");
+    let (_, rest) = sql.split_once("device_state AS ENUM (").expect("device_state enum");
+    let listed: Vec<&str> = rest[..rest.find(')').expect("unterminated enum")]
+        .split(',')
+        .map(|name| name.trim().trim_matches('\''))
+        .collect();
+    let names: Vec<String> = DeviceState::ALL.iter().map(ToString::to_string).collect();
+    assert_eq!(names, listed);
+}
+
+#[test]
+fn device_transitions() {
+    use DeviceEvent::Revoke;
+    use DeviceState::{Active, Revoked};
+    assert_transitions([(Active, Revoke, Some(Revoked)), (Revoked, Revoke, None)]);
 }
 
 #[test]

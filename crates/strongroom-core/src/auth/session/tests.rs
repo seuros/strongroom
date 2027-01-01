@@ -144,6 +144,7 @@ fn validity_requires_issued_state_and_unexpired() {
         expires_at,
         state,
         identity_verified: true,
+        device_id: None,
     };
     let before = expires_at - SignedDuration::from_secs(1);
     let cases = [

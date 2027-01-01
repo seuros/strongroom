@@ -216,8 +216,8 @@ async fn prune(config: &Config, limit: u32) -> anyhow::Result<()> {
     let swept = swept.context("pruning sessions and events")?;
     println!(
         "expired {} sessions, deleted {} sessions, {} verification and recovery links, {} \
-         events and {} idle MFA lockouts (limit {limit} per class)",
-        swept.expired, swept.sessions, swept.tokens, swept.events, swept.mfa_locks
+         events, {} idle MFA lockouts and {} devices (limit {limit} per class)",
+        swept.expired, swept.sessions, swept.tokens, swept.events, swept.mfa_locks, swept.devices
     );
     println!(
         "delegation: revoked {} grants and invalidated {} codes of retired clients; deleted {} \

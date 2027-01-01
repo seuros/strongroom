@@ -44,6 +44,7 @@ fn session(expires_in: i64) -> SessionInfo {
         expires_at: Timestamp::from_second(NOW + expires_in).expect("timestamp"),
         state: SessionState::Issued,
         identity_verified: true,
+        device_id: None,
     }
 }
 

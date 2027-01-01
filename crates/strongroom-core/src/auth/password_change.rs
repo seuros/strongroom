@@ -64,7 +64,8 @@ JOIN credentials c ON c.id = s.credential_id AND c.user_id = s.user_id
 WHERE ctx.org_id = $3 AND ctx.app_id = $4";
 
 const CHANGE_SQL: &str = "\
-SELECT outcome, session_id, org_id, app_id, user_id, expires_at, identity_verified
+SELECT outcome, session_id, org_id, app_id, user_id, expires_at, identity_verified,
+       (SELECT d.device_id FROM sessions d WHERE d.token_digest = $1) AS device_id
 FROM change_password($1, $2, $3, $4, $5, $6, $7, $8, $9)";
 
 /// Changes the password of the identity `token`'s session was issued for and

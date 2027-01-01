@@ -61,6 +61,7 @@ pub async fn run(
                 personal_tokens = swept.personal_tokens,
                 refresh_tokens = swept.refresh_tokens,
                 clients = swept.clients,
+                devices = swept.devices,
                 deferred = swept.deferred,
                 "retention sweep",
             ),

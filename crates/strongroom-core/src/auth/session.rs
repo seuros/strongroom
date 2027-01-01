@@ -110,6 +110,8 @@ pub struct SessionInfo {
     /// Whether the identity the session was issued for is verified. An
     /// unverified one authenticates only inside its namespace's grace period.
     pub identity_verified: bool,
+    /// The device the sign-in was linked to, if the application declared one.
+    pub device_id: Option<Uuid>,
 }
 
 /// A committed successor session and its newly generated bearer secret.
@@ -144,19 +146,23 @@ pub struct SessionScope {
 }
 
 const LOAD_SESSION_SQL: &str = "\
-SELECT session_id, org_id, app_id, user_id, expires_at, state, identity_verified
-FROM session_context($1, $2)";
+SELECT c.session_id, c.org_id, c.app_id, c.user_id, c.expires_at, c.state, c.identity_verified,
+       s.device_id
+FROM session_context($1, $2) c JOIN sessions s ON s.id = c.session_id";
 
 const ROTATE_SESSION_SQL: &str = "\
-SELECT outcome, session_id, org_id, app_id, user_id, expires_at, retry_after, identity_verified
+SELECT outcome, session_id, org_id, app_id, user_id, expires_at, retry_after, identity_verified,
+       (SELECT d.device_id FROM sessions d WHERE d.token_digest = $1) AS device_id
 FROM rotate_session($1, $2, $3, $4, $5, $6)";
 
 /// Revokes the presented token's whole family, with one event per session.
 const REVOKE_SESSION_SQL: &str = "SELECT revoke_session($1)";
 
 const LOAD_SCOPED_SQL: &str = "\
-SELECT session_id, org_id, app_id, user_id, expires_at, state, identity_verified
-FROM session_context($1, $2) WHERE org_id = $3 AND app_id = $4";
+SELECT c.session_id, c.org_id, c.app_id, c.user_id, c.expires_at, c.state, c.identity_verified,
+       s.device_id
+FROM session_context($1, $2) c JOIN sessions s ON s.id = c.session_id
+WHERE c.org_id = $3 AND c.app_id = $4";
 
 // Materialization gates the mutating function. FOR UPDATE rechecks scope after
 // waits and prevents a concurrent scope change between selection and mutation.
@@ -166,7 +172,8 @@ WITH scoped AS MATERIALIZED (
     WHERE token_digest = $1 AND org_id = $7 AND app_id = $8 FOR UPDATE
 )
 SELECT r.outcome, r.session_id, r.org_id, r.app_id, r.user_id, r.expires_at, r.retry_after,
-       r.identity_verified
+       r.identity_verified,
+       (SELECT d.device_id FROM sessions d WHERE d.token_digest = $1) AS device_id
 FROM scoped CROSS JOIN LATERAL rotate_session(scoped.token_digest, $2, $3, $4, $5, $6) r";
 
 const REVOKE_SCOPED_SQL: &str = "\
@@ -366,8 +373,8 @@ impl Rotation {
 }
 
 /// The successor a rotation or a password change issued, from its row's
-/// `session_id`, `org_id`, `app_id`, `user_id`, `expires_at` and
-/// `identity_verified`.
+/// `session_id`, `org_id`, `app_id`, `user_id`, `expires_at`,
+/// `identity_verified` and `device_id` (its predecessor's, which it keeps).
 pub(super) fn successor_info(row: &PgRow) -> Result<SessionInfo, sqlx::Error> {
     let expires_at: jiff_sqlx::Timestamp = row.try_get("expires_at")?;
     Ok(SessionInfo {
@@ -378,6 +385,7 @@ pub(super) fn successor_info(row: &PgRow) -> Result<SessionInfo, sqlx::Error> {
         expires_at: expires_at.to_jiff(),
         state: SessionState::Issued,
         identity_verified: row.try_get("identity_verified")?,
+        device_id: row.try_get("device_id")?,
     })
 }
 

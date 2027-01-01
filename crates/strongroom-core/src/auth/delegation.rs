@@ -530,6 +530,9 @@ pub struct CodeRequest<'a> {
     pub resource: &'a str,
     pub code_challenge: &'a str,
     pub approved_scope: &'a str,
+    /// The member's device the grant is for, when the application names one:
+    /// the device that receives the tokens, not the one that consented.
+    pub client_device_id: Option<Uuid>,
 }
 
 /// A committed code and its secret, to hand to the client once.
@@ -551,6 +554,8 @@ pub enum CodeIssue {
     InvalidClient,
     /// A resource the namespace does not list.
     InvalidTarget,
+    /// Not an active device of the member in the namespace.
+    InvalidDevice,
 }
 
 #[derive(FromRow)]
@@ -562,7 +567,7 @@ struct CodeRow {
 
 const ISSUE_CODE_SQL: &str = "\
 SELECT outcome, user_id, expires_at
-FROM issue_delegation_code($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
+FROM issue_delegation_code($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
 
 /// Issues an authorization code for the presenting member's consent.
 ///
@@ -609,6 +614,7 @@ pub async fn issue_code(
         .bind(&code.digest()[..])
         .bind(policy.code_ttl_secs())
         .bind(policy.max_lifetime_secs())
+        .bind(request.client_device_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(db)?;
@@ -619,6 +625,7 @@ pub async fn issue_code(
         }
         ("session_invalid", ..) => Ok(CodeIssue::InvalidSession),
         ("client_invalid", ..) => Ok(CodeIssue::InvalidClient),
+        ("device_invalid", ..) => Ok(CodeIssue::InvalidDevice),
         (other, ..) => Err(unexpected("issue_delegation_code", other).into()),
     }
 }
@@ -937,6 +944,8 @@ pub struct GrantIntrospection {
     #[sqlx(try_from = "jiff_sqlx::Timestamp")]
     pub expires_at: Timestamp,
     pub identity_verified: bool,
+    /// The device the grant was issued to, when its consent named one.
+    pub device_id: Option<Uuid>,
 }
 
 /// What a bearer token presented to the protected resource is.
@@ -949,8 +958,9 @@ pub enum Introspection {
 }
 
 const INTROSPECT_SQL: &str = "\
-SELECT grant_id, client_id, user_id, scope, expires_at, identity_verified
-FROM introspect_delegated_access($1, $2, $3, $4, $5, $6)";
+SELECT i.grant_id, i.client_id, i.user_id, i.scope, i.expires_at, i.identity_verified,
+       (SELECT g.client_device_id FROM delegated_grants g WHERE g.id = i.grant_id) AS device_id
+FROM introspect_delegated_access($1, $2, $3, $4, $5, $6) i";
 
 /// Is `token` live, for `resource`, and for whom?
 ///
@@ -1152,6 +1162,8 @@ pub struct GrantSummary {
     pub approved_scope: String,
     pub created_at: Timestamp,
     pub last_used_at: Option<Timestamp>,
+    /// The device the grant was issued to, when its consent named one.
+    pub device_id: Option<Uuid>,
 }
 
 #[derive(FromRow)]
@@ -1164,6 +1176,7 @@ struct SummaryRow {
     approved_scope: String,
     created_at: jiff_sqlx::Timestamp,
     last_used_at: Option<jiff_sqlx::Timestamp>,
+    client_device_id: Option<Uuid>,
 }
 
 /// How many rows one page of a member's grants or personal tokens holds:
@@ -1284,7 +1297,7 @@ pub(super) fn bounds(
 
 const GRANTS_SQL: &str = "\
 SELECT g.id, g.client_id, c.name, c.origin, g.resource, g.approved_scope, g.created_at,
-       g.last_used_at
+       g.last_used_at, g.client_device_id
 FROM delegated_grants g
 JOIN delegated_clients c ON c.id = g.client_id AND c.app_id = g.app_id AND c.org_id = g.org_id
 WHERE g.user_id = $1 AND g.org_id = $2 AND g.app_id = $3 AND g.state = 'Granted'
@@ -1332,6 +1345,7 @@ pub async fn list_grants(
                 approved_scope: row.approved_scope,
                 created_at: row.created_at.to_jiff(),
                 last_used_at: row.last_used_at.map(jiff_sqlx::Timestamp::to_jiff),
+                device_id: row.client_device_id,
             })
         })
         .collect::<Result<Vec<_>, DelegationError>>()?;

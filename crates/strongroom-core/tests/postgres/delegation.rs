@@ -138,6 +138,7 @@ pub const fn code_request(session: &SessionToken, client_id: Uuid) -> CodeReques
         resource: RESOURCE,
         code_challenge: CHALLENGE,
         approved_scope: APPROVED,
+        client_device_id: None,
     }
 }
 
