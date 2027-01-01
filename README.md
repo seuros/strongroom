@@ -45,7 +45,8 @@ It is:
   [passkeys](#passkeys-webauthn), [federated login](#federated-login-oidc)
   through OIDC issuers, GitHub and Discord,
   self-service registration, email verification links, password recovery links,
-  account suspension and session revocation, imports of pre-hashed accounts
+  account suspension and session revocation, [devices](#devices) a member
+  can list and sign out, imports of pre-hashed accounts
   and an account event feed for the application's server, short-lived
   audience tokens that let other services verify a live session offline, and
   [delegated grants](#delegated-grants): custody of the OAuth clients, codes,
@@ -160,7 +161,7 @@ on your PATH. The steps below use a throwaway password.
 
    ```sh
    strongroom-admin migrate
-   # applied: schema created at version 30
+   # applied: schema created at version 31
    ```
 
 3. Create an org and an app. There is no API for this yet; use SQL:
@@ -219,7 +220,7 @@ on your PATH. The steps below use a throwaway password.
 
    curl -s http://127.0.0.1:8080/me -H 'Authorization: Bearer sr1_...'
    curl -s http://127.0.0.1:8081/admin/ready
-   # {"schema_version":30,"status":"ready"}
+   # {"schema_version":31,"status":"ready"}
    ```
 
 7. Sweep retired sessions and old audit events periodically (cron, systemd
@@ -227,7 +228,7 @@ on your PATH. The steps below use a throwaway password.
 
    ```sh
    strongroom-admin prune
-   # expired 0 sessions, deleted 0 sessions, 0 verification and recovery links, 0 events and 0 idle MFA lockouts (limit 10000 per class)
+   # expired 0 sessions, deleted 0 sessions, 0 verification and recovery links, 0 events, 0 idle MFA lockouts and 0 devices (limit 10000 per class)
    # delegation: revoked 0 grants and invalidated 0 codes of retired clients; deleted 0 codes, 0 disconnect receipts, 0 grants, 0 personal tokens, 0 spent refresh tokens and 0 clients; 0 left for a later run
    ```
 
@@ -493,6 +494,10 @@ locks rows `FOR UPDATE SKIP LOCKED` and checks eligibility again after the lock;
 a row another transaction holds is left for a later run and counted in
 "left for a later run", so a sweep that skipped something is not drained.
 
+[Devices](#devices) go after `sessions_days`: a revoked one that long after its
+revocation, an active one that long after its last sign-in if no live session
+or grant is on it.
+
 With `prune_interval_minutes`, `strongroomd` sweeps by itself instead: a minute
 after it starts (or one interval, if shorter), then every interval, rounds of
 `prune_batch` rows per class until a round comes in short, at most 100 rounds
@@ -704,7 +709,8 @@ suffix.
   whitespace stripped, and emails lowercased.
 - Login answers `{"session_id", "user_id", "expires_at", "identity_verified"}`;
   rotation and `/me` answer `{"session_id", "org_id", "app_id", "user_id",
-  "expires_at", "identity_verified"}`. `identity_verified` is `false` only for an
+  "expires_at", "identity_verified"}`. A sign-in that declared a
+  [device](#devices) adds `device_id` to all of them. `identity_verified` is `false` only for an
   unverified identity inside its namespace's grace. Login and rotation deliver
   the token **only** in `Set-Cookie`; clients that do not keep cookies read it
   from there and send `Authorization: Bearer <token>`.
@@ -754,6 +760,9 @@ completions under `strongroom::recovery`, with no identity, password or token.
 | `POST` | `/accounts/<name>/service/sessions/revocations` | `{user_id, family_id}`: ends one sign-in, every row of its family, and answers `{revoked}`. Delegated grants and personal tokens are left alone, as a logout leaves them |
 | `POST` | `/accounts/<name>/service/imports` | Imports an account with a pre-hashed password (importing namespaces) |
 | `POST` | `/accounts/<name>/service/imports/password` | Replaces an imported account's password, if it still holds the expected hash (importing namespaces) |
+| `GET` | `/accounts/<name>/service/devices?user_id=<uuid>` | Lists a user's active devices in the namespace; see [Devices](#devices) |
+| `POST` | `/accounts/<name>/service/devices/labels` | `{user_id, device_id, label}`: relabels a device and answers `{changed}` |
+| `POST` | `/accounts/<name>/service/devices/revocations` | `{user_id, device_id}`: ends a device, its sessions and the grants issued to it, and answers `{revoked, revoked_sessions, revoked_grants}` |
 | `GET` | `/accounts/<name>/service/events` | Reads the namespace's event feed |
 | | `/accounts/<name>/service/delegation/...` | [Delegated grants](#delegated-grants) (namespaces with `[accounts.<name>.delegation]`) |
 
@@ -1365,7 +1374,8 @@ at most 100: `{"sessions": [{"session_id", "family_id", "signed_in_at",
 "rotated_at", "expires_at", "amr"}]}`. A session family is one sign-in:
 `family_id` and `signed_in_at` stay the same across rotations, `session_id`
 is the current row (the one `/me` names) and `rotated_at` is `null` until the
-first rotation. Strongroom keeps no address or user agent for a session.
+first rotation. Strongroom keeps no address or user agent for a session; a
+sign-in that declared a [device](#devices) also carries its `device_id`.
 
 `POST /accounts/<name>/service/sessions/revocations` with `{"user_id",
 "family_id"}` ends that one sign-in, every row of it, with a `Revoke` event
@@ -1373,6 +1383,75 @@ each, and answers `{"revoked"}` (`false` for a family that is not the user's
 or is already over). Delegated grants and personal tokens are left alone, as a
 logout leaves them. A session being rotated or logged out at that moment
 answers `503`: retry.
+
+## Devices
+
+A device is where a member signs in: a phone, a laptop, a CLI. The application
+declares it when a session is issued; Strongroom keeps it, links the sign-in
+to it and lets the application list a member's devices, relabel one, and sign
+one out everywhere at once.
+
+A device is **client-supplied and unauthenticated**. It is a label for a "your
+devices" page and a handle for revocation, never a reason to trust a sign-in:
+do not skip a second factor because the device is known. A hardware key is a
+[passkey](#passkeys-webauthn), not a device.
+
+Declare it by adding `device` to the request that issues the session:
+
+```json
+{"identity_kind": "email", "identity": "user@example.com", "password": "...",
+ "device": {"id": "9f1c...", "label": "Pixel 9", "kind": "native"}}
+```
+
+- `id` is the application's own identifier, 1 to 128 bytes: generate a random
+  value per device and keep it there (a long-lived cookie, the keychain). The
+  same `id` from the same user in the same app is the same device.
+- `label` is what the member reads, 1 to 128 bytes. The first declaration
+  names the device; later ones do not rename it.
+- `kind` is `browser`, `native`, `cli` or `other`.
+
+The routes that take it are the ones that can answer a session: `/auth/login`,
+`/auth/mfa`, `/auth/passkey/finish`, `/auth/mfa/passkey/finish`, `/auth/oidc`
+and `/auth/oidc/<provider>/complete`. When a second factor is owed, declare the
+device on the request that answers it, not on the password step. A malformed
+device is `400 invalid_device` before anything is verified.
+
+The answer then carries `device_id`, and so do `/me`, rotation and the session
+list for that sign-in. A rotation, a password change and a recovery keep the
+device. `device_id` is `null` in the login answer when Strongroom did not link
+the session: the device was revoked, or the user already has 100 active
+devices in the app. The member is signed in all the same. Requests that declare
+no device answer exactly as before, without the field.
+
+On the service listener:
+
+- `GET /accounts/<name>/service/devices?user_id=<uuid>` answers `{"devices":
+  [{"device_id", "external_id", "label", "kind", "created_at", "last_seen_at",
+  "sessions", "grants"}]}`: the active devices, most recently seen first, at
+  most 100. `sessions` and `grants` count what is live on each.
+- `POST .../devices/labels` with `{"user_id", "device_id", "label"}` answers
+  `{"changed"}`; `400 invalid_label` for an empty or oversized one.
+- `POST .../devices/revocations` with `{"user_id", "device_id"}` ends the
+  device in one transaction: every session linked to it (`Revoke` events,
+  `"reason": "device"`), every delegated grant issued to it and its pending
+  codes (reason `device`), then the device itself (`DeviceRevoked`). It answers
+  `{"revoked", "revoked_sessions", "revoked_grants"}`; `revoked` is `false` for
+  a device that is not the user's or is revoked already. A session being
+  rotated at that moment answers `503`: retry. Revocation is final: the same
+  `id` is not linked again while the row is kept (see [`[retention]`](#retention)).
+
+A [delegated grant](#delegated-grants) belongs to a device when its consent
+names one: `POST /codes` takes an optional `client_device_id`, a `device_id`
+of the consenting member (`400 invalid_device` otherwise). That is the device
+the tokens go to, not the browser that approved. With the SDKs' OAuth routes
+the consent form names it in an optional `device` field (empty means none), and a device that is
+not the member's is a local `invalid_device` error page, never a redirect. `GET /grants` and
+`/introspections` then answer `device_id` for it. Personal access tokens are
+not tied to devices.
+
+Devices are per user and per app: the same phone in two namespaces is two
+devices. `DeviceDeclared` and `DeviceRevoked` appear in the
+[event feed](#get-accountsnameserviceeventsaftercursorlimit1500).
 
 ## Imports over the service API
 
@@ -1520,7 +1599,7 @@ application maps it to the public OAuth errors and fails closed on `429` and
 | `POST` | `/clients` | `{name, redirect_uris}` | `201 {client_id, name, redirect_uris}`, always a dynamic client |
 | `GET` | `/clients/<client_id>` | | `{client_id, name, redirect_uris, origin}`; `404` when unknown or retired |
 | `POST` | `/authorizations/check` | `{client_id, response_type, redirect_uri, resource, code_challenge, code_challenge_method, scope}` | `{redirect_uri, client_name, client_origin}` (the concrete URI), or `400 {"error", "reason", "redirect_uri"?}`; see below |
-| `POST` | `/codes` | `{session_token, client_id, redirect_uri, resource, code_challenge, approved_scope}` | `201 {code, expires_at}` |
+| `POST` | `/codes` | `{session_token, client_id, redirect_uri, resource, code_challenge, approved_scope, client_device_id?}` | `201 {code, expires_at}`; `client_device_id` ties the grant to one of the member's [devices](#devices) |
 | `POST` | `/exchanges` | `{client_id, code, code_verifier, redirect_uri?, resource?}` | `{grant_id, access_token, access_expires_at, refresh_token, refresh_expires_at, resource, scope}` |
 | `POST` | `/refreshes` | `{client_id, refresh_token, scope?, resource?}` | as `/exchanges`; `scope` is the access token's |
 | `POST` | `/introspections` | `{access_token, resource}` | `{active: true, kind: "grant", grant_id, client_id, user_id, scope, expires_at, identity_verified}`, `{active: true, kind: "personal", token_id, user_id, scope, expires_at, identity_verified}`, or `{active: false}` |
@@ -1684,6 +1763,7 @@ Revocation is terminal: reinstating an account later revives nothing.
 | Password replacement (CLI and service API) | the same | `password_replace` |
 | Disconnect | the member's grants for one client | `member` |
 | Token revocation by the client (`/token-revocations`) | the one grant the presented token belongs to, both its tokens | `client` |
+| Revoking a [device](#devices) (`/service/devices/revocations`) | the grants issued to that device and its pending codes | `device` |
 | Refresh-token reuse, code replay | one grant | `refresh_reuse`, `code_replay` |
 | Retiring the client | every grant of the client | `client_retired` |
 
@@ -1733,7 +1813,7 @@ Strongroom and every adapter apply the same code.
 | Feature | Default | Gives |
 | --- | --- | --- |
 | (none) | always | `redirect`, `pkce`, `resource`, `scope`, `secret`: the shared rules |
-| `client` | yes | `public::PublicClient`: login, logout, rotation, session lookup and password change on the public listener. `client::ServiceClient`: every service route, typed (accounts and their sessions, closures and renames, the event feed, delegated grants, token revocation, personal tokens), over a pluggable `Transport`; `HttpTransport` speaks plain HTTP/1.1 to the loopback service listener |
+| `client` | yes | `public::PublicClient`: the public listener, typed (sign-in by password, second factor, passkey or provider; session lookup, rotation, logout, password change, audience tokens; TOTP, passkey and provider enrolment). `client::ServiceClient`: every service route, typed (accounts and their sessions, closures and renames, the event feed, delegated grants, token revocation, personal tokens), over a pluggable `Transport`; `HttpTransport` speaks plain HTTP/1.1 to the loopback service listener |
 | `oauth` | yes | `oauth`: discovery documents, RFC 7591 registration, the authorization endpoint (parse, check, decide), authorization transactions with an atomic `consume`, the token endpoint, the revocation endpoint (RFC 7009), bearer protection and its challenges |
 | `jwt` | no | `jwt::AudienceVerifier`: offline verification of [audience tokens](#audience-tokens) against `/.well-known/jwks.json`, with a cached key set refreshed (one fetch at a time, at most every 30 seconds, the last good set kept on failure) on an unknown `kid`. The built-in `HttpKeySource` fetches plain HTTP from a loopback host only; for a remote Strongroom supply your own `KeySource` over authenticated HTTPS, or pin the keys |
 | `rama` | no | `routes::oauth_router` (the OAuth endpoints, with the consent page left to your `ConsentApp`; discovery, registration, the token endpoint and the revocation endpoint (`/oauth/revoke`) answer any origin and its preflight, so a client running in a browser tab can connect, while the authorization endpoint is never readable across origins) and `routes::BearerAuth` (introspection before your handler, which finds a `Principal`) |
@@ -1788,9 +1868,20 @@ match members.change_password(&token, &current, &new, Some(visitor)).await {
 }
 ```
 
-It covers `login`, `logout`, `rotate`, `me` and `change_password` in named
-namespaces. Second factors, passkeys and federated login have their wire
-types in `strongroom::login` and no typed call yet.
+It covers the whole public listener in named namespaces:
+
+- Signing in: `login`, `second_factor`, `begin_passkey` and `passkey`,
+  `federated_login`, `begin_oidc_login` and `complete_oidc_login`. Each can
+  declare the member's [device](#devices): `login_on` for a password, the
+  `device` argument of the others.
+- The session: `me`, `rotate`, `logout`, `change_password`, `audience_token`.
+- Guarded changes, each with an `OidcStepUp` proof: `begin_totp`,
+  `confirm_totp`, `remove_totp`; `begin_passkey_step_up`,
+  `begin_passkey_registration`, `register_passkey`, `remove_passkey`;
+  `link_oidc`, `unlink_oidc`.
+
+Seeds, recovery codes and minted tokens come back as `Secret`, which `Debug`
+never prints.
 
 The OAuth adapter is framework-neutral: each endpoint is a function that
 answers an `HttpAnswer` (status, headers, body; its `Debug` shows neither the
@@ -2167,6 +2258,10 @@ non-zero with a message on stderr and nothing on stdout.
 
 ## Not implemented
 
+- Device binding. A [device](#devices) is declared by the application, not
+  proven: no device key, no proof of possession, no Device Bound Session
+  Credentials. Nor are there hardware-key attestation policies, agent
+  principals, the device authorization flow (RFC 8628) or `client_credentials`.
 - Mail. Strongroom sends none: the application mails the verification and
   recovery links it issues. An application that still owns an imported
   account's password can keep handing new hashes over with
