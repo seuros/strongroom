@@ -413,6 +413,16 @@ On the client of any keyed namespace:
   working, and nothing authenticates until `reinstate(user_id:)`, which leaves
   those sessions and links ended. Both return a `Strongroom::AccountChange`
   (`state`, `changed`: false for a repeat, `revoked_sessions`).
+- `devices(user_id:)` lists the member's active devices (`Strongroom::Device`:
+  `device_id`, `external_id`, `label`, `kind`, `last_seen_at`, live `sessions`
+  and `grants`), `rename_device(user_id:, device_id:, label:)` relabels one and
+  `revoke_device(user_id:, device_id:)` ends one with its sessions and the
+  grants issued to it (`Strongroom::DeviceRevocation`). A device exists once a
+  sign-in declared it: pass `device: {id:, label:, kind:}` to `login` (or
+  `strongroom_login` and the other sign-in helpers), with `kind` one of
+  `browser`, `native`, `cli`, `other` and `id` a random value you keep on the
+  device. Strongroom does not authenticate it: a device is a label for listing
+  and revocation, never a reason to skip a second factor.
 - `revoke_sessions(user_id:)` ends every live session of the user in the org
   ("sign out everywhere") and returns how many ended.
 - All three raise `Strongroom::NotFound` for a user outside the namespace,
@@ -929,7 +939,8 @@ end
   never to the submitted one; anything else is your error page
   (`missing_client`, `missing_redirect_uri`, `unknown_client`,
   `redirect_mismatch`, `invalid_request`, `temporarily_unavailable`,
-  `no_browser_session`, `transaction_invalid`, `login_required`). Every
+  `no_browser_session`, `transaction_invalid`, `login_required`,
+  `invalid_device` for a `device` that is not the member's). Every
   redirect carries `iss` (the configured issuer) and `state` only when the
   client sent exactly one. No CORS headers are added.
 - The validated request is an authorization transaction in the adapter's
@@ -941,11 +952,14 @@ end
   rotating the session (the same member) keeps it. If your application logs
   members in or out another way, delete
   `session[Strongroom::Rails::Authentication::DELEGATION_BINDING_KEY]` there too.
-- `strongroom_decide` reads only `transaction` and `decision` (each once) from
-  a form body, needs Rails CSRF (it refuses with forgery protection off), the
-  transaction's own browser and member, consumes the transaction, and calls
-  `/codes` with the member's own session token and the transaction's fields,
-  never the POST's. The `302` is written without `redirect_to`, so Rails does
+- `strongroom_decide` reads only `transaction`, `decision` and an optional
+  `device` (each once) from a form body, needs Rails CSRF (it refuses with
+  forgery protection off), the transaction's own browser and member, consumes
+  the transaction, and calls `/codes` with the member's own session token and
+  the transaction's fields, never the POST's. `device` is the `device_id` of
+  the member's device the tokens go to (a `<select>` of `devices(user_id:)`,
+  say; an empty value means none): Strongroom refuses one that is not theirs, and revoking it ends the
+  grant. The `302` is written without `redirect_to`, so Rails does
   not log the code-bearing `Location`; the Railtie also filters a parameter
   named exactly `code`.
 
@@ -961,9 +975,12 @@ per-process memory store in a multi-process server).
 | Store | Atomic because |
 | --- | --- |
 | `RedisStore.new(redis)` | **recommended** for multi-process apps: its own Redis client or ConnectionPool; `SET NX EX`, then `GETDEL` hands the entry to exactly one caller and is final when it answers (Redis 6.2+ or Valkey) |
-| `CacheStore.new(Rails.cache)` | read, check the binding, then delete; only the caller whose delete answered exactly `true` (or `1`) wins, never Ruby truthiness. Accepted only for backends whose delete was verified (activesupport 8.1.4 source) to report this caller's removal and to be final when it answers, by exact class: `ActiveSupport::Cache::MemoryStore` (one process), `FileStore` (`File.delete`; the loser gets `ENOENT`), `RedisCacheStore` (`UNLINK == 1`) |
+| `CacheStore.new(Rails.cache)` | read, check the binding, then delete; only the caller whose delete answered exactly `true` (or `1`) wins, never Ruby truthiness. Accepted only for backends whose delete was verified (activesupport 8.1.4 source) to report this caller's removal and to be final when it answers, by exact class: `ActiveSupport::Cache::MemoryStore` (one process), `RedisCacheStore` (`UNLINK == 1`) |
 | `CacheStore.new(cache, atomic_delete: ->(name) { ... })` | any other cache, when your callable answers `true` or `1` only for the caller that durably removed `name` |
 | `MemoryStore.new` | a mutex; one process only (tests, single-process apps) |
+
+**FileStore** is refused by default: on macOS (APFS), concurrent deletes of
+one file can each report success, so a consent could be consumed twice.
 
 **Solid Cache** is refused by default: it runs on ActiveRecord and joins any
 database transaction open around the request, so its delete can answer `true`,
@@ -1144,7 +1161,7 @@ The two gems are versioned separately.
 
 ## Local checks (no installs, network or database required)
 
-Tests use `padded_cell` 0.6 with Minitest 6.1 or newer. With compatible gems already installed:
+Tests use `padded_cell` 0.6.1 with Minitest 6.1 or newer. With compatible gems already installed:
 
 ```sh
 rake test

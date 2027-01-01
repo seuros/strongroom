@@ -63,7 +63,10 @@ module Strongroom
         store.consume(id, browser_session)
       end
 
-      def approve(transaction, session_token) = Decision.approve(client, config, transaction, session_token)
+      def approve(transaction, session_token, client_device_id: nil)
+        Decision.approve(client, config, transaction, session_token, client_device_id: client_device_id)
+      end
+
       def deny(transaction) = Decision.deny(config, transaction)
 
       def register(body) = Registration.register(client, body)

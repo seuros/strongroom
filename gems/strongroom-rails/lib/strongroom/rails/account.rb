@@ -100,6 +100,20 @@ module Strongroom
         client.revoke_session(user_id: user_id, family_id: family_id)
       end
 
+      # The user's active devices in the namespace, most recently seen first.
+      def devices(user_id:)
+        client.devices(user_id: user_id)
+      end
+
+      def rename_device(user_id:, device_id:, label:)
+        client.rename_device(user_id: user_id, device_id: device_id, label: label)
+      end
+
+      # Ends a device with its sessions and the grants issued to it.
+      def revoke_device(user_id:, device_id:)
+        client.revoke_device(user_id: user_id, device_id: device_id)
+      end
+
       # Gives the user another username; the old one stays reserved for them.
       def change_username(user_id:, username:)
         client.change_username(user_id: user_id, username: username)

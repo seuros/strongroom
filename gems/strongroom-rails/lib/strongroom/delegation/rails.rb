@@ -86,14 +86,16 @@ module Strongroom
         end
 
         # `POST /oauth/authorize`: the member's decision on the transaction the
-        # form names, applied to that transaction's own fields. The
+        # form names, applied to that transaction's own fields, for the
+        # member's `device` when the form names one. The
         # transaction is bound to this browser and to the member who saw the
         # consent page: after a login switch, or once login or logout dropped
         # the browser nonce, it cannot be consumed.
         def strongroom_decide
           return strongroom_authorization_error("no_browser_session") unless strongroom_delegation_nonce
-          id, decision = strongroom_delegation_form
-          unless request.post? && %w[approve deny].include?(decision) && strongroom_delegation_csrf_verified?
+          id, decision, device = strongroom_delegation_form
+          unless request.post? && %w[approve deny].include?(decision) && device != :invalid &&
+              strongroom_delegation_csrf_verified?
             return strongroom_authorization_error("transaction_invalid")
           end
           member = strongroom_delegation_member or return strongroom_authorization_error("login_required")
@@ -109,7 +111,7 @@ module Strongroom
           return strongroom_delegation_redirect(strongroom_delegation.deny(transaction).location) if decision == "deny"
           session_token = strongroom_delegation_session_token
           return strongroom_authorization_error("login_required") unless session_token
-          outcome = strongroom_delegation.approve(transaction, session_token)
+          outcome = strongroom_delegation.approve(transaction, session_token, client_device_id: device)
           return strongroom_delegation_redirect(outcome.location) if outcome.is_a?(Delegation::Authorization::Redirect)
           strongroom_authorization_error(outcome.error)
         end
@@ -164,13 +166,16 @@ module Strongroom
           Digest::SHA256.hexdigest("strongroom:delegation-browser:v2:#{nonce}\0#{member}")
         end
 
-        # `transaction` and `decision`, each exactly once, from a form body.
+        # `transaction` and `decision`, each exactly once, from a form body,
+        # then `device`: nil when absent or empty, `:invalid` unless one canonical UUID.
         def strongroom_delegation_form
           return [] unless request.media_type == "application/x-www-form-urlencoded"
           body = request.raw_post.to_s
           return [] if body.bytesize > MAX_FORM_BYTES
           pairs = Form.pairs(body)
-          %w[transaction decision].map { (value = Form.single(pairs, it)).is_a?(String) ? value : nil }
+          device = Form.single(pairs, "device").presence
+          device = :invalid unless device.nil? || (device.match?(Client::UUID) && device != Client::NIL_UUID)
+          %w[transaction decision].map { (value = Form.single(pairs, it)).is_a?(String) ? value : nil } << device
         end
 
         # The application's CSRF proof, which must be on: a consent cannot be

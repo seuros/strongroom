@@ -150,14 +150,21 @@ class DelegationRailsTest < Minitest::Test
     refute_includes cookie, page["transaction"]
     code = secret("sra1_")
     @service_transport.push(response(status: 201, data: {"code" => code, "expires_at" => "2099-01-01T00:00:00Z"}))
-    reply = decide(page["transaction"], "approve",
-      extra: {redirect_uri: "https://evil.test/cb", scope: "mcp mcp:write", client_id: "other", resource: "https://evil.test"})
+    device = SecureRandom.uuid
+    ["not-a-uuid", Strongroom::Client::NIL_UUID].each do |bad|
+      assert_equal [400, {"error" => "transaction_invalid"}],
+        [decide(page["transaction"], "approve", extra: {device: bad}).status, json],
+        "a malformed device leaves the transaction in place"
+    end
+    reply = decide(page["transaction"], "approve", extra: {redirect_uri: "https://evil.test/cb",
+      scope: "mcp mcp:write", client_id: "other", resource: "https://evil.test", device: device})
     assert_equal 302, reply.status
     assert_equal "#{REDIRECT}?code=#{code}&state=xyz&iss=https%3A%2F%2Fwww.example.com", reply.headers["location"]
     assert_equal "no-store", reply.headers["cache-control"]
     sent = JSON.parse(@service_transport.requests.last[:body])
     assert_equal({"session_token" => @users_transport.token, "client_id" => CLIENT, "redirect_uri" => REDIRECT,
-                  "resource" => RESOURCE, "code_challenge" => CHALLENGE, "approved_scope" => "mcp"}, sent)
+                  "resource" => RESOURCE, "code_challenge" => CHALLENGE, "approved_scope" => "mcp",
+                  "client_device_id" => device}, sent)
     requests = @service_transport.requests.size
     assert_equal [400, {"error" => "transaction_invalid"}], [decide(page["transaction"], "approve").status, json],
       "a transaction is consumed once"
@@ -173,7 +180,7 @@ class DelegationRailsTest < Minitest::Test
     assert_equal 200, login.status
     page = consent
     requests = @service_transport.requests.size
-    reply = decide(page["transaction"], "deny")
+    reply = decide(page["transaction"], "deny", extra: {device: ""})
     assert_equal 302, reply.status
     assert_equal "#{REDIRECT}?error=access_denied&state=xyz&iss=https%3A%2F%2Fwww.example.com", reply.headers["location"]
     assert_equal requests, @service_transport.requests.size

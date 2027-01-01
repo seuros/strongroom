@@ -6,6 +6,7 @@ require "uri"
 module Strongroom
   class Client
     UUID = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
+    NIL_UUID = "00000000-0000-0000-0000-000000000000"
     TIMESTAMP = /\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})\z/
     MICROSECOND = Rational(1, 1_000_000)
     ISSUER = /\A[a-z][a-z0-9+.-]*:[!-~]{1,255}\z/
@@ -29,6 +30,9 @@ module Strongroom
     LOGIN = {"session_id" => :uuid, "user_id" => :uuid, "expires_at" => :timestamp,
              "identity_verified" => :boolean}.freeze
     METADATA = LOGIN.merge("org_id" => :uuid, "app_id" => :uuid).freeze
+    # Present only when a login declared a device; nil when it was not linked.
+    DEVICE_ID = {"device_id" => :uuid_or_nil}.freeze
+    DEVICE_KINDS = %w[browser native cli other].freeze
     SERVICE_KEY_HEADER = "X-Strongroom-Service-Key"
     AUDIENCE = /\A[a-z][a-z0-9._-]{0,63}\z/
     COMPACT_JWS = /\A[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\z/
@@ -76,11 +80,16 @@ module Strongroom
     # Whether this client can reach the namespace's service API.
     def service? = !@service_key.nil?
 
-    def login(identity:, password:, identity_kind: "email")
+    # Pass `device: {id:, label:, kind:}` (kind: browser, native, cli or
+    # other) on the call that completes the sign-in, second factor included.
+    # `id` is a random value you keep on the device. A revoked device still
+    # signs in, with a nil `device_id`.
+    def login(identity:, password:, identity_kind: "email", device: nil)
       unless [identity, password, identity_kind].all? { |value| value.is_a?(String) }
         raise InvalidRequest, "credentials must be strings"
       end
-      body = json_body({identity_kind: identity_kind, identity: identity, password: password}, "login")
+      fields = on_device({identity_kind: identity_kind, identity: identity, password: password}, device)
+      body = json_body(fields, "login")
       login_answer(request(:post, "auth/login", body: body, status: [200, 202]))
     end
 
@@ -98,14 +107,14 @@ module Strongroom
       raise ProtocolError, "invalid OIDC login response", cause: nil
     end
 
-    def complete_oidc_login(provider:, transaction:, state:, code: nil, error: nil)
+    def complete_oidc_login(provider:, transaction:, state:, code: nil, error: nil, device: nil)
       fields = {transaction: transaction, state: state, code: code, error: error}.compact
       unless transaction.is_a?(String) && state.is_a?(String) &&
           fields.values.all? { |v| v.is_a?(String) && !v.empty? } && fields.size == 3
         raise InvalidRequest, "invalid OIDC callback"
       end
       login_answer(request(:post, "#{managed_oidc_path(provider)}/complete",
-        body: json_body(fields, "OIDC callback"), status: [200, 202]))
+        body: json_body(on_device(fields, device), "OIDC callback"), status: [200, 202]))
     end
 
     private def managed_oidc_path(provider)
@@ -118,8 +127,8 @@ module Strongroom
     # Redeems an ID token the application obtained and whose `nonce` it kept
     # server-side. Returns an `IssuedSession`, or `MfaRequired` when the
     # account holds a second factor.
-    def federated_login(provider:, id_token:, nonce:)
-      body = oidc_body(provider, id_token, nonce)
+    def federated_login(provider:, id_token:, nonce:, device: nil)
+      body = oidc_body(provider, id_token, nonce, **on_device({}, device))
       login_answer(request(:post, "auth/oidc", body: body, status: [200, 202]))
     end
 
@@ -176,10 +185,11 @@ module Strongroom
       def marshal_dump = raise(TypeError, "MFA challenges must not be serialized")
     end
 
-    def submit_mfa(challenge:, code:)
+    def submit_mfa(challenge:, code:, device: nil)
       challenge = mfa_challenge(challenge)
       raise InvalidRequest, "invalid MFA proof" unless code.is_a?(String) && code.bytesize <= MFA_CODE_BYTES
-      authenticated(request(:post, "auth/mfa", body: json_body({challenge: challenge, code: code}, "MFA")))
+      fields = on_device({challenge: challenge, code: code}, device)
+      authenticated(request(:post, "auth/mfa", body: json_body(fields, "MFA")))
     end
 
     # Starts TOTP enrollment for `token`'s member and returns a redacted
@@ -229,8 +239,8 @@ module Strongroom
 
     # Returns the `IssuedSession` a verified login assertion opens. A passkey
     # login is already multi-factor: it never answers `MfaRequired`.
-    def finish_passkey_login(ceremony:, assertion:)
-      body = json_body(ceremony_proof(ceremony, assertion), "passkey login")
+    def finish_passkey_login(ceremony:, assertion:, device: nil)
+      body = json_body(on_device(ceremony_proof(ceremony, assertion), device), "passkey login")
       authenticated(request(:post, "auth/passkey/finish", body: body, refusable: true))
     end
 
@@ -239,8 +249,8 @@ module Strongroom
       passkey_options("auth/mfa/passkey/begin", {challenge: mfa_challenge(challenge)})
     end
 
-    def finish_passkey_factor(challenge:, ceremony:, assertion:)
-      fields = {challenge: mfa_challenge(challenge)}.merge(ceremony_proof(ceremony, assertion))
+    def finish_passkey_factor(challenge:, ceremony:, assertion:, device: nil)
+      fields = on_device({challenge: mfa_challenge(challenge)}.merge(ceremony_proof(ceremony, assertion)), device)
       authenticated(request(:post, "auth/mfa/passkey/finish", body: json_body(fields, "passkey factor"),
         refusable: true))
     end
@@ -288,7 +298,7 @@ module Strongroom
 
     def authenticated(response)
       issue(response) do |token|
-        declared = object(response, LOGIN)
+        declared = object(response, LOGIN, optional: DEVICE_ID)
         current = session(token: token)
         raise ProtocolError, "inconsistent authentication response" unless same_login?(declared, current)
         current
@@ -337,6 +347,17 @@ module Strongroom
       name.valid_encoding? && !name.match?(/\A[[:space:]]*\z/) && !name.match?(/\p{Cc}/)
     end
 
+    # `fields` with the declared device, checked against the kernel's bounds.
+    def on_device(fields, device)
+      return fields if device.nil?
+      id, label, kind = device.values_at(:id, :label, :kind) if device.is_a?(Hash) && device.size == 3
+      unless [id, label].all? { it.is_a?(String) && (1..128).cover?(it.bytesize) && it.valid_encoding? && !it.match?(/[[:cntrl:]]/) } &&
+          DEVICE_KINDS.include?(kind.to_s)
+        raise InvalidRequest, "device: must be {id:, label:, kind:}, kind one of #{DEVICE_KINDS.join(", ")}"
+      end
+      fields.merge(device: {id: id, label: label, kind: kind.to_s})
+    end
+
     # A JSON body within the kernel's 16 KiB request bound.
     def json_body(fields, what)
       body = JSON.generate(fields)
@@ -346,7 +367,7 @@ module Strongroom
       raise InvalidRequest, "invalid #{what} payload", cause: nil
     end
     private :authenticated, :passkey_options, :step_up_proof, :ceremony_proof, :mfa_challenge, :mfa_code?,
-      :ceremony?, :passkey_name?, :json_body
+      :ceremony?, :passkey_name?, :json_body, :on_device
 
     def session(token:)
       metadata(request(:get, "me", token: Token.coerce(token)))
@@ -553,6 +574,52 @@ module Strongroom
       object(response, {"revoked" => :boolean})["revoked"]
     end
 
+    DEVICE = {"device_id" => :uuid, "external_id" => :string, "label" => :string, "kind" => :string,
+              "created_at" => :timestamp, "last_seen_at" => :timestamp, "sessions" => :count,
+              "grants" => :count}.freeze
+    private_constant :DEVICE
+
+    # The active devices of `user_id` in the namespace, most recently seen
+    # first, at most 100: a `Strongroom::Device` each.
+    def devices(user_id:)
+      raise InvalidRequest, "user_id must be a canonical UUID" unless canonical_uuid?(user_id)
+      listed = parse(service_request(:get, "devices?user_id=#{user_id}", statuses: [200]))
+      unless listed.is_a?(Hash) && listed.keys == ["devices"] && listed["devices"].is_a?(Array) &&
+          listed["devices"].size <= 100 && listed["devices"].all? { |entry|
+            entry.is_a?(Hash) && entry.keys.sort == DEVICE.keys.sort && DEVICE.all? { |key, kind| kind?(entry[key], kind) }
+          }
+        raise ProtocolError, "invalid service response"
+      end
+      listed["devices"].map { |entry|
+        Device.new(**entry.to_h { |key, value|
+          [key.to_sym, (DEVICE[key] == :timestamp) ? timestamp(value) : value.freeze]
+        })
+      }.freeze
+    end
+
+    # Gives a device another label (1 to 128 bytes). Whether it changed.
+    def rename_device(user_id:, device_id:, label:)
+      unless canonical_uuid?(user_id) && canonical_uuid?(device_id) && label.is_a?(String)
+        raise InvalidRequest, "user_id and device_id must be canonical UUIDs and label a string"
+      end
+      response = service_request(:post, "devices/labels",
+        body: json_body({user_id: user_id, device_id: device_id, label: label}, "device"), statuses: [200])
+      object(response, {"changed" => :boolean})["changed"]
+    end
+
+    # Ends a device for good: its sessions, the delegated grants issued to it
+    # and its pending codes, at once. The same `id` is never linked again.
+    # Returns a `Strongroom::DeviceRevocation`. `Busy` as for `suspend`.
+    def revoke_device(user_id:, device_id:)
+      unless canonical_uuid?(user_id) && canonical_uuid?(device_id)
+        raise InvalidRequest, "user_id and device_id must be canonical UUIDs"
+      end
+      response = service_request(:post, "devices/revocations",
+        body: JSON.generate(user_id: user_id, device_id: device_id), statuses: [200])
+      values = object(response, {"revoked" => :boolean, "revoked_sessions" => :count, "revoked_grants" => :count})
+      DeviceRevocation.new(**values.transform_keys(&:to_sym))
+    end
+
     # Imports one account with a pre-hashed password (bcrypt or Argon2id), keyed
     # by your `source` and `external_id`, as `strongroom-admin provision` does;
     # the namespace needs `import = true`. Every state is explicit: the kernel
@@ -617,14 +684,16 @@ module Strongroom
     private_constant :LIVE_SESSION
 
     def live_session(entry)
-      unless entry.is_a?(Hash) && entry.keys.sort == LIVE_SESSION && canonical_uuid?(entry["session_id"]) &&
+      unless entry.is_a?(Hash) && (entry.keys - ["device_id"]).sort == LIVE_SESSION &&
+          kind?(entry["device_id"], :uuid_or_nil) && canonical_uuid?(entry["session_id"]) &&
           canonical_uuid?(entry["family_id"]) && entry["amr"].is_a?(Array) && entry["amr"].size <= 8 &&
           entry["amr"].all? { it.is_a?(String) && it.match?(/\A[a-z0-9_]{1,32}\z/) }
         raise ProtocolError, "invalid service response"
       end
       LiveSession.new(session_id: entry["session_id"].freeze, family_id: entry["family_id"].freeze,
         signed_in_at: timestamp(entry["signed_in_at"]), rotated_at: entry["rotated_at"]&.then { timestamp(it) },
-        expires_at: timestamp(entry["expires_at"]), amr: entry["amr"].map { it.dup.freeze }.freeze)
+        expires_at: timestamp(entry["expires_at"]), amr: entry["amr"].map { it.dup.freeze }.freeze,
+        device_id: entry["device_id"].freeze)
     end
 
     def account_change(suffix, user_id, state)
@@ -672,6 +741,7 @@ module Strongroom
 
     def same_login?(declared, current)
       declared["session_id"] == current.session_id && declared["user_id"] == current.user_id &&
+        (!declared.key?("device_id") || declared["device_id"] == current.device_id) &&
         declared["identity_verified"] == current.identity_verified &&
         same_instant?(declared["expires_at"], current.expires_at)
     end
@@ -709,7 +779,7 @@ module Strongroom
     end
 
     def canonical_uuid?(value)
-      value.is_a?(String) && value.match?(UUID) && value != "00000000-0000-0000-0000-000000000000"
+      value.is_a?(String) && value.match?(UUID) && value != NIL_UUID
     end
 
     def request(method, suffix, token: nil, body: nil, status: 200, refusable: false)
@@ -834,11 +904,13 @@ module Strongroom
       raise ProtocolError, "invalid authentication response", cause: nil
     end
 
-    # Exactly `schema`'s keys, each of its kind; timestamps parsed.
-    def object(response, schema)
+    # Exactly `schema`'s keys, each of its kind, plus any of `optional`'s;
+    # timestamps parsed.
+    def object(response, schema, optional: {})
       result = parse(response)
-      unless result.is_a?(Hash) && result.keys.sort == schema.keys.sort &&
-          schema.all? { |key, kind| kind?(result[key], kind) }
+      unless result.is_a?(Hash) && (result.keys - optional.keys).sort == schema.keys.sort &&
+          schema.all? { |key, kind| kind?(result[key], kind) } &&
+          optional.all? { |key, kind| !result.key?(key) || kind?(result[key], kind) }
         raise ProtocolError, "invalid authentication response"
       end
       result.to_h { |key, value| [key, schema[key] == :timestamp ? timestamp(value) : value] }
@@ -858,14 +930,15 @@ module Strongroom
     end
 
     def metadata(response)
-      values = object(response, METADATA)
+      values = object(response, METADATA, optional: DEVICE_ID)
       unless values["org_id"] == org_id && values["app_id"] == app_id
         raise ProtocolError, "unexpected session audience"
       end
       expiry = values.fetch("expires_at")
       raise Unauthorized, "session expired" unless expiry > Time.now
       Session.new(session_id: values["session_id"].freeze, user_id: values["user_id"].freeze,
-                  org_id: org_id, app_id: app_id, expires_at: expiry, identity_verified: values["identity_verified"])
+                  org_id: org_id, app_id: app_id, expires_at: expiry, identity_verified: values["identity_verified"],
+                  device_id: values["device_id"].freeze)
     end
 
     EVENT = {"id" => :uuid, "type" => :string, "user_id" => :uuid_or_nil, "identity_id" => :uuid_or_nil,

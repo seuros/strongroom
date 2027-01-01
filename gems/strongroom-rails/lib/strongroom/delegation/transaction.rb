@@ -130,11 +130,12 @@ module Strongroom
     #   which refuses while any ActiveRecord transaction is open on the thread.
     # - Memcached (MemCacheStore): its answer is Dalli's `delete`, whose
     #   semantics are not verified here; pass `atomic_delete:` if you have.
+    # - FileStore: on macOS (APFS), concurrent `unlink` calls on the same path
+    #   can each succeed.
     class CacheStore
       # Read from each backend's source (activesupport 8.1.4).
       VERIFIED_BACKENDS = {
         "ActiveSupport::Cache::MemoryStore" => "MemoryStore#delete_entry: Hash#delete under the store's monitor, !!payload",
-        "ActiveSupport::Cache::FileStore" => "FileStore#delete_entry: File.delete; a racer that lost gets ENOENT and false",
         "ActiveSupport::Cache::RedisCacheStore" => "RedisCacheStore#delete_entry: c.unlink(key) == 1, autocommitted"
       }.freeze
 
@@ -319,20 +320,25 @@ module Strongroom
 
       # The member approved: the `Location` carrying their code, asked of
       # Strongroom with the transaction's own fields and the member's own
-      # session token, never with anything the consent form posted. A refusal
-      # attributable to the request is sent back as an OAuth error; otherwise
-      # a `LocalError` (`login_required` or `temporarily_unavailable`).
-      def approve(client, config, transaction, session_token)
+      # session token. `client_device_id:` is the member's device the grant
+      # is for, which Strongroom checks. A refusal attributable to the
+      # request is sent back as an OAuth error; otherwise a `LocalError`
+      # (`login_required`, `invalid_device` or `temporarily_unavailable`).
+      def approve(client, config, transaction, session_token, client_device_id: nil)
         request = transaction.request
         issued = client.issue_code(session_token: session_token, client_id: request.client_id,
           redirect_uri: request.redirect_uri, resource: request.resource, code_challenge: request.code_challenge,
-          approved_scope: request.scope)
+          approved_scope: request.scope, client_device_id: client_device_id)
         location(config, request, [["code", issued.code.reveal]])
       rescue Unauthorized
         Authorization::LocalError.new(error: "login_required")
       rescue InvalidTarget
         location(config, request, [["error", "invalid_target"]])
-      rescue InvalidClient, InvalidRequest
+      rescue InvalidRequest => refused
+        # A device that is not the member's is the consent page's mistake.
+        return Authorization::LocalError.new(error: "invalid_device") if refused.reason == "invalid_device"
+        location(config, request, [["error", "invalid_request"]])
+      rescue InvalidClient
         location(config, request, [["error", "invalid_request"]])
       rescue Strongroom::Error
         Authorization::LocalError.new(error: "temporarily_unavailable")

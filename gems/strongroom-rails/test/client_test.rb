@@ -79,6 +79,36 @@ class ClientTest < Minitest::Test
     assert_equal({"challenge" => challenge, "code" => "123456"}, JSON.parse(transport.requests[1][:body]))
   end
 
+  DEVICE = "00000000-0000-7000-8000-0000000000d1"
+
+  def test_a_declared_device_travels_with_the_login_and_names_the_session
+    device = {id: "phone-1", label: "Pixel 9", kind: :native}
+    transport = QueueTransport.new(
+      response(data: fixture("login").merge("device_id" => DEVICE), headers: issued_headers),
+      response(data: fixture("session").merge("device_id" => DEVICE))
+    )
+    issued = client(transport).login(identity: "synthetic@example.test", password: "test-password", device: device)
+    assert_equal DEVICE, issued.session.device_id
+    assert_equal({"id" => "phone-1", "label" => "Pixel 9", "kind" => "native"},
+      JSON.parse(transport.requests.first[:body])["device"])
+    # Declared but not linked (a revoked device): signed in, on no device.
+    transport = QueueTransport.new(
+      response(data: fixture("login").merge("device_id" => nil), headers: issued_headers),
+      response(data: fixture("session"))
+    )
+    issued = client(transport).login(identity: "synthetic@example.test", password: "test-password", device: device)
+    assert_nil issued.session.device_id
+    [{id: "", label: "x", kind: "cli"}, {id: "x", label: "x", kind: "toaster"}, {id: "x", label: "x"},
+      {id: "x", label: "a\nb", kind: "cli"}, {"id" => "x", :label => "x", :kind => "cli"},
+      {id: "x", label: "\xff", kind: "cli"}, "phone-1"].each do |bad|
+      assert_raises(Strongroom::InvalidRequest, bad.inspect) do
+        client(QueueTransport.new).login(identity: "a@example.test", password: "p", device: bad)
+      end
+    end
+    transport = QueueTransport.new(response(data: fixture("session").merge("device_id" => "nope")))
+    assert_raises(Strongroom::ProtocolError) { client(transport).session(token: wire) }
+  end
+
   def test_login_confirms_audience_and_never_returns_credentials_as_metadata
     transport = QueueTransport.new(
       response(data: fixture("login"), headers: issued_headers),

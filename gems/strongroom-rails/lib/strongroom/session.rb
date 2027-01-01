@@ -3,7 +3,11 @@
 require "time"
 
 module Strongroom
-  Session = Data.define(:session_id, :user_id, :org_id, :app_id, :expires_at, :identity_verified)
+  # `device_id` is the device the sign-in was linked to, nil unless the login
+  # declared one.
+  Session = Data.define(:session_id, :user_id, :org_id, :app_id, :expires_at, :identity_verified, :device_id) do
+    def initialize(device_id: nil, **rest) = super
+  end
   Subject = Data.define(:issuer, :namespace, :org_id, :app_id, :user_id)
 
   # A registration's receipt. `created` is false for an exact replay, which
@@ -29,7 +33,21 @@ module Strongroom
   # presents it), `family_id` the sign-in, constant across rotations and what
   # `revoke_session` takes. `rotated_at` is nil until the first rotation;
   # `amr` is how it authenticated ("pwd", then "otp" or "recovery").
-  LiveSession = Data.define(:session_id, :family_id, :signed_in_at, :rotated_at, :expires_at, :amr)
+  # `device_id` is the device the sign-in was linked to, or nil.
+  LiveSession = Data.define(:session_id, :family_id, :signed_in_at, :rotated_at, :expires_at, :amr, :device_id) do
+    def initialize(device_id: nil, **rest) = super
+  end
+
+  # One active device of a member: where they sign in, as a login declared it
+  # (`device: {id:, label:, kind:}`). `external_id` is the `id` your
+  # application gave it; `sessions` and `grants` count what is live on it.
+  # Strongroom does not authenticate a device: it is a label for listing and
+  # revocation, never a reason to trust a sign-in.
+  Device = Data.define(:device_id, :external_id, :label, :kind, :created_at, :last_seen_at, :sessions, :grants)
+
+  # What revoking a device ended. `revoked` is false for a device that is not
+  # the member's or was revoked already.
+  DeviceRevocation = Data.define(:revoked, :revoked_sessions, :revoked_grants)
 
   # An import's receipt. `created` is false for an exact replay, which changed
   # nothing.

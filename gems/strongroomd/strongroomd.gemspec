@@ -33,7 +33,7 @@ Gem::Specification.new do |spec|
     "bug_tracker_uri" => "#{repository}/issues",
     "rubygems_mfa_required" => "true"
   }
-  spec.add_development_dependency "minitest", "~> 6.0"
-  spec.add_development_dependency "padded_cell", "~> 0.6"
-  spec.add_development_dependency "rake", "~> 13.0"
+  spec.add_development_dependency "minitest", "~> 6.1"
+  spec.add_development_dependency "padded_cell", "~> 0.6.1"
+  spec.add_development_dependency "rake", "~> 13.4"
 end

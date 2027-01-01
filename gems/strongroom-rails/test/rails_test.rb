@@ -228,7 +228,9 @@ class RailsAdapterTest < Minitest::Test
   def test_account_control_needs_only_the_service_key
     user = fixture("session")["user_id"]
     service = service_transport(response(data: {"state" => "Suspended", "changed" => true, "revoked_sessions" => 1}),
-      response(data: {"state" => "Active", "changed" => true}), response(data: {"revoked_sessions" => 0}))
+      response(data: {"state" => "Active", "changed" => true}), response(data: {"revoked_sessions" => 0}),
+      response(data: {"devices" => []}), response(data: {"changed" => true}),
+      response(data: {"revoked" => true, "revoked_sessions" => 1, "revoked_grants" => 0}))
     keyed = client(QueueTransport.new, namespace: "staff", org_id: SecureRandom.uuid, app_id: SecureRandom.uuid,
       service: service)
     staff = Strongroom::Rails::Account.new(client: keyed, table: "staff", model: SyntheticStaff,
@@ -236,7 +238,11 @@ class RailsAdapterTest < Minitest::Test
     assert_equal 1, staff.suspend(user_id: user).revoked_sessions
     assert staff.reinstate(user_id: user).changed
     assert_equal 0, staff.revoke_sessions(user_id: user)
-    assert_equal %w[suspensions reinstatements revocations].map { "/accounts/staff/service/#{it}" },
-      service.requests.map { it[:path] }
+    device = SecureRandom.uuid
+    assert_empty staff.devices(user_id: user)
+    assert staff.rename_device(user_id: user, device_id: device, label: "Desk")
+    assert staff.revoke_device(user_id: user, device_id: device).revoked
+    assert_equal %w[suspensions reinstatements revocations devices devices/labels devices/revocations]
+      .map { "/accounts/staff/service/#{it}" }, service.requests.map { it[:path].split("?").first }
   end
 end

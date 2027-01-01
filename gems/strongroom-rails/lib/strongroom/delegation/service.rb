@@ -72,11 +72,18 @@ module Strongroom
       # `POST /codes`: a code for the member's consent, with their own session
       # token and the fields of the validated authorization transaction.
       # `InvalidSession`, `InvalidClient`, `InvalidTarget`, `InvalidRequest`.
-      def issue_code(session_token:, client_id:, redirect_uri:, resource:, code_challenge:, approved_scope:)
+      # `client_device_id:` names the member's device the grant is for (a
+      # `Strongroom::Device#device_id`): revoking that device ends the grant.
+      def issue_code(session_token:, client_id:, redirect_uri:, resource:, code_challenge:, approved_scope:,
+        client_device_id: nil)
         fields = {client_id: client_id, redirect_uri: redirect_uri, code_challenge: code_challenge,
                   approved_scope: approved_scope}
         strings!(fields)
+        unless client_device_id.nil? || canonical_uuid?(client_device_id)
+          raise InvalidRequest, "client_device_id must be a canonical UUID"
+        end
         body = {session_token: session_wire(session_token)}.merge(with_resource(fields, resource, after: :redirect_uri))
+        body[:client_device_id] = client_device_id if client_device_id
         values = delegation_post("codes", body, statuses: [201], schema: {"code" => :string, "expires_at" => :timestamp})
         IssuedCode.new(code: Secret.new(values[:code], prefix: "sra1_"), expires_at: values[:expires_at])
       end
@@ -121,7 +128,7 @@ module Strongroom
       # `GET /grants`: one page of the member's live grants, oldest first.
       def grants(user_id:, limit: nil, cursor: nil)
         result = list("delegation/grants", user_id, limit, cursor, "grants")
-        GrantPage.new(grants: result.fetch(:items).map { |item| GrantItem.new(**shaped(item, GRANT_ITEM)) }.freeze,
+        GrantPage.new(grants: result.fetch(:items).map { |item| GrantItem.new(**with_device_id(item, GRANT_ITEM)) }.freeze,
           next_cursor: result.fetch(:next_cursor))
       end
 
@@ -289,10 +296,16 @@ module Strongroom
 
       def principal(result)
         schema = ACTIVE.fetch(result["kind"]) { raise ProtocolError, "invalid delegation response" }
-        values = shaped(result, schema)
-        Principal.new(kind: values[:kind].to_sym, user_id: values[:user_id], grant_id: values[:grant_id],
+        values = with_device_id(result, schema)
+        Principal.new(device_id: values[:device_id], kind: values[:kind].to_sym, user_id: values[:user_id], grant_id: values[:grant_id],
           client_id: values[:client_id], token_id: values[:token_id], scope: values[:scope],
           expires_at: values[:expires_at], identity_verified: values[:identity_verified])
+      end
+
+      # `shaped`, for an answer that names a device only when it has one.
+      def with_device_id(value, schema)
+        schema = schema.merge("device_id" => :uuid) if value.is_a?(Hash) && value.key?("device_id")
+        shaped(value, schema)
       end
 
       # Exactly `schema`'s keys, each of its kind; symbol keys, frozen values,

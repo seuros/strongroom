@@ -20,7 +20,7 @@ class RealBackendValidation
   def initialize(package_only: false)
     @package_only, @secrets = package_only, []
     return if @package_only
-    gem "pg", "~> 1.6"
+    gem "pg", "~> 1.7", ">= 1.7.1"
     require "pg"
     @url = ENV.fetch("STRONGROOM_TEST_DATABASE_URL", "")
     raise IntegrationFailure, "an explicit disposable PostgreSQL URL is required" unless @url.match?(/\Apostgres(?:ql)?:\/\//)
@@ -249,9 +249,10 @@ class RealBackendValidation
       .to_h { |outcome, count| [outcome, Integer(count, 10)] }
     others = reply.body.scan(/^(strongroom_[a-z_]+_total) (\d+)$/).to_h { |name, count| [name, Integer(count, 10)] }
     # Two wrong passwords, the identity budget's burst, an unverified login, a
-    # suspended one and four old passwords after a change or recovery.
+    # suspended one and four old passwords after a change or recovery. Three
+    # of the successes are the device test's.
     refusals = 7 + @limits.fetch("identity_burst")
-    expected = {"success" => 19, "refused" => refusals, "invalid" => 0, "forbidden" => 1,
+    expected = {"success" => 22, "refused" => refusals, "invalid" => 0, "forbidden" => 1,
                 "throttled_client" => 0, "throttled_global" => 0, "throttled_identity" => 1,
                 "busy" => 0, "unavailable" => 0, "error" => 0}
     unless logins == expected && !others.empty? && others.values.all?(&:zero?)
@@ -277,14 +278,15 @@ class RealBackendValidation
                         "strongroom_account_control_total:suspended" => 1,
                         "strongroom_account_control_total:unchanged" => 1,
                         "strongroom_account_control_total:reinstated" => 1,
-                        "strongroom_account_control_total:revoked" => 1,
+                        "strongroom_account_control_total:revoked" => 2,
+                        "strongroom_account_control_total:renamed" => 1,
                         "strongroom_account_control_total:refused" => 1,
                         "strongroom_import_total:created" => 1, "strongroom_import_total:replayed" => 1,
                         "strongroom_import_total:replaced" => 1, "strongroom_import_total:refused" => 1}
     unless service == expected_service
       raise IntegrationFailure, "service metrics #{service} differ from the expected #{expected_service}"
     end
-    puts "Metrics verified: 19 logins, #{refusals} refusals, 1 forbidden, 1 identity throttle, " \
+    puts "Metrics verified: 22 logins, #{refusals} refusals, 1 forbidden, 1 identity throttle, " \
       "no client/global throttles, busy answers, timeouts or errors; registration, link, recovery and " \
       "password change outcomes exact."
   end

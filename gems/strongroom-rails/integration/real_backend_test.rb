@@ -258,6 +258,29 @@ class RealBackendRegistrationTest < Minitest::Test
     assert_equal %w[AccountSuspend AccountReinstate], types & %w[AccountSuspend AccountReinstate]
   end
 
+  def test_devices_are_declared_at_login_listed_relabelled_and_revoked
+    users, data = service_client, account_data("users")
+    user = data.fetch("user_id")
+    login = ->(device) { users.login(identity: data.fetch("identity"), password: data.fetch("password"), device: device) }
+    laptop = login.({id: "rails-laptop", label: "Work laptop", kind: "browser"})
+    phone = login.({id: "rails-phone", label: "Pixel 9", kind: "native"})
+    assert_equal phone.session.device_id, users.session(token: phone.token).device_id
+    assert users.rename_device(user_id: user, device_id: phone.session.device_id, label: "My phone")
+    assert_equal [[phone.session.device_id, "rails-phone", "My phone", "native", 1],
+                  [laptop.session.device_id, "rails-laptop", "Work laptop", "browser", 1]],
+      users.devices(user_id: user).map { [it.device_id, it.external_id, it.label, it.kind, it.sessions] }
+    assert_equal Strongroom::DeviceRevocation.new(revoked: true, revoked_sessions: 1, revoked_grants: 0),
+      users.revoke_device(user_id: user, device_id: phone.session.device_id)
+    assert_raises(Strongroom::Unauthorized) { users.session(token: phone.token) }
+    assert_equal laptop.session, users.session(token: laptop.token), "the other device stays signed in"
+    # A revoked device still signs in, unlinked: it is a label, never a gate.
+    again = login.({id: "rails-phone", label: "Pixel 9", kind: "native"})
+    assert_nil again.session.device_id
+    assert_equal [laptop.session.device_id], users.devices(user_id: user).map(&:device_id)
+    [again, laptop].each { assert_nil users.logout(token: it.token) }
+    assert_includes feed_of(users, user, until_type: "DeviceRevoked"), "DeviceRevoked"
+  end
+
   def test_an_import_logs_in_and_takes_only_conditional_replacements
     users = service_client
     # Ruby bcrypt vectors, cost 04, for "legacy-pässword" and "replaced-pässword".

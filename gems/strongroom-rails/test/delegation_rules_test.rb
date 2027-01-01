@@ -186,6 +186,7 @@ class DelegationRulesTest < Minitest::Test
       response(status: 401, data: {"error" => "invalid_session"}),
       response(status: 400, data: {"error" => "invalid_target"}),
       response(status: 401, data: {"error" => "invalid_client"}),
+      response(status: 400, data: {"error" => "invalid_device"}),
       response(status: 503, data: {"error" => "server busy"}))
     c = client(QueueTransport.new, service: service)
     transaction = D::Transaction.start(validated, "b", member: USER)
@@ -196,9 +197,11 @@ class DelegationRulesTest < Minitest::Test
     assert_equal "login_required", D::Decision.approve(c, config, transaction, wire).error
     assert_includes D::Decision.approve(c, config, transaction, wire).location, "error=invalid_target"
     assert_includes D::Decision.approve(c, config, transaction, wire).location, "error=invalid_request"
+    assert_equal "invalid_device",
+      D::Decision.approve(c, config, transaction, wire, client_device_id: SecureRandom.uuid).error
     assert_equal "temporarily_unavailable", D::Decision.approve(c, config, transaction, wire).error
     assert_equal "login_required", D::Decision.approve(c, config, transaction, "sr1_not-a-session").error
-    assert_equal 5, service.requests.size
+    assert_equal 6, service.requests.size
     assert_equal "#{REDIRECT}?error=access_denied&iss=https%3A%2F%2Frog.usaid.com",
       D::Decision.deny(config, D::Transaction.start(validated(state: nil), "b", member: USER)).location
   end
@@ -321,8 +324,12 @@ class DelegationRulesTest < Minitest::Test
     subclass = Class.new(ActiveSupport::Cache::MemoryStore) { def delete(*) = true }
     assert_raises(Strongroom::ConfigurationError, "a subclass may change delete") { D::CacheStore.new(subclass.new) }
     assert_raises(Strongroom::ConfigurationError) { D::CacheStore.new(subclass.new, atomic_delete: :nope) }
-    assert_equal %w[ActiveSupport::Cache::FileStore ActiveSupport::Cache::MemoryStore ActiveSupport::Cache::RedisCacheStore],
+    assert_equal %w[ActiveSupport::Cache::MemoryStore ActiveSupport::Cache::RedisCacheStore],
       D::CacheStore::VERIFIED_BACKENDS.keys.sort
+    # File.delete is not a single winner everywhere (concurrent unlink on APFS).
+    Dir.mktmpdir do |directory|
+      assert_raises(Strongroom::ConfigurationError) { D::CacheStore.new(ActiveSupport::Cache::FileStore.new(directory)) }
+    end
     %w[SolidCache::Store ActiveSupport::Cache::MemCacheStore].each do |name|
       named = Class.new(ActiveSupport::Cache::MemoryStore) { define_singleton_method(:name) { name } }
       error = assert_raises(Strongroom::ConfigurationError, name) { D::CacheStore.new(named.new) }

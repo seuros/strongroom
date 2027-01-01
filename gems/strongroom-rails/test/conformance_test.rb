@@ -288,12 +288,9 @@ class ConformanceTest < Minitest::Test
   end
 
   def stores
-    directory = Dir.mktmpdir("strongroom-transactions-")
-    file_cache = -> { ActiveSupport::Cache::FileStore.new(File.join(directory, SecureRandom.hex(4))) }
     explicit = ActiveSupport::Cache::MemoryStore.new
     {"memory" => -> { D::MemoryStore.new },
      "cache (memory)" => -> { D::CacheStore.new(ActiveSupport::Cache::MemoryStore.new) },
-     "cache (file)" => -> { D::CacheStore.new(file_cache.call) },
      "cache (explicit atomic_delete)" => -> { D::CacheStore.new(explicit, atomic_delete: ->(name) { explicit.delete(name) }) },
      "redis (GETDEL semantics)" => -> { D::RedisStore.new(SemanticRedis.new) },
      "redis pool (GETDEL semantics)" => -> { D::RedisStore.new(SemanticPool.new(SemanticRedis.new)) }}

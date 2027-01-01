@@ -39,14 +39,17 @@ module Strongroom
         end
       end
 
-      def strongroom_login(namespace:, identity:, password:, identity_kind: "email")
+      # `device:` on the sign-in helpers declares where the member signs in
+      # (`{id:, label:, kind:}`, see `Strongroom::Client#login`); the session
+      # then carries its `device_id`.
+      def strongroom_login(namespace:, identity:, password:, identity_kind: "email", device: nil)
         strongroom_sign_in(namespace) do |client|
-          client.login(identity: identity, password: password, identity_kind: identity_kind)
+          client.login(identity: identity, password: password, identity_kind: identity_kind, device: device)
         end
       end
 
-      def strongroom_submit_mfa(namespace:, challenge:, code:)
-        strongroom_sign_in(namespace) { |client| client.submit_mfa(challenge: challenge, code: code) }
+      def strongroom_submit_mfa(namespace:, challenge:, code:, device: nil)
+        strongroom_sign_in(namespace) { |client| client.submit_mfa(challenge: challenge, code: code, device: device) }
       end
 
       def strongroom_begin_oidc_login(namespace:, provider:)
@@ -58,20 +61,20 @@ module Strongroom
 
       # Only the verified POST above can establish the browser binding. SR
       # checks it against the provider's state before returning a session.
-      def strongroom_complete_oidc_login(namespace:, provider:)
+      def strongroom_complete_oidc_login(namespace:, provider:, device: nil)
         raise MUTATION_REFUSED, "expected GET callback" unless request.get?
         transaction = session.delete("strongroom.oidc.#{namespace}.#{provider}")
         raise MUTATION_REFUSED, "missing login transaction" unless transaction
         query = request.query_parameters
         strongroom_finish_sign_in(namespace) do |client|
           client.complete_oidc_login(provider: provider, transaction: transaction,
-            state: query["state"], code: query["code"], error: query["error"])
+            state: query["state"], code: query["code"], error: query["error"], device: device)
         end
       end
 
-      def strongroom_federated_login(namespace:, provider:, id_token:, nonce:)
+      def strongroom_federated_login(namespace:, provider:, id_token:, nonce:, device: nil)
         strongroom_sign_in(namespace) do |client|
-          client.federated_login(provider: provider, id_token: id_token, nonce: nonce)
+          client.federated_login(provider: provider, id_token: id_token, nonce: nonce, device: device)
         end
       end
 
@@ -85,9 +88,10 @@ module Strongroom
       end
 
       # Publishes the session a passkey login opened, as `strongroom_login`.
-      def strongroom_finish_passkey_login(namespace:, ceremony:, assertion:)
+      def strongroom_finish_passkey_login(namespace:, ceremony:, assertion:, device: nil)
         strongroom_sign_in(namespace) do |client|
-          client.finish_passkey_login(ceremony: ceremony, assertion: strongroom_ceremony_json(assertion))
+          client.finish_passkey_login(ceremony: ceremony, assertion: strongroom_ceremony_json(assertion),
+            device: device)
         end
       end
 
@@ -98,10 +102,10 @@ module Strongroom
         strongroom_registry.fetch(namespace).client.begin_passkey_factor(challenge: challenge)
       end
 
-      def strongroom_finish_passkey_factor(namespace:, challenge:, ceremony:, assertion:)
+      def strongroom_finish_passkey_factor(namespace:, challenge:, ceremony:, assertion:, device: nil)
         strongroom_sign_in(namespace) do |client|
           client.finish_passkey_factor(challenge: challenge, ceremony: ceremony,
-            assertion: strongroom_ceremony_json(assertion))
+            assertion: strongroom_ceremony_json(assertion), device: device)
         end
       end
 

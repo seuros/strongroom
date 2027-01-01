@@ -57,8 +57,11 @@ module Strongroom
     CheckRefusal = Data.define(:error, :reason, :redirect_uri)
 
     # A member's live grant, as listed (never a secret).
+    # `device_id` is the member's device it was issued to, or nil.
     GrantItem = Data.define(:grant_id, :client_id, :client_name, :client_origin, :resource, :approved_scope,
-      :created_at, :last_used_at)
+      :created_at, :last_used_at, :device_id) do
+      def initialize(device_id: nil, **rest) = super
+    end
 
     # One page of a member's grants; pass `next_cursor` back for the next one
     # (nil on the last page).
@@ -73,7 +76,10 @@ module Strongroom
     # `grant_id` and `client_id`) or :personal (with `token_id`). `scope` is
     # what this token carries: enforce it on every protected operation.
     Principal = Data.define(:kind, :user_id, :grant_id, :client_id, :token_id, :scope, :expires_at,
-      :identity_verified) do
+      :identity_verified, :device_id) do
+      # The device a grant was issued to, when its consent named one.
+      def initialize(device_id: nil, **rest) = super
+
       def grant? = kind == :grant
       def personal? = kind == :personal
 

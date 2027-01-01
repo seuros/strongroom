@@ -246,6 +246,43 @@ class ServiceClientTest < Minitest::Test
 
   FAMILY = "00000000-0000-7000-8000-000000000007"
 
+  DEVICE = "00000000-0000-7000-8000-0000000000d1"
+
+  def test_devices_are_listed_labelled_and_revoked_through_the_service_listener
+    listed = {"device_id" => DEVICE, "external_id" => "phone-1", "label" => "Pixel 9", "kind" => "native",
+              "created_at" => "2026-12-01T00:00:00Z", "last_seen_at" => "2026-12-02T00:00:00Z",
+              "sessions" => 2, "grants" => 1}
+    live = {"session_id" => IDENTITY, "family_id" => FAMILY, "signed_in_at" => "2026-12-01T00:00:00Z",
+            "rotated_at" => nil, "expires_at" => "2099-01-01T00:00:00Z", "amr" => %w[pwd], "device_id" => DEVICE}
+    c, service = registering(response(data: {"devices" => [listed]}), response(data: {"changed" => true}),
+      response(data: {"revoked" => true, "revoked_sessions" => 2, "revoked_grants" => 1}),
+      response(data: {"sessions" => [live, live.except("device_id")]}))
+    device, = c.devices(user_id: USER)
+    assert_equal [DEVICE, "phone-1", "Pixel 9", "native", Time.utc(2026, 12, 2), 2, 1],
+      [device.device_id, device.external_id, device.label, device.kind, device.last_seen_at, device.sessions,
+        device.grants]
+    assert c.rename_device(user_id: USER, device_id: DEVICE, label: "Old phone")
+    assert_equal Strongroom::DeviceRevocation.new(revoked: true, revoked_sessions: 2, revoked_grants: 1),
+      c.revoke_device(user_id: USER, device_id: DEVICE)
+    assert_equal [DEVICE, nil], c.sessions(user_id: USER).map(&:device_id)
+    assert_equal [[:get, "devices?user_id=#{USER}"], [:post, "devices/labels"], [:post, "devices/revocations"],
+                  [:get, "sessions?user_id=#{USER}"]].map { |method, suffix| [method, "/accounts/users/service/#{suffix}"] },
+      service.requests.map { [it[:method], it[:path]] }
+    assert_equal({"user_id" => USER, "device_id" => DEVICE, "label" => "Old phone"},
+      JSON.parse(service.requests[1][:body]))
+    { response(data: {"devices" => [listed.except("kind")]}) => :devices,
+      response(data: {"devices" => [listed.merge("sessions" => -1)]}) => :devices,
+      response(data: {"devices" => [listed], "next" => nil}) => :devices,
+      response(data: {"sessions" => [live.merge("device_id" => "nope")]}) => :sessions }.each do |reply, action|
+      c, = registering(reply)
+      assert_raises(Strongroom::ProtocolError, reply.body) { c.public_send(action, user_id: USER) }
+    end
+    c, = registering(response(status: 400, data: {"error" => "invalid_label"}))
+    refused = assert_raises(Strongroom::InvalidRequest) { c.rename_device(user_id: USER, device_id: DEVICE, label: "") }
+    assert_equal "invalid_label", refused.reason
+    assert_raises(Strongroom::InvalidRequest) { registering.first.revoke_device(user_id: USER, device_id: "x") }
+  end
+
   def test_usernames_closures_and_single_sessions_are_typed_service_calls
     live = {"session_id" => IDENTITY, "family_id" => FAMILY, "signed_in_at" => "2026-12-01T00:00:00Z",
             "rotated_at" => nil, "expires_at" => "2099-01-01T00:00:00Z", "amr" => %w[pwd otp]}
