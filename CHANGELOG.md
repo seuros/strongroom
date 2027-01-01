@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.24.0](https://github.com/seuros/strongroom/compare/v0.23.0...v0.24.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **rails:** ActiveSupport::Cache::FileStore is no longer a verified consent-transaction backend: concurrent deletes of one entry succeed for several callers on APFS, so a transaction could be consumed more than once. Rails 8.1.4, pg 1.7.1, padded_cell 0.6.1 and minitest 6.1 are now the minimum.
+* **sdk:** approve, passkey and federated_login take a device argument, OidcStepUp gains ceremony and assertion, and ApprovalError, LocalError and PublicError each gain a variant.
+
+### Features
+
+* **core:** accept only attested authenticator models in a namespace ([9fcd0cd](https://github.com/seuros/strongroom/commit/9fcd0cd95a166af7f5ec5c4c2d8968eb3e133642))
+* **core:** enrol a hardware key as a second factor only, and list passkeys ([ade940d](https://github.com/seuros/strongroom/commit/ade940d1c478d2f3c6a398103d986f187f345850))
+* **core:** user devices that sessions and delegated grants link to ([5ef8eff](https://github.com/seuros/strongroom/commit/5ef8effb5a7287994335879160149ae85cfd1809))
+* **http:** declare a device at sign-in and manage devices over the service API ([a161fb9](https://github.com/seuros/strongroom/commit/a161fb9d3a0d8c40375e09f4395fb04455e04bbd))
+* **rails:** devices, and raise the dependency floors ([73ca447](https://github.com/seuros/strongroom/commit/73ca4478823379b6daaa0a11ea6bebc3ec80b917))
+* **sdk:** devices, and the rest of the public listener ([8995659](https://github.com/seuros/strongroom/commit/89956595ed8f38bafe71048e1160e0ff28116f5f))
+* **sdk:** security key enrolment and the passkey listing ([ad322c0](https://github.com/seuros/strongroom/commit/ad322c04103b65a7d5dac87ca4ea939025ac3221))
+* **sdk:** the attested model on a listed passkey ([2814720](https://github.com/seuros/strongroom/commit/281472040fa7a61e1450add369afafdae4a7b780))
+
+
+### Bug Fixes
+
+* refuse control characters in a model name, and read older passkey listings ([65038b5](https://github.com/seuros/strongroom/commit/65038b55a0da3cd7ba9c7c49aab72438b3f43387))
+
 ## [0.23.0](https://github.com/seuros/strongroom/compare/v0.22.0...v0.23.0) (2026-12-29)
 
 
