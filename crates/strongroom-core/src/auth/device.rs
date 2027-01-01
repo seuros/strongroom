@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use super::account_control::{AccountControlError, MEMBER_SQL};
+use super::account_control::{AccountControlError, member};
 use super::session::SessionScope;
 use crate::domain::device::{DeviceDeclaration, DeviceKind, text_valid};
 
@@ -85,21 +85,6 @@ pub async fn link_device(
         .fetch_optional(pool)
         .await?;
     Ok(linked.flatten())
-}
-
-async fn member(
-    pool: &PgPool,
-    scope: SessionScope,
-    user_id: Uuid,
-) -> Result<(), AccountControlError> {
-    let member: bool = sqlx::query_scalar(MEMBER_SQL)
-        .bind(scope.org_id)
-        .bind(scope.app_id)
-        .bind(user_id)
-        .fetch_one(pool)
-        .await
-        .map_err(crate::Error::from)?;
-    member.then_some(()).ok_or(AccountControlError::NotFound)
 }
 
 /// The active devices of `user_id` in `scope`'s org and app, most recently

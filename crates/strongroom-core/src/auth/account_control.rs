@@ -229,7 +229,7 @@ impl From<SessionRow> for LiveSession {
     }
 }
 
-pub(super) const MEMBER_SQL: &str = "\
+const MEMBER_SQL: &str = "\
 SELECT EXISTS (
     SELECT 1 FROM accounts a
     JOIN apps app ON app.id = $2 AND app.org_id = a.org_id
@@ -240,6 +240,23 @@ SELECT session_id, family_id, signed_in_at, rotated_at, expires_at, amr, device_
 FROM list_user_sessions($1, $2, $3, $4)";
 const REVOKE_FAMILY_SQL: &str =
     "SELECT outcome, revoked_sessions FROM revoke_session_family($1, $2, $3, $4)";
+
+/// [`AccountControlError::NotFound`] unless `user_id` has an account and a
+/// grant in `scope`'s org and app.
+pub(in crate::auth) async fn member(
+    pool: &PgPool,
+    scope: SessionScope,
+    user_id: Uuid,
+) -> Result<(), AccountControlError> {
+    let member: bool = sqlx::query_scalar(MEMBER_SQL)
+        .bind(scope.org_id)
+        .bind(scope.app_id)
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .map_err(crate::Error::from)?;
+    member.then_some(()).ok_or(AccountControlError::NotFound)
+}
 
 /// The live sessions of `user_id` in `scope`'s org and app, newest sign-in
 /// first, at most 100. A session a lookup would refuse is not listed. Reads
@@ -254,16 +271,7 @@ pub async fn list_sessions(
     scope: SessionScope,
     user_id: Uuid,
 ) -> Result<Vec<LiveSession>, AccountControlError> {
-    let member: bool = sqlx::query_scalar(MEMBER_SQL)
-        .bind(scope.org_id)
-        .bind(scope.app_id)
-        .bind(user_id)
-        .fetch_one(pool)
-        .await
-        .map_err(crate::Error::from)?;
-    if !member {
-        return Err(AccountControlError::NotFound);
-    }
+    member(pool, scope, user_id).await?;
     let sessions: Vec<SessionRow> = sqlx::query_as(SESSIONS_SQL)
         .bind(scope.org_id)
         .bind(scope.app_id)

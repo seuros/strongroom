@@ -47,6 +47,7 @@ struct Body {
     password: Option<String>,
     code: Option<String>,
     display_name: Option<String>,
+    second_factor_only: Option<bool>,
     device: Option<device::DeviceBody>,
 }
 
@@ -118,6 +119,7 @@ pub(super) async fn handle(
                         token,
                         proof,
                         body.display_name.as_deref(),
+                        body.second_factor_only.unwrap_or(false),
                     )
                 })
                 .await

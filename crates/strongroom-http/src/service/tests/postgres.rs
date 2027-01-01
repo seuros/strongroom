@@ -1129,6 +1129,9 @@ async fn postgres_devices_are_declared_at_login_listed_labelled_and_revoked() {
         (&listed["external_id"], &listed["label"], &listed["kind"], &listed["sessions"]),
         (&json!("phone-1"), &json!("Pixel 9"), &json!("native"), &json!(1))
     );
+    let keys = devices_path.replace("/devices?", "/passkeys?");
+    let keys = send(&service, call(Method::GET, &keys, &[], "")).await;
+    assert_eq!((keys.status, body(&keys)), (StatusCode::OK, json!({"passkeys": []})));
     let sessions =
         format!("/accounts/users/service/sessions?user_id={}", user.as_str().expect("id"));
     let sessions = body(&send(&service, call(Method::GET, &sessions, &[], "")).await);

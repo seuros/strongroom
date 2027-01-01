@@ -339,6 +339,7 @@ async fn passkey_registration_needs_step_up_and_stores_one_credential_per_ceremo
         &member.token,
         password(),
         Some("My laptop"),
+        false,
     )
     .await
     .expect("begin");
@@ -1734,6 +1735,86 @@ async fn anonymous_login_has_no_per_app_cap_and_keeps_no_finished_ceremonies() {
 
 #[tokio::test]
 #[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn a_key_enrolled_as_a_second_factor_asks_for_no_resident_credential() {
+    let (pool, schema) = seeded_database("pksf").await;
+    let member = issue(&pool).await;
+    let rp = relying_party();
+    let start = |second_factor_only| {
+        passkey::begin_registration_named(
+            &pool,
+            SCOPE,
+            &rp,
+            &member.token,
+            password(),
+            None,
+            second_factor_only,
+        )
+    };
+    let selection = |begun: &passkey::Ceremony| {
+        let selection = &begun.options["publicKey"]["authenticatorSelection"];
+        (selection["residentKey"].clone(), selection["requireResidentKey"].clone())
+    };
+    assert_eq!(selection(&start(false).await.expect("begin")), (json!("required"), json!(true)));
+    let begun = start(true).await.expect("begin");
+    assert_eq!(selection(&begun), (json!("discouraged"), json!(false)));
+    assert_eq!(begun.options["publicKey"]["hints"], json!(["security-key"]));
+
+    // The server decides: a browser claiming residency does not promote the key.
+    let mut device = Device::new();
+    let mut attestation = device.register(&begun.options);
+    attestation["extensions"]["credProps"] = json!({"rk": true});
+    let (id, codes) = finish(&pool, &member.token, &begun.ceremony, &attestation, "YubiKey")
+        .await
+        .expect("finish");
+    let key = Registered {
+        id,
+        credential: attestation["id"].as_str().expect("id").to_owned(),
+        codes: Vec::new(),
+    };
+    refused(login(&pool, &mut device, &key, USER, true).await);
+
+    let listed = passkey::list(&pool, SCOPE, USER).await.expect("list");
+    let [only] = listed.as_slice() else { panic!("one key: {listed:?}") };
+    assert_eq!((only.credential_id, only.label.as_str()), (id, "YubiKey"));
+    assert!(only.second_factor_only && only.last_used_at.is_none());
+    assert!(
+        matches!(
+            passkey::list(&pool, SCOPE, Uuid::from_u128(0xdead)).await,
+            Err(strongroom_core::auth::account_control::AccountControlError::NotFound)
+        ),
+        "a stranger has no list"
+    );
+
+    // A member holds at most 64 active keys: what one factor prompt offers.
+    sqlx::query(
+        "WITH identity AS (
+             INSERT INTO identities (org_id, user_id, kind, value, state)
+             SELECT $1, $2, 'webauthn', uuidv7()::text, 'Verified' FROM generate_series(1, 63)
+             RETURNING id
+         )
+         INSERT INTO credentials (user_id, identity_id, kind, state, secret_hash, passkey,
+                                  webauthn_id, sign_count, backup_eligible, backup_state, label)
+         SELECT $2, id, 'webauthn', 'Active', '', '{}'::jsonb, uuid_send(uuidv7()), 0, false,
+                false, 'spare'
+         FROM identity",
+    )
+    .bind(ORG)
+    .bind(USER)
+    .execute(&pool)
+    .await
+    .expect("63 more keys");
+    assert_eq!(passkey::list(&pool, SCOPE, USER).await.expect("list").len(), 64);
+    let code = Some(codes.0[0].as_str());
+    let proof = rp::StepUp { code, ..password() };
+    let begun = passkey::begin_registration(&pool, SCOPE, &rp, &member.token, proof).await;
+    let begun = begun.expect("begin");
+    let extra = Device::new().register(&begun.options);
+    refused(finish(&pool, &member.token, &begun.ceremony, &extra, "one too many").await);
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
 async fn a_non_resident_passkey_is_only_a_second_factor() {
     let (pool, schema) = seeded_database("pkrk").await;
     let member = issue(&pool).await;
@@ -1834,8 +1915,16 @@ async fn registration_names_the_identity_and_validates_the_display_name() {
     let named = |name: Option<String>| {
         let (pool, rp, token) = (&pool, &rp, &member.token);
         async move {
-            passkey::begin_registration_named(pool, SCOPE, rp, token, password(), name.as_deref())
-                .await
+            passkey::begin_registration_named(
+                pool,
+                SCOPE,
+                rp,
+                token,
+                password(),
+                name.as_deref(),
+                false,
+            )
+            .await
         }
     };
     for bad in ["", "   ", "tab\there", "bell\u{7}", "line\nbreak", &"x".repeat(129)] {

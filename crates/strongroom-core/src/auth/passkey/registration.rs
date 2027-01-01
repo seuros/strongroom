@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -7,6 +8,29 @@ use super::{Ceremony, encode, event, refused};
 use crate::Error;
 use crate::auth::oidc::{StepUp, session::lock_member};
 use crate::auth::session::{SessionScope, SessionToken};
+
+/// What a registration ceremony keeps on the server between its two steps.
+/// An ordinary registration is stored bare, as it always was.
+#[derive(Serialize, Deserialize)]
+enum Pending {
+    SecondFactorOnly(PasskeyRegistration),
+    #[serde(untagged)]
+    Standard(PasskeyRegistration),
+}
+
+impl Pending {
+    /// The ceremony, and whether its credential is second-factor only.
+    fn into_parts(self) -> (PasskeyRegistration, bool) {
+        match self {
+            Self::SecondFactorOnly(registration) => (registration, true),
+            Self::Standard(registration) => (registration, false),
+        }
+    }
+}
+
+/// Active passkeys a member may hold in an org: what one second-factor
+/// prompt can offer.
+pub(super) const MAX_PASSKEYS: i64 = 64;
 
 /// Starts registration after step-up. Only the browser options and handle leave
 /// the server.
@@ -21,10 +45,14 @@ pub async fn begin_registration(
     member: &SessionToken,
     proof: StepUp<'_>,
 ) -> Result<Ceremony, Error> {
-    begin_registration_named(pool, scope, rp, member, proof, None).await
+    begin_registration_named(pool, scope, rp, member, proof, None, false).await
 }
 
 /// Starts registration with an optional user-facing display name.
+///
+/// `second_factor_only` enrolls a hardware key without asking it for a
+/// resident credential, so it spends none of the key's slots. Such a key
+/// answers the second-factor prompt and step-up; it never signs in alone.
 ///
 /// # Errors
 ///
@@ -36,6 +64,7 @@ pub async fn begin_registration_named(
     member: &SessionToken,
     proof: StepUp<'_>,
     display_name: Option<&str>,
+    second_factor_only: bool,
 ) -> Result<Ceremony, Error> {
     if !display_name.is_none_or(display_name_valid) {
         return Err(refused());
@@ -43,7 +72,7 @@ pub async fn begin_registration_named(
     let (mut tx, user) = lock_member(pool, scope, member, proof).await?;
     let ids: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT c.webauthn_id FROM credentials c JOIN identities i ON i.id = c.identity_id
-         WHERE c.user_id = $1 AND i.org_id = $2 AND c.kind = 'webauthn'",
+         WHERE c.user_id = $1 AND i.org_id = $2 AND c.kind = 'webauthn' AND c.state = 'Active'",
     )
     .bind(user)
     .bind(scope.org_id)
@@ -54,14 +83,25 @@ pub async fn begin_registration_named(
          WHERE s.token_digest = $1 AND (i.id = s.identity_id OR i.state = 'Verified')
          ORDER BY (i.kind = 'email') DESC, (i.id = s.identity_id) DESC, i.id LIMIT 1",
     ).bind(&member.digest().as_bytes()[..]).fetch_one(&mut *tx).await?;
-    let (options, state) = rp
+    let (options, registration) = rp
         .start_passkey_registration(user, &name, display_name.unwrap_or(&name), Some(ids))
         .map_err(|_| refused())?;
     let mut options = serde_json::to_value(options).map_err(|_| refused())?;
     // Residency is a browser request, not a signed registration property.
     // Primary login checks the user handle in the discoverable ceremony.
-    options["publicKey"]["authenticatorSelection"]["residentKey"] = "required".into();
-    options["publicKey"]["authenticatorSelection"]["requireResidentKey"] = true.into();
+    let selection = &mut options["publicKey"]["authenticatorSelection"];
+    selection["residentKey"] = if second_factor_only { "discouraged" } else { "required" }.into();
+    selection["requireResidentKey"] = (!second_factor_only).into();
+    if second_factor_only {
+        // Advisory: the browser leads with the hardware-key prompt rather
+        // than its own platform passkey.
+        options["publicKey"]["hints"] = serde_json::json!(["security-key"]);
+    }
+    let state = if second_factor_only {
+        Pending::SecondFactorOnly(registration)
+    } else {
+        Pending::Standard(registration)
+    };
     let token = SessionToken::generate().map_err(|_| Error::SessionTokenGeneration)?;
     sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO tokens (org_id, app_id, user_id, identity_id, kind, state, token_digest,
@@ -129,10 +169,15 @@ pub async fn finish_registration(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(refused)?;
-    let state: PasskeyRegistration = serde_json::from_str(&row.1).map_err(|_| refused())?;
+    let (state, second_factor_only) =
+        serde_json::from_str::<Pending>(&row.1).map_err(|_| refused())?.into_parts();
     let attestation: RegisterPublicKeyCredential =
         serde_json::from_value(attestation.clone()).map_err(|_| refused())?;
-    let discoverable = attestation.extensions.cred_props.as_ref().and_then(|props| props.rk);
+    let discoverable = if second_factor_only {
+        Some(false)
+    } else {
+        attestation.extensions.cred_props.as_ref().and_then(|props| props.rk)
+    };
     let Ok(key) = rp.finish_passkey_registration(&attestation, &state) else {
         tx.commit().await?;
         return Err(refused());
@@ -154,6 +199,9 @@ pub async fn finish_registration(
                 (saved->'cred'->>'backup_eligible')::boolean,
                 (saved->'cred'->>'backup_state')::boolean, $5, $6
          FROM (SELECT $3::text::jsonb AS saved) payload
+         WHERE (SELECT count(*) FROM credentials c JOIN identities i ON i.id = c.identity_id
+                WHERE c.user_id = $1 AND i.org_id = $7 AND c.kind = 'webauthn'
+                  AND c.state = 'Active') < $8
          ON CONFLICT DO NOTHING RETURNING id",
     )
     .bind(user)
@@ -162,6 +210,8 @@ pub async fn finish_registration(
     .bind::<&[u8]>(key.cred_id().as_ref())
     .bind(label)
     .bind(discoverable)
+    .bind(scope.org_id)
+    .bind(MAX_PASSKEYS)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(id) = id else {

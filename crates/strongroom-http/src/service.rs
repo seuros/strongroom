@@ -30,6 +30,7 @@ use strongroom_core::auth::account_control::{
 };
 use strongroom_core::auth::device::{Device, list_devices, rename_device, revoke_device};
 use strongroom_core::auth::events::{Event, EventCursor, EventLimit, list_events};
+use strongroom_core::auth::passkey::{self, RegisteredPasskey};
 use strongroom_core::auth::provision::{ImportFields, ProvisionRequest, provision_password};
 use strongroom_core::auth::recovery::{RecoveryIssue, issue_recovery};
 use strongroom_core::auth::registration::{
@@ -197,6 +198,7 @@ pub fn router(state: ServiceState) -> Router {
                 endpoint(Action::RevokeSession),
             )
             .with_get(format!("{}/devices", routes.prefix), endpoint(Action::Devices))
+            .with_get(format!("{}/passkeys", routes.prefix), endpoint(Action::Passkeys))
             .with_post(format!("{}/devices/labels", routes.prefix), endpoint(Action::LabelDevice))
             .with_post(
                 format!("{}/devices/revocations", routes.prefix),
@@ -248,6 +250,7 @@ enum Action {
     Sessions,
     RevokeSession,
     Devices,
+    Passkeys,
     LabelDevice,
     RevokeDevice,
     Import,
@@ -328,6 +331,9 @@ impl Service<Request> for Endpoint {
                 record(state, account, "session_revocation", result)
             }
             Action::Devices => after(authorized, devices(state, account, &req))
+                .await
+                .unwrap_or_else(IntoResponse::into_response),
+            Action::Passkeys => after(authorized, passkeys(state, account, &req))
                 .await
                 .unwrap_or_else(IntoResponse::into_response),
             Action::LabelDevice => {
@@ -538,6 +544,11 @@ impl<'a> From<&'a Device> for DeviceItem<'a> {
             grants: device.grants,
         }
     }
+}
+
+#[derive(Serialize)]
+struct PasskeysResponse {
+    passkeys: Vec<RegisteredPasskey>,
 }
 
 /// `{"user_id", "device_id", "label"}`: another label for a device.
@@ -844,6 +855,18 @@ fn queried_user(req: &Request) -> Result<Uuid, ApiError> {
         Some(("user_id", id)) => Uuid::try_parse(id).map_err(|_| INVALID),
         _ => Err(INVALID),
     }
+}
+
+/// A user's active passkeys and security keys, for a "your keys" page.
+async fn passkeys(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: &Request,
+) -> Result<Response, ApiError> {
+    account.control.admit()?;
+    let user_id = queried_user(req)?;
+    let passkeys = state.db.run(|db| passkey::list(db, account.scope, user_id)).await?;
+    Ok(json(StatusCode::OK, PasskeysResponse { passkeys }, None))
 }
 
 /// A user's active devices in the namespace, for a "your devices" page.

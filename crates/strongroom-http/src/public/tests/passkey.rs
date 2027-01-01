@@ -215,6 +215,12 @@ async fn enroll(
     let cookie = cookie_pair(&login).to_owned();
     let refused = send(app, post(1, REGISTER_BEGIN, Some(&cookie), &json!({}))).await;
     assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.text());
+    let factor = json!({"password": "password123", "second_factor_only": true});
+    let factor = body(&send(app, post(1, REGISTER_BEGIN, Some(&cookie), &factor)).await);
+    assert_eq!(
+        factor["options"]["publicKey"]["authenticatorSelection"]["residentKey"], "discouraged",
+        "a second-factor key is asked for no resident credential"
+    );
     let begun =
         send(app, post(1, REGISTER_BEGIN, Some(&cookie), &json!({"password": "password123"})))
             .await;

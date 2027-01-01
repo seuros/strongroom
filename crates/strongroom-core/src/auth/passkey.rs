@@ -20,7 +20,9 @@ pub(super) use factor::{begin_factor, prove_factor};
 pub use registration::{
     begin_registration, begin_registration_named, display_name_valid, finish_registration,
 };
+mod listing;
 mod removal;
+pub use listing::{RegisteredPasskey, list};
 pub use removal::remove;
 
 #[cfg(test)]

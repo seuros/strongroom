@@ -30,10 +30,11 @@ pub(super) async fn begin_bound(
     let keys: Vec<String> = sqlx::query_scalar(
         "SELECT c.passkey::text FROM credentials c JOIN identities i ON i.id = c.identity_id
          WHERE c.user_id = $1 AND i.org_id = $2 AND i.state = 'Verified'
-           AND c.kind = 'webauthn' AND c.state = 'Active' ORDER BY c.id LIMIT 64",
+           AND c.kind = 'webauthn' AND c.state = 'Active' ORDER BY c.id LIMIT $3",
     )
     .bind(user)
     .bind(scope.org_id)
+    .bind(super::registration::MAX_PASSKEYS)
     .fetch_all(&mut **tx)
     .await?;
     let keys: Vec<Passkey> = keys
