@@ -39,6 +39,7 @@ fn relying_party() -> Webauthn {
         rp_name: "Strongroom".into(),
         origins: vec![Url::parse(ORIGIN).expect("origin")],
         allow_insecure_localhost: false,
+        authenticators: Vec::new(),
     }
     .build()
     .expect("relying party")
@@ -338,8 +339,7 @@ async fn passkey_registration_needs_step_up_and_stores_one_credential_per_ceremo
         &rp,
         &member.token,
         password(),
-        Some("My laptop"),
-        false,
+        passkey::NewPasskey { display_name: Some("My laptop"), ..Default::default() },
     )
     .await
     .expect("begin");
@@ -1746,8 +1746,7 @@ async fn a_key_enrolled_as_a_second_factor_asks_for_no_resident_credential() {
             &rp,
             &member.token,
             password(),
-            None,
-            second_factor_only,
+            passkey::NewPasskey { second_factor_only, ..Default::default() },
         )
     };
     let selection = |begun: &passkey::Ceremony| {
@@ -1810,6 +1809,62 @@ async fn a_key_enrolled_as_a_second_factor_asks_for_no_resident_credential() {
     let begun = begun.expect("begin");
     let extra = Device::new().register(&begun.options);
     refused(finish(&pool, &member.token, &begun.ceremony, &extra, "one too many").await);
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn an_attested_registration_accepts_only_a_listed_model_under_its_root() {
+    use webauthn_authenticator_rs::softtoken::AAGUID;
+    use webauthn_rs::prelude::AttestationCaListBuilder;
+
+    let (pool, schema) = seeded_database("pkat").await;
+    let member = issue(&pool).await;
+    let rp = relying_party();
+    let (token, root) = SoftToken::new(true).expect("soft token");
+    let mut device = Device(token);
+    let listing = |aaguid| {
+        let mut roots = AttestationCaListBuilder::new();
+        roots
+            .insert_device_x509(
+                root.clone(),
+                aaguid,
+                "Soft token".into(),
+                std::collections::BTreeMap::default(),
+            )
+            .expect("root");
+        roots.build()
+    };
+    // Each later registration spends one of the first one's recovery codes.
+    let mut codes: Vec<String> = Vec::new();
+    let mut enroll = async |device: &mut Device, aaguid, label: &str| {
+        let code = codes.pop();
+        let proof = rp::StepUp { code: code.as_deref(), ..password() };
+        let new = passkey::NewPasskey { attested_by: Some(listing(aaguid)), ..Default::default() };
+        let begun = passkey::begin_registration_named(&pool, SCOPE, &rp, &member.token, proof, new)
+            .await
+            .expect("begin");
+        assert_eq!(begun.options["publicKey"]["attestation"], "direct");
+        let attestation = device.register(&begun.options);
+        let done = finish(&pool, &member.token, &begun.ceremony, &attestation, label).await;
+        if let Ok((_, issued)) = &done {
+            codes.extend(issued.0.iter().map(|code| code.as_str().to_owned()));
+        }
+        done.map(|(id, _)| id)
+    };
+
+    let id = enroll(&mut device, AAGUID, "attested").await.expect("a listed model");
+    let listed = passkey::list(&pool, SCOPE, USER).await.expect("list");
+    assert_eq!(
+        listed.iter().map(|key| (key.credential_id, key.aaguid)).collect::<Vec<_>>(),
+        [(id, Some(AAGUID))]
+    );
+    // The right root, another model.
+    refused(enroll(&mut device, Uuid::from_u128(7), "other model").await);
+    // The right model, under a root the namespace does not list.
+    let mut stranger = Device::new();
+    refused(enroll(&mut stranger, AAGUID, "other root").await);
+    assert_eq!(passkey::list(&pool, SCOPE, USER).await.expect("list").len(), 1);
     cleanup(&pool, &schema).await;
 }
 
@@ -1921,8 +1976,7 @@ async fn registration_names_the_identity_and_validates_the_display_name() {
                 rp,
                 token,
                 password(),
-                name.as_deref(),
-                false,
+                passkey::NewPasskey { display_name: name.as_deref(), ..Default::default() },
             )
             .await
         }

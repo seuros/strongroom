@@ -19,7 +19,7 @@ mod limits;
 mod network;
 mod oidc;
 mod webauthn;
-pub use webauthn::PasskeyConfig;
+pub use webauthn::{Authenticator, PasskeyConfig};
 mod passwords;
 mod tokens;
 pub use accounts::{
@@ -607,6 +607,7 @@ impl Config {
         for (_, account) in self.accounts.iter() {
             if let Some(passkeys) = &account.webauthn {
                 passkeys.build()?;
+                passkeys.attestation()?;
             }
         }
         if let Some(tokens) = &self.tokens {

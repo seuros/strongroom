@@ -109,18 +109,16 @@ pub(super) async fn handle(
                 return Err(ApiError::Rejected(StatusCode::BAD_REQUEST, "invalid display name"));
             }
             let token = token()?;
+            let attested_by = config.attestation().map_err(|_| ApiError::NOT_FOUND)?;
             state
                 .db
                 .run(|db| {
-                    passkey::begin_registration_named(
-                        db,
-                        scope,
-                        &rp,
-                        token,
-                        proof,
-                        body.display_name.as_deref(),
-                        body.second_factor_only.unwrap_or(false),
-                    )
+                    let new = passkey::NewPasskey {
+                        display_name: body.display_name.as_deref(),
+                        second_factor_only: body.second_factor_only.unwrap_or(false),
+                        attested_by: attested_by.clone(),
+                    };
+                    passkey::begin_registration_named(db, scope, &rp, token, proof, new)
                 })
                 .await
                 .map(options)

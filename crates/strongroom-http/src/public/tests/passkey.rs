@@ -4,16 +4,11 @@
 
 use super::*;
 
-use base64ct::{Base64UrlUnpadded, Encoding as _};
 use serde_json::{Value, json};
-use webauthn_authenticator_rs::WebauthnAuthenticator as _;
-use webauthn_authenticator_rs::prelude::{
-    CreationChallengeResponse, RequestChallengeResponse, Url,
-};
-use webauthn_authenticator_rs::softtoken::SoftToken;
+
+use crate::test_support::{PASSKEY_ORIGIN as ORIGIN, SoftKey as Device};
 
 const ACCOUNTS: &str = include_str!("../../../tests/fixtures/accounts.toml");
-const ORIGIN: &str = "https://app.example.test";
 const WEBAUTHN: &str = "\n[accounts.users.webauthn]\nrp_id = \"example.test\"\n\
                         rp_name = \"Strongroom\"\norigins = [\"https://app.example.test\"]\n";
 const LOGIN_BEGIN: &str = "/accounts/users/auth/passkey/begin";
@@ -34,50 +29,6 @@ const ROUTES: [&str; 8] = [
     REMOVE,
     STEP_UP,
 ];
-
-/// See the core suite: the soft token holds no resident keys, so this plays
-/// the browser's part for a discoverable credential; every signature is real.
-struct Device(SoftToken);
-
-impl Device {
-    fn new() -> Self {
-        Self(SoftToken::new(true).expect("soft token").0)
-    }
-
-    fn origin() -> Url {
-        Url::parse(ORIGIN).expect("origin")
-    }
-
-    fn register(&mut self, options: &Value) -> Value {
-        let mut options = options.clone();
-        let selection = &mut options["publicKey"]["authenticatorSelection"];
-        selection["residentKey"] = "discouraged".into();
-        selection["requireResidentKey"] = false.into();
-        let options: CreationChallengeResponse =
-            serde_json::from_value(options).expect("creation options");
-        let credential = self.0.do_registration(Self::origin(), options).expect("registration");
-        serde_json::to_value(credential).expect("attestation JSON")
-    }
-
-    fn sign(&mut self, options: &Value, discoverable: Option<(&str, Uuid)>, verify: bool) -> Value {
-        let mut options = options.clone();
-        if let Some((id, _)) = discoverable {
-            options["publicKey"]["allowCredentials"] = json!([{"type": "public-key", "id": id}]);
-        }
-        if !verify {
-            options["publicKey"]["userVerification"] = "discouraged".into();
-        }
-        let options: RequestChallengeResponse =
-            serde_json::from_value(options).expect("request options");
-        let assertion = self.0.do_authentication(Self::origin(), options).expect("assertion");
-        let mut assertion = serde_json::to_value(assertion).expect("assertion JSON");
-        if let Some((_, user)) = discoverable {
-            assertion["response"]["userHandle"] =
-                Base64UrlUnpadded::encode_string(user.as_bytes()).into();
-        }
-        assertion
-    }
-}
 
 fn post(peer: u8, path: &str, cookie: Option<&str>, body: &Value) -> Request {
     let mut headers = vec![("origin", ORIGIN), ("content-type", "application/json")];

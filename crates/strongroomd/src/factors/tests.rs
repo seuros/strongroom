@@ -92,6 +92,7 @@ fn listing_quotes_member_text_and_names_no_secret() {
             last_used_at: None,
             state: CredentialState::Revoked,
             discoverable: None,
+            aaguid: None,
         }],
         oidc_links: vec![OidcLink {
             identity_id: IDENTITY,
@@ -110,7 +111,7 @@ fn listing_quotes_member_text_and_names_no_secret() {
              password: active\n\
              passkeys: 1\n  \
              credential_id={CREDENTIAL} state=revoked label=\"YubiKey \\\"blue\\\"\\n\" \
-             created=2026-12-02T10:00:00Z last_used=never discoverable=unknown\n\
+             created=2026-12-02T10:00:00Z last_used=never discoverable=unknown attested=no\n\
              oidc_links: 1\n  \
              identity_id={IDENTITY} credential_id={CREDENTIAL} \
              issuer=\"https://accounts.google.com\" created=2026-12-03T10:00:00Z"

@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
-use webauthn_rs::prelude::{PasskeyRegistration, RegisterPublicKeyCredential, Webauthn};
+use webauthn_rs::prelude::{
+    AttestationCaList, AttestationMetadata, AttestedPasskeyRegistration, Passkey,
+    PasskeyRegistration, RegisterPublicKeyCredential, Webauthn,
+};
 
 use super::{Ceremony, encode, event, refused};
 use crate::Error;
@@ -14,16 +17,52 @@ use crate::auth::session::{SessionScope, SessionToken};
 #[derive(Serialize, Deserialize)]
 enum Pending {
     SecondFactorOnly(PasskeyRegistration),
+    Attested {
+        registration: Box<AttestedPasskeyRegistration>,
+        second_factor_only: bool,
+    },
     #[serde(untagged)]
     Standard(PasskeyRegistration),
 }
 
+/// How a passkey is to be registered.
+#[derive(Debug, Default)]
+pub struct NewPasskey<'a> {
+    /// The account name the authenticator shows.
+    pub display_name: Option<&'a str>,
+    /// Enrolls a hardware key without asking it for a resident credential.
+    /// Such a key answers the second-factor prompt and step-up; it never
+    /// signs in alone.
+    pub second_factor_only: bool,
+    /// Accepts only an authenticator whose attestation chains to this list
+    /// and names one of its models.
+    pub attested_by: Option<AttestationCaList>,
+}
+
 impl Pending {
-    /// The ceremony, and whether its credential is second-factor only.
-    fn into_parts(self) -> (PasskeyRegistration, bool) {
+    /// Verifies the browser's answer: the passkey, whether it is
+    /// second-factor only, and the model its attestation proved.
+    fn finish(
+        self,
+        rp: &Webauthn,
+        answer: &RegisterPublicKeyCredential,
+    ) -> Option<(Passkey, bool, Option<Uuid>)> {
+        let plain = |registration, second_factor_only| {
+            let key = rp.finish_passkey_registration(answer, &registration).ok()?;
+            Some((key, second_factor_only, None))
+        };
         match self {
-            Self::SecondFactorOnly(registration) => (registration, true),
-            Self::Standard(registration) => (registration, false),
+            Self::SecondFactorOnly(registration) => plain(registration, true),
+            Self::Standard(registration) => plain(registration, false),
+            Self::Attested { registration, second_factor_only } => {
+                let key = rp.finish_attested_passkey_registration(answer, &registration).ok()?;
+                let (AttestationMetadata::Packed { aaguid }
+                | AttestationMetadata::Tpm { aaguid, .. }) = key.attestation().metadata
+                else {
+                    return None;
+                };
+                Some((key.into(), second_factor_only, Some(aaguid)))
+            }
         }
     }
 }
@@ -45,14 +84,10 @@ pub async fn begin_registration(
     member: &SessionToken,
     proof: StepUp<'_>,
 ) -> Result<Ceremony, Error> {
-    begin_registration_named(pool, scope, rp, member, proof, None, false).await
+    begin_registration_named(pool, scope, rp, member, proof, NewPasskey::default()).await
 }
 
-/// Starts registration with an optional user-facing display name.
-///
-/// `second_factor_only` enrolls a hardware key without asking it for a
-/// resident credential, so it spends none of the key's slots. Such a key
-/// answers the second-factor prompt and step-up; it never signs in alone.
+/// Starts the registration `new` describes.
 ///
 /// # Errors
 ///
@@ -63,9 +98,9 @@ pub async fn begin_registration_named(
     rp: &Webauthn,
     member: &SessionToken,
     proof: StepUp<'_>,
-    display_name: Option<&str>,
-    second_factor_only: bool,
+    new: NewPasskey<'_>,
 ) -> Result<Ceremony, Error> {
+    let NewPasskey { display_name, second_factor_only, attested_by } = new;
     if !display_name.is_none_or(display_name_valid) {
         return Err(refused());
     }
@@ -83,9 +118,23 @@ pub async fn begin_registration_named(
          WHERE s.token_digest = $1 AND (i.id = s.identity_id OR i.state = 'Verified')
          ORDER BY (i.kind = 'email') DESC, (i.id = s.identity_id) DESC, i.id LIMIT 1",
     ).bind(&member.digest().as_bytes()[..]).fetch_one(&mut *tx).await?;
-    let (options, registration) = rp
-        .start_passkey_registration(user, &name, display_name.unwrap_or(&name), Some(ids))
-        .map_err(|_| refused())?;
+    let shown = display_name.unwrap_or(&name);
+    let (options, state) = if let Some(roots) = attested_by {
+        let (options, registration) = rp
+            .start_attested_passkey_registration(user, &name, shown, Some(ids), roots, None)
+            .map_err(|_| refused())?;
+        let registration = Box::new(registration);
+        (options, Pending::Attested { registration, second_factor_only })
+    } else {
+        let (options, registration) =
+            rp.start_passkey_registration(user, &name, shown, Some(ids)).map_err(|_| refused())?;
+        let state = if second_factor_only {
+            Pending::SecondFactorOnly(registration)
+        } else {
+            Pending::Standard(registration)
+        };
+        (options, state)
+    };
     let mut options = serde_json::to_value(options).map_err(|_| refused())?;
     // Residency is a browser request, not a signed registration property.
     // Primary login checks the user handle in the discoverable ceremony.
@@ -97,11 +146,6 @@ pub async fn begin_registration_named(
         // than its own platform passkey.
         options["publicKey"]["hints"] = serde_json::json!(["security-key"]);
     }
-    let state = if second_factor_only {
-        Pending::SecondFactorOnly(registration)
-    } else {
-        Pending::Standard(registration)
-    };
     let token = SessionToken::generate().map_err(|_| Error::SessionTokenGeneration)?;
     sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO tokens (org_id, app_id, user_id, identity_id, kind, state, token_digest,
@@ -169,18 +213,17 @@ pub async fn finish_registration(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(refused)?;
-    let (state, second_factor_only) =
-        serde_json::from_str::<Pending>(&row.1).map_err(|_| refused())?.into_parts();
+    let state: Pending = serde_json::from_str(&row.1).map_err(|_| refused())?;
     let attestation: RegisterPublicKeyCredential =
         serde_json::from_value(attestation.clone()).map_err(|_| refused())?;
+    let Some((key, second_factor_only, aaguid)) = state.finish(rp, &attestation) else {
+        tx.commit().await?;
+        return Err(refused());
+    };
     let discoverable = if second_factor_only {
         Some(false)
     } else {
         attestation.extensions.cred_props.as_ref().and_then(|props| props.rk)
-    };
-    let Ok(key) = rp.finish_passkey_registration(&attestation, &state) else {
-        tx.commit().await?;
-        return Err(refused());
     };
     let serialized = encode(&key)?;
     let identity: Uuid = sqlx::query_scalar(
@@ -193,11 +236,12 @@ pub async fn finish_registration(
     .await?;
     let id = sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO credentials (user_id, identity_id, kind, state, secret_hash, passkey,
-                                webauthn_id, sign_count, backup_eligible, backup_state, label, discoverable)
+                                webauthn_id, sign_count, backup_eligible, backup_state, label, discoverable,
+                                aaguid)
          SELECT $1, $2, 'webauthn', 'Active', '', saved, $4,
                 (saved->'cred'->>'counter')::bigint,
                 (saved->'cred'->>'backup_eligible')::boolean,
-                (saved->'cred'->>'backup_state')::boolean, $5, $6
+                (saved->'cred'->>'backup_state')::boolean, $5, $6, $9
          FROM (SELECT $3::text::jsonb AS saved) payload
          WHERE (SELECT count(*) FROM credentials c JOIN identities i ON i.id = c.identity_id
                 WHERE c.user_id = $1 AND i.org_id = $7 AND c.kind = 'webauthn'
@@ -212,6 +256,7 @@ pub async fn finish_registration(
     .bind(discoverable)
     .bind(scope.org_id)
     .bind(MAX_PASSKEYS)
+    .bind(aaguid)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(id) = id else {

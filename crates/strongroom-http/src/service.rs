@@ -79,6 +79,8 @@ struct ServiceAccount {
     /// `/accounts/{name}/service`.
     prefix: Box<str>,
     scope: SessionScope,
+    /// Attested authenticator models the namespace accepts, by AAGUID.
+    models: std::collections::BTreeMap<Uuid, Box<str>>,
     key: ServiceKeyDigest,
     register: bool,
     register_kinds: RegisterKinds,
@@ -127,6 +129,12 @@ impl ServiceState {
                     name: name.into(),
                     prefix: format!("/accounts/{name}/service").into(),
                     scope: account.scope(),
+                    models: account
+                        .webauthn
+                        .iter()
+                        .flat_map(|passkeys| passkeys.models())
+                        .map(|(aaguid, name)| (aaguid, name.into()))
+                        .collect(),
                     key,
                     register: account.register,
                     register_kinds: account.register_kinds,
@@ -547,8 +555,16 @@ impl<'a> From<&'a Device> for DeviceItem<'a> {
 }
 
 #[derive(Serialize)]
-struct PasskeysResponse {
-    passkeys: Vec<RegisteredPasskey>,
+struct PasskeysResponse<'a> {
+    passkeys: Vec<PasskeyItem<'a>>,
+}
+
+#[derive(Serialize)]
+struct PasskeyItem<'a> {
+    #[serde(flatten)]
+    key: &'a RegisteredPasskey,
+    /// The configured name of the attested model, when it is still listed.
+    model: Option<&'a str>,
 }
 
 /// `{"user_id", "device_id", "label"}`: another label for a device.
@@ -865,7 +881,9 @@ async fn passkeys(
 ) -> Result<Response, ApiError> {
     account.control.admit()?;
     let user_id = queried_user(req)?;
-    let passkeys = state.db.run(|db| passkey::list(db, account.scope, user_id)).await?;
+    let found = state.db.run(|db| passkey::list(db, account.scope, user_id)).await?;
+    let model = |key: &RegisteredPasskey| account.models.get(&key.aaguid?).map(AsRef::as_ref);
+    let passkeys = found.iter().map(|key| PasskeyItem { key, model: model(key) }).collect();
     Ok(json(StatusCode::OK, PasskeysResponse { passkeys }, None))
 }
 

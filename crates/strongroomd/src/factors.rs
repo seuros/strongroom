@@ -119,10 +119,11 @@ fn listing(namespace: &str, report: &FactorReport) -> String {
         let last_used =
             key.last_used_at.map_or_else(|| "never".to_owned(), |at| format!("{at:.0}"));
         let discoverable = key.discoverable.map_or("unknown", yes);
+        let attested = key.aaguid.map_or_else(|| "no".to_owned(), |model| model.to_string());
         let _ = writeln!(
             out,
             "  credential_id={} state={} label={:?} created={:.0} last_used={last_used} \
-             discoverable={discoverable}",
+             discoverable={discoverable} attested={attested}",
             key.credential_id,
             state(key.state),
             key.label,

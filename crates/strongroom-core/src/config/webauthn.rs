@@ -1,8 +1,13 @@
 //! Per-account relying-party and browser-origin policy.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use url::Url;
-use webauthn_rs::prelude::{Webauthn, WebauthnBuilder};
+use uuid::Uuid;
+use webauthn_rs::prelude::{
+    AttestationCaList, AttestationCaListBuilder, Webauthn, WebauthnBuilder,
+};
 
 use super::{ConfigError, invalid};
 
@@ -14,6 +19,21 @@ pub struct PasskeyConfig {
     pub origins: Vec<Url>,
     #[serde(default)]
     pub allow_insecure_localhost: bool,
+    /// When not empty, a registration must be attested as one of these.
+    #[serde(default)]
+    pub authenticators: Vec<Authenticator>,
+}
+
+/// One authenticator model a namespace accepts, and the root that vouches
+/// for it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Authenticator {
+    /// Shown on a "your keys" page.
+    pub name: String,
+    pub aaguid: Uuid,
+    /// The manufacturer's attestation root certificate, PEM.
+    pub ca_pem: String,
 }
 
 impl PasskeyConfig {
@@ -57,6 +77,43 @@ impl PasskeyConfig {
             builder = builder.append_allowed_origin(origin);
         }
         builder.build().map_err(|_| bad())
+    }
+
+    /// The roots and models a registration must be attested by, or `None`
+    /// when the namespace accepts any authenticator.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a blank or oversized name, a repeated AAGUID, more than 64
+    /// models and a certificate that does not parse.
+    pub fn attestation(&self) -> Result<Option<AttestationCaList>, ConfigError> {
+        let bad = || invalid("accounts.webauthn.authenticators", "invalid name, AAGUID or CA");
+        if self.authenticators.is_empty() {
+            return Ok(None);
+        }
+        if self.authenticators.len() > 64 || self.models().len() != self.authenticators.len() {
+            return Err(bad());
+        }
+        let mut list = AttestationCaListBuilder::new();
+        for model in &self.authenticators {
+            if model.name.trim().is_empty() || model.name.len() > 128 || model.aaguid.is_nil() {
+                return Err(bad());
+            }
+            list.insert_device_pem(
+                model.ca_pem.as_bytes(),
+                model.aaguid,
+                model.name.clone(),
+                BTreeMap::new(),
+            )
+            .map_err(|_| bad())?;
+        }
+        Ok(Some(list.build()))
+    }
+
+    /// The accepted models' names, by AAGUID.
+    #[must_use]
+    pub fn models(&self) -> BTreeMap<Uuid, &str> {
+        self.authenticators.iter().map(|model| (model.aaguid, model.name.as_str())).collect()
     }
 }
 

@@ -18,7 +18,8 @@ mod registration;
 pub(in crate::auth) use factor::prove_bound;
 pub(super) use factor::{begin_factor, prove_factor};
 pub use registration::{
-    begin_registration, begin_registration_named, display_name_valid, finish_registration,
+    NewPasskey, begin_registration, begin_registration_named, display_name_valid,
+    finish_registration,
 };
 mod listing;
 mod removal;

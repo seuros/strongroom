@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 
-use base64ct::{Base64, Encoding as _};
+use base64ct::{Base64, Base64UrlUnpadded, Encoding as _};
 use rama::Service;
 use rama::bytes::Bytes;
 use rama::crypto::dep::rcgen;
@@ -15,8 +15,15 @@ use rama::http::{Body, HeaderMap, Method, Request, Response, StatusCode};
 use rama::net::address::SocketAddress;
 use rama::net::stream::SocketInfo;
 use rama::tls::rustls::dep::rustls;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use uuid::Uuid;
+use webauthn_authenticator_rs::WebauthnAuthenticator as _;
+use webauthn_authenticator_rs::prelude::{
+    CreationChallengeResponse, RequestChallengeResponse, Url,
+};
+use webauthn_authenticator_rs::softtoken::SoftToken;
 
 /// `(name, value)` request header pairs.
 pub type Headers<'a> = &'a [(&'a str, &'a str)];
@@ -200,4 +207,56 @@ pub fn pki() -> &'static Pki {
             .expect("server config");
         Pki { server: Arc::new(server) }
     })
+}
+
+/// The browser origin the software authenticator signs for.
+pub const PASSKEY_ORIGIN: &str = "https://app.example.test";
+
+/// See the core suite: the soft token holds no resident keys, so this plays
+/// the browser's part for a discoverable credential; every signature is real.
+pub struct SoftKey(SoftToken);
+
+impl SoftKey {
+    pub fn new() -> Self {
+        Self(SoftToken::new(true).expect("soft token").0)
+    }
+
+    fn origin() -> Url {
+        Url::parse(PASSKEY_ORIGIN).expect("origin")
+    }
+
+    pub fn register(&mut self, options: &Value) -> Value {
+        let mut options = options.clone();
+        let selection = &mut options["publicKey"]["authenticatorSelection"];
+        selection["residentKey"] = "discouraged".into();
+        selection["requireResidentKey"] = false.into();
+        let options: CreationChallengeResponse =
+            serde_json::from_value(options).expect("creation options");
+        let credential = self.0.do_registration(Self::origin(), options).expect("registration");
+        serde_json::to_value(credential).expect("attestation JSON")
+    }
+
+    pub fn sign(
+        &mut self,
+        options: &Value,
+        discoverable: Option<(&str, Uuid)>,
+        verify: bool,
+    ) -> Value {
+        let mut options = options.clone();
+        if let Some((id, _)) = discoverable {
+            options["publicKey"]["allowCredentials"] = json!([{"type": "public-key", "id": id}]);
+        }
+        if !verify {
+            options["publicKey"]["userVerification"] = "discouraged".into();
+        }
+        let options: RequestChallengeResponse =
+            serde_json::from_value(options).expect("request options");
+        let assertion = self.0.do_authentication(Self::origin(), options).expect("assertion");
+        let mut assertion = serde_json::to_value(assertion).expect("assertion JSON");
+        if let Some((_, user)) = discoverable {
+            assertion["response"]["userHandle"] =
+                Base64UrlUnpadded::encode_string(user.as_bytes()).into();
+        }
+        assertion
+    }
 }

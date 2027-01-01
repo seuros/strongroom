@@ -54,6 +54,8 @@ pub struct PasskeyFactor {
     pub state: CredentialState,
     /// `Some(false)`: second factor only. `None`: residency unknown.
     pub discoverable: Option<bool>,
+    /// The authenticator model its attestation proved, if one was asked for.
+    pub aaguid: Option<Uuid>,
 }
 
 /// One live OIDC link: the identity, its federated credential and the issuer
@@ -173,7 +175,7 @@ SELECT
               AND c.state = 'Active' AND i.kind NOT IN ('oidc', 'webauthn'))";
 
 const PASSKEYS: &str = "\
-SELECT c.id, c.label, c.created_at, c.last_used_at, c.state, c.discoverable
+SELECT c.id, c.label, c.created_at, c.last_used_at, c.state, c.discoverable, c.aaguid
 FROM credentials c JOIN identities i ON i.id = c.identity_id
 WHERE c.user_id = $1 AND i.org_id = $2 AND c.kind = 'webauthn'
 ORDER BY c.created_at, c.id";
@@ -194,6 +196,7 @@ struct PasskeyRow {
     last_used_at: Option<jiff_sqlx::Timestamp>,
     state: CredentialState,
     discoverable: Option<bool>,
+    aaguid: Option<Uuid>,
 }
 
 #[derive(FromRow)]
@@ -250,6 +253,7 @@ pub async fn list_factors(
                 last_used_at: row.last_used_at.map(jiff_sqlx::Timestamp::to_jiff),
                 state: row.state,
                 discoverable: row.discoverable,
+                aaguid: row.aaguid,
             })
             .collect(),
         oidc_links: links
