@@ -761,6 +761,7 @@ completions under `strongroom::recovery`, with no identity, password or token.
 | `POST` | `/accounts/<name>/service/imports` | Imports an account with a pre-hashed password (importing namespaces) |
 | `POST` | `/accounts/<name>/service/imports/password` | Replaces an imported account's password, if it still holds the expected hash (importing namespaces) |
 | `GET` | `/accounts/<name>/service/devices?user_id=<uuid>` | Lists a user's active devices in the namespace; see [Devices](#devices) |
+| `GET` | `/accounts/<name>/service/passkeys?user_id=<uuid>` | Lists a user's active passkeys and security keys; see [Security keys](#security-keys) |
 | `POST` | `/accounts/<name>/service/devices/labels` | `{user_id, device_id, label}`: relabels a device and answers `{changed}` |
 | `POST` | `/accounts/<name>/service/devices/revocations` | `{user_id, device_id}`: ends a device, its sessions and the grants issued to it, and answers `{revoked, revoked_sessions, revoked_grants}` |
 | `GET` | `/accounts/<name>/service/events` | Reads the namespace's event feed |
@@ -1877,7 +1878,8 @@ It covers the whole public listener in named namespaces:
 - The session: `me`, `rotate`, `logout`, `change_password`, `audience_token`.
 - Guarded changes, each with an `OidcStepUp` proof: `begin_totp`,
   `confirm_totp`, `remove_totp`; `begin_passkey_step_up`,
-  `begin_passkey_registration`, `register_passkey`, `remove_passkey`;
+  `begin_passkey_registration` (`begin_security_key_registration` for a
+  second-factor-only hardware key), `register_passkey`, `remove_passkey`;
   `link_oidc`, `unlink_oidc`.
 
 Seeds, recovery codes and minted tokens come back as `Secret`, which `Debug`
@@ -2196,6 +2198,29 @@ not expose a verified residency property: the browser's `credProps` signal
 is not signed. An explicit `rk: false` makes the credential second-factor
 only; an absent hint stays unknown. Primary login still requires a matching
 user handle in a valid, user-verified discoverable assertion.
+
+#### Security keys
+
+A hardware key (a YubiKey, say) holds a limited number of resident
+credentials. To spare them, send `"second_factor_only": true` to
+`/auth/passkey/register/begin`: the options then ask for
+`residentKey: "discouraged"` and carry `hints: ["security-key"]`, so the
+browser leads with the hardware-key prompt. Both are preferences the browser
+or authenticator may ignore (a platform passkey can still answer, and stores
+a resident credential); the server records the credential as second-factor only whatever the browser
+reports. Such a key
+answers the second-factor prompt and step-up, still with user verification
+(its PIN), and never signs in alone: it does not count as a way to log in
+when another credential is removed.
+
+`GET /accounts/<name>/service/passkeys?user_id=<uuid>` answers
+`{"passkeys": [...]}` for a "your keys" page: the user's active passkeys and
+security keys in the namespace's org, oldest first, at most 64 (the most a
+member may hold; a registration past that is refused), each with
+`credential_id` (what `/auth/passkey/remove` takes), `label`, `created_at`,
+`last_used_at`, `second_factor_only`, `backup_eligible` and `backed_up`
+(whether the authenticator may sync the credential, and whether it does). A
+key is a credential, not a [device](#devices): it roams between them.
 
 Discoverable primary login requires user verification and issues `amr = {hwk}`;
 it does not ask for TOTP afterward. A passkey used after password or OIDC
