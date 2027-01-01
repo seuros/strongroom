@@ -701,7 +701,13 @@ async fn postgres_sdk_a_member_renames_and_keeps_both_their_session_and_their_ol
 #[tokio::test]
 #[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
 async fn postgres_sdk_declares_devices_ties_a_grant_to_one_and_revokes_it() {
-    let mut config = delegating("");
+    // The namespace accepts one attested authenticator model.
+    let model = Uuid::from_u128(0x2fc0_579f);
+    let mut config = delegating(&format!(
+        "{WEBAUTHN}[[accounts.users.webauthn.authenticators]]\nname = \"Test key\"\naaguid = \"{model}\"\n\
+         ca_pem = '''\n{}'''\n",
+        include_str!("../../../../strongroom-core/tests/fixtures/attestation_root.pem")
+    ));
     let pool = prepared(&mut config).await;
     let state = ServiceState::new(pool.clone(), &config, &keys(), Arc::default()).expect("state");
     let service = listen(state, &config).await;
@@ -730,23 +736,7 @@ async fn postgres_sdk_declares_devices_ties_a_grant_to_one_and_revokes_it() {
 
     // A hardware key is listed with the member's passkeys, not their devices.
     assert_eq!(client.passkeys(user()).await, Ok(Vec::new()));
-    sqlx::query(
-        "WITH identity AS (
-             INSERT INTO identities (org_id, user_id, kind, value, state)
-             SELECT org_id, user_id, 'webauthn', uuidv7()::text, 'Verified'
-             FROM accounts WHERE user_id = $1 RETURNING id
-         )
-         INSERT INTO credentials (user_id, identity_id, kind, state, secret_hash, passkey,
-                                  webauthn_id, sign_count, backup_eligible, backup_state,
-                                  label, discoverable)
-         SELECT $1, id, 'webauthn', 'Active', '', '{}'::jsonb, uuid_send(uuidv7()), 0,
-                false, false, 'YubiKey', false
-         FROM identity",
-    )
-    .bind(user())
-    .execute(&pool)
-    .await
-    .expect("security key");
+    add_security_key(&pool, model).await;
     let keys = client.passkeys(user()).await.expect("passkeys");
     let [key] = keys.as_slice() else { panic!("one key: {keys:?}") };
     assert_eq!(
@@ -754,6 +744,11 @@ async fn postgres_sdk_declares_devices_ties_a_grant_to_one_and_revokes_it() {
         ("YubiKey", true, false)
     );
     assert_eq!(key.last_used_at, None);
+    assert_eq!((key.aaguid, key.model.as_deref()), (Some(model), Some("Test key")));
+    // A namespace that lists models asks every registration for its attestation.
+    let proof = OidcStepUp { password: Some("seeded-password"), ..OidcStepUp::default() };
+    let begun = members.begin_passkey_registration(&laptop, &proof, None).await.expect("options");
+    assert_eq!(begun.options["publicKey"]["attestation"], "direct");
 
     assert_eq!(client.rename_device(user(), phone_device, "My phone").await, Ok(true));
     let listed = client.devices(user()).await.expect("devices");
@@ -889,6 +884,95 @@ async fn postgres_sdk_enrols_totp_answers_the_second_factor_on_a_device_and_remo
     assert!(matches!(login().await, Ok(Login::Session { .. })));
     drop(public);
     drop_schema(pool, &config).await;
+}
+
+/// Passkeys on, for the origin the software authenticator signs for.
+const WEBAUTHN: &str = "\n[accounts.users.webauthn]\nrp_id = \"example.test\"\n\
+                        rp_name = \"Strongroom\"\norigins = [\"https://app.example.test\"]\n";
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_sdk_enrols_a_security_key_answers_the_second_factor_with_it_and_removes_it() {
+    use crate::test_support::SoftKey;
+    use strongroom::login::{PasskeyAssertion, PasskeyRegistration, PasskeyRemove};
+
+    let mut config = delegating(WEBAUTHN);
+    let pool = prepared(&mut config).await;
+    let state = ServiceState::new(pool.clone(), &config, &keys(), Arc::default()).expect("state");
+    let service = listen(state, &config).await;
+    let public = listen_public(&pool, &config).await;
+    let client = sdk(&service);
+    let members = PublicClient::new(&public.base, "users").expect("client");
+    let login = || members.login(IdentityKind::Email, "same@example.test", "seeded-password", None);
+    let Ok(Login::Session { token, .. }) = login().await else { panic!("a session") };
+    let password = OidcStepUp { password: Some("seeded-password"), ..OidcStepUp::default() };
+
+    let mut key = SoftKey::new();
+    let begun = members
+        .begin_security_key_registration(&token, &password, Some("Ada"))
+        .await
+        .expect("creation options");
+    let asked = &begun.options["publicKey"];
+    assert_eq!(asked["authenticatorSelection"]["residentKey"], "discouraged");
+    assert_eq!(asked["hints"], json!(["security-key"]));
+    let attestation = key.register(&begun.options);
+    let registration =
+        PasskeyRegistration { ceremony: &begun.ceremony, attestation: &attestation, label: "Key" };
+    let registered = members.register_passkey(&token, &registration).await.expect("registered");
+    assert_eq!(registered.recovery_codes.len(), 10);
+    let listed = client.passkeys(user()).await.expect("passkeys");
+    let [only] = listed.as_slice() else { panic!("one key: {listed:?}") };
+    assert_eq!(
+        (only.credential_id, only.label.as_str(), only.second_factor_only, only.aaguid),
+        (registered.credential_id, "Key", true, None)
+    );
+
+    // The next login owes the factor, and the key answers it.
+    let Ok(Login::SecondFactor(owed)) = login().await else { panic!("a second factor") };
+    let begun = members.begin_passkey(Some(&owed.challenge), None).await.expect("request options");
+    let assertion = key.sign(&begun.options, None, true);
+    let answer = PasskeyAssertion {
+        challenge: Some(&owed.challenge),
+        ceremony: &begun.ceremony,
+        assertion: &assertion,
+    };
+    let answered = members.passkey(&answer, None, None).await;
+    let Ok(Login::Session { token: second, .. }) = answered else { panic!("{answered:?}") };
+    assert!(client.passkeys(user()).await.expect("passkeys")[0].last_used_at.is_some());
+
+    // Removal is guarded: the password, and the key itself as the fresh factor.
+    let step_up = members.begin_passkey_step_up(&second).await.expect("step-up options");
+    let assertion = key.sign(&step_up.options, None, true);
+    let proof =
+        OidcStepUp { ceremony: Some(&step_up.ceremony), assertion: Some(&assertion), ..password };
+    let removal = PasskeyRemove { credential_id: registered.credential_id, proof };
+    members.remove_passkey(&second, &removal).await.expect("removed");
+    assert_eq!(client.passkeys(user()).await, Ok(Vec::new()));
+    drop((service, public));
+    drop_schema(pool, &config).await;
+}
+
+/// A second-factor-only key of the seeded member, attested as `model`,
+/// inserted directly.
+async fn add_security_key(pool: &sqlx::PgPool, model: Uuid) {
+    sqlx::query(
+        "WITH identity AS (
+             INSERT INTO identities (org_id, user_id, kind, value, state)
+             SELECT org_id, user_id, 'webauthn', uuidv7()::text, 'Verified'
+             FROM accounts WHERE user_id = $1 RETURNING id
+         )
+         INSERT INTO credentials (user_id, identity_id, kind, state, secret_hash, passkey,
+                                  webauthn_id, sign_count, backup_eligible, backup_state,
+                                  label, discoverable, aaguid)
+         SELECT $1, id, 'webauthn', 'Active', '', '{}'::jsonb, uuid_send(uuidv7()), 0,
+                false, false, 'YubiKey', false, $2
+         FROM identity",
+    )
+    .bind(user())
+    .bind(model)
+    .execute(pool)
+    .await
+    .expect("security key");
 }
 
 fn url_encode(value: &str) -> String {

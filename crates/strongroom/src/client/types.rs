@@ -187,6 +187,11 @@ pub struct Passkey {
     pub backup_eligible: bool,
     /// Whether it is synced now.
     pub backed_up: bool,
+    /// The authenticator model its attestation proved, when the namespace
+    /// asked for one at registration.
+    pub aaguid: Option<Uuid>,
+    /// That model's configured name, while the namespace still lists it.
+    pub model: Option<String>,
 }
 
 /// What revoking a device ended.
