@@ -2213,13 +2213,38 @@ answers the second-factor prompt and step-up, still with user verification
 (its PIN), and never signs in alone: it does not count as a way to log in
 when another credential is removed.
 
+To accept only known hardware, list the models under the namespace's
+`webauthn` table. Every registration there then asks for direct attestation
+and is refused unless the authenticator's certificate chains to the listed
+root and names the listed AAGUID:
+
+```toml
+[[accounts.admin.webauthn.authenticators]]
+name = "YubiKey 5 NFC"
+aaguid = "2fc0579f-8113-47ea-b116-bb5a8db9202a"
+ca_pem = '''
+-----BEGIN CERTIFICATE-----
+...the manufacturer's attestation root...
+-----END CERTIFICATE-----
+'''
+```
+
+At most 64 models, each AAGUID once; several may share a root. Synced
+passkeys cannot register there: they do not attest. The list is checked at
+registration only. Keys enrolled before it was set keep working and show
+`"aaguid": null` (`attested=no` in `strongroom-admin factors list`): revoke
+them so their owners enrol again. There is no metadata-service sync: you
+maintain the list.
+
 `GET /accounts/<name>/service/passkeys?user_id=<uuid>` answers
 `{"passkeys": [...]}` for a "your keys" page: the user's active passkeys and
 security keys in the namespace's org, oldest first, at most 64 (the most a
 member may hold; a registration past that is refused), each with
 `credential_id` (what `/auth/passkey/remove` takes), `label`, `created_at`,
 `last_used_at`, `second_factor_only`, `backup_eligible` and `backed_up`
-(whether the authenticator may sync the credential, and whether it does). A
+(whether the authenticator may sync the credential, and whether it does),
+`aaguid` (the model its attestation proved, else `null`) and `model` (that
+model's configured name, `null` once it is no longer listed). A
 key is a credential, not a [device](#devices): it roams between them.
 
 Discoverable primary login requires user verification and issues `amr = {hwk}`;
@@ -2249,7 +2274,7 @@ strongroom-admin factors list --namespace users --user 0193...
 # mfa_lock: locked until 2026-12-08T13:27:54Z
 # password: active
 # passkeys: 1
-#   credential_id=0193... state=active label="YubiKey 5C" created=... last_used=... discoverable=yes
+#   credential_id=0193... state=active label="YubiKey 5C" created=... last_used=... discoverable=yes attested=no
 # oidc_links: 1
 #   identity_id=0193... credential_id=0193... issuer="https://accounts.google.com" created=...
 strongroom-admin factors reset-mfa --namespace users --user 0193... --apply
