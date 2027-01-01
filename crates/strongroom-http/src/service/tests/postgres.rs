@@ -1074,3 +1074,95 @@ async fn postgres_usernames_register_only_where_the_namespace_lists_the_kind() {
     assert_eq!(recovery.status, StatusCode::BAD_REQUEST, "{}", recovery.text());
     drop_schema(pool, &config).await;
 }
+
+fn login_on(device: &serde_json::Value) -> Request {
+    let body = json!({
+        "identity_kind": "email", "identity": "same@example.test",
+        "password": "seeded-password", "device": device,
+    });
+    request(Method::POST, "/accounts/users/auth/login", &[], body.to_string())
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_devices_are_declared_at_login_listed_labelled_and_revoked() {
+    let mut config = config();
+    let pool = prepared(&mut config).await;
+    let Apps { public, service } = apps(&pool, &config);
+    let plain = send(&public, login("same@example.test", "seeded-password")).await;
+    assert!(body(&plain).get("device_id").is_none(), "no device declared, nothing said");
+    let undeclared = me(&public, &bearer(&plain)).await;
+    assert!(undeclared.get("device_id").is_none(), "released clients read exact key sets");
+
+    let phone = json!({"id": "phone-1", "label": "Pixel 9", "kind": "native"});
+    let laptop = json!({"id": "laptop-1", "label": "Work laptop", "kind": "browser"});
+    let on_phone = send(&public, login_on(&phone)).await;
+    assert_eq!(on_phone.status, StatusCode::OK, "{}", on_phone.text());
+    let phone_id = body(&on_phone)["device_id"].clone();
+    assert!(phone_id.is_string(), "{phone_id}");
+    let phone_session = bearer(&on_phone);
+    let seen = me(&public, &phone_session).await;
+    assert_eq!(seen["device_id"], phone_id);
+    let user = seen["user_id"].clone();
+    let laptop_session = bearer(&send(&public, login_on(&laptop)).await);
+    for bad in [
+        json!({"id": "", "label": "x", "kind": "native"}),
+        json!({"id": "x", "label": "x", "kind": "toaster"}),
+        json!({"id": "x", "label": "a\nb", "kind": "cli"}),
+    ] {
+        let refused = send(&public, login_on(&bad)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{bad}");
+        assert!(refused.text().contains("invalid_device"), "{}", refused.text());
+    }
+
+    let devices_path =
+        format!("/accounts/users/service/devices?user_id={}", user.as_str().expect("id"));
+    let list = async || {
+        let reply = send(&service, call(Method::GET, &devices_path, &[], "")).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        body(&reply)["devices"].as_array().expect("devices").clone()
+    };
+    let devices = list().await;
+    assert_eq!(devices.len(), 2);
+    let listed = devices.iter().find(|device| device["device_id"] == phone_id).expect("phone");
+    assert_eq!(
+        (&listed["external_id"], &listed["label"], &listed["kind"], &listed["sessions"]),
+        (&json!("phone-1"), &json!("Pixel 9"), &json!("native"), &json!(1))
+    );
+    let sessions =
+        format!("/accounts/users/service/sessions?user_id={}", user.as_str().expect("id"));
+    let sessions = body(&send(&service, call(Method::GET, &sessions, &[], "")).await);
+    let linked = sessions["sessions"].as_array().expect("sessions");
+    assert_eq!(linked.iter().filter(|session| session["device_id"] == phone_id).count(), 1);
+
+    let post = |route: &'static str, payload: serde_json::Value| {
+        let path = format!("/accounts/users/service/devices/{route}");
+        call(Method::POST, &path, &[], payload.to_string())
+    };
+    let labelled = json!({"user_id": user, "device_id": phone_id, "label": "Old phone"});
+    let reply = send(&service, post("labels", labelled.clone())).await;
+    assert_eq!((reply.status, body(&reply)), (StatusCode::OK, json!({"changed": true})));
+    let reply = send(&service, post("labels", labelled)).await;
+    assert_eq!(body(&reply), json!({"changed": false}));
+    let empty = json!({"user_id": user, "device_id": phone_id, "label": ""});
+    assert_eq!(send(&service, post("labels", empty)).await.status, StatusCode::BAD_REQUEST);
+
+    let target = json!({"user_id": user, "device_id": phone_id});
+    let reply = send(&service, post("revocations", target.clone())).await;
+    assert_eq!(
+        (reply.status, body(&reply)),
+        (StatusCode::OK, json!({"revoked": true, "revoked_sessions": 1, "revoked_grants": 0}))
+    );
+    assert_eq!(status_of(&public, me_with(&phone_session)).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status_of(&public, me_with(&laptop_session)).await, StatusCode::OK);
+    let reply = send(&service, post("revocations", target)).await;
+    assert_eq!(body(&reply), json!({"revoked": false, "revoked_sessions": 0, "revoked_grants": 0}));
+    let stranger = json!({"user_id": Uuid::max(), "device_id": phone_id});
+    assert_eq!(send(&service, post("revocations", stranger)).await.status, StatusCode::NOT_FOUND);
+
+    let back = send(&public, login_on(&phone)).await;
+    assert_eq!(back.status, StatusCode::OK, "a revoked device does not block the sign-in");
+    assert_eq!(body(&back)["device_id"], json!(null), "but the session is not linked to it");
+    assert_eq!(list().await.len(), 1);
+    drop_schema(pool, &config).await;
+}

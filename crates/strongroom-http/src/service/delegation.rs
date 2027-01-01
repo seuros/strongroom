@@ -141,6 +141,7 @@ impl Route {
 const INVALID_REQUEST: ApiError = ApiError::Rejected(StatusCode::BAD_REQUEST, "invalid_request");
 const INVALID_GRANT: ApiError = ApiError::Rejected(StatusCode::BAD_REQUEST, "invalid_grant");
 const INVALID_TARGET: ApiError = ApiError::Rejected(StatusCode::BAD_REQUEST, "invalid_target");
+const INVALID_DEVICE: ApiError = ApiError::Rejected(StatusCode::BAD_REQUEST, "invalid_device");
 const INVALID_SCOPE: ApiError = ApiError::Rejected(StatusCode::BAD_REQUEST, "invalid_scope");
 const INVALID_CLIENT: ApiError = ApiError::Rejected(StatusCode::UNAUTHORIZED, "invalid_client");
 const UNKNOWN_CLIENT: ApiError =
@@ -376,6 +377,7 @@ async fn tokens(ctx: Context<'_>, route: Route, req: Request) -> Result<Response
                 resource: body.resource.one()?,
                 code_challenge: &body.code_challenge,
                 approved_scope: &body.approved_scope,
+                client_device_id: body.client_device_id,
             };
             match db.run(|pool| issue_code(pool, scope, policy, request)).await? {
                 CodeIssue::Issued(issued) => {
@@ -386,6 +388,7 @@ async fn tokens(ctx: Context<'_>, route: Route, req: Request) -> Result<Response
                 CodeIssue::InvalidSession => Err(INVALID_SESSION),
                 CodeIssue::InvalidClient => Err(INVALID_CLIENT),
                 CodeIssue::InvalidTarget => Err(INVALID_TARGET),
+                CodeIssue::InvalidDevice => Err(INVALID_DEVICE),
             }
         }
         Route::Exchange => {
@@ -720,6 +723,8 @@ struct CodeBody {
     resource: Resources,
     code_challenge: String,
     approved_scope: String,
+    #[serde(default)]
+    client_device_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -872,6 +877,8 @@ enum IntrospectionResponse {
         scope: String,
         expires_at: Timestamp,
         identity_verified: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device_id: Option<Uuid>,
     },
     Personal {
         active: bool,
@@ -899,6 +906,7 @@ impl From<Introspection> for IntrospectionResponse {
                 scope: grant.scope,
                 expires_at: grant.expires_at,
                 identity_verified: grant.identity_verified,
+                device_id: grant.device_id,
             },
             Introspection::Personal(token) => Self::Personal {
                 active: true,
@@ -924,6 +932,8 @@ struct GrantItem<'a> {
     approved_scope: &'a str,
     created_at: Timestamp,
     last_used_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_id: Option<Uuid>,
 }
 
 impl<'a> From<&'a GrantSummary> for GrantItem<'a> {
@@ -937,6 +947,7 @@ impl<'a> From<&'a GrantSummary> for GrantItem<'a> {
             approved_scope: &grant.approved_scope,
             created_at: grant.created_at,
             last_used_at: grant.last_used_at,
+            device_id: grant.device_id,
         }
     }
 }

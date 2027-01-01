@@ -1,6 +1,6 @@
 use super::{
     Account, ApiError, Deserialize, IntoResponse, LoginPolicy, PublicState, Request, Response,
-    StatusCode, Uuid, client, complete_login, json, mfa::decode, step_up,
+    StatusCode, Uuid, client, complete_login, device, json, mfa::decode, step_up,
 };
 use serde_json::{Value, json as data};
 use strongroom_core::auth::{
@@ -47,6 +47,7 @@ struct Body {
     password: Option<String>,
     code: Option<String>,
     display_name: Option<String>,
+    device: Option<device::DeviceBody>,
 }
 
 #[allow(clippy::too_many_lines)] // Keep admission, dispatch and refusal auditing in one scope.
@@ -68,6 +69,7 @@ pub(super) async fn handle(
     let member = account.cookie.token(req.headers());
     let replaced = account.cookie.presented_cookie(req.headers());
     let body: Body = decode(req).await?;
+    let device = device::declared(body.device.as_ref())?;
     let policy = LoginPolicy { ttl: state.sessions.ttl, unverified_grace: account.grace() };
     let _worker = if matches!(action, RegisterBegin | Remove) {
         state.password_change.admit()?;
@@ -143,7 +145,7 @@ pub(super) async fn handle(
                     .await
             };
             match login {
-                Ok(login) => complete_login(state, account, login, replaced).await,
+                Ok(login) => complete_login(state, account, login, replaced, device).await,
                 Err(error) => Err(error),
             }
         }

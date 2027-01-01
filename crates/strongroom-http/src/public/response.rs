@@ -105,6 +105,9 @@ impl From<AccountControlError> for ApiError {
             AccountControlError::InvalidUsername => {
                 Self::Rejected(StatusCode::BAD_REQUEST, "invalid_username")
             }
+            AccountControlError::InvalidLabel => {
+                Self::Rejected(StatusCode::BAD_REQUEST, "invalid_label")
+            }
             AccountControlError::Core(core) => core.into(),
         }
     }

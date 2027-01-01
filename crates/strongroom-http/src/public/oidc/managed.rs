@@ -191,6 +191,10 @@ struct Callback {
     state: String,
     code: Option<String>,
     error: Option<String>,
+    /// Read by the caller, through `DeviceBody::peek`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    device: Option<serde::de::IgnoredAny>,
 }
 
 pub(super) async fn complete(

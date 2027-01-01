@@ -2,7 +2,7 @@
 
 use super::{
     Account, Action, ApiError, Deserialize, IntoResponse, PublicState, Request, Response,
-    StatusCode, Uuid, client, complete_login, json, read_body, step_up,
+    StatusCode, Uuid, client, complete_login, device, json, read_body, step_up,
 };
 use strongroom_core::AuthError;
 use strongroom_core::auth::{login::PasswordLogin, oidc};
@@ -21,6 +21,10 @@ struct Redemption {
     code: Option<String>,
     ceremony: Option<String>,
     assertion: Option<serde_json::Value>,
+    /// Read by [`device::DeviceBody::peek`].
+    #[serde(default)]
+    #[allow(dead_code)]
+    device: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +87,12 @@ pub(super) async fn handle(
         return Ok((StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response());
     }
     let denied = || ApiError::Auth(AuthError::InvalidCredentials);
+    let declared = if matches!(action, Action::OidcBegin(_) | Action::OidcLink) {
+        None
+    } else {
+        device::DeviceBody::peek(&bytes)?
+    };
+    let device = device::declared(declared.as_ref())?;
     let (provider, result, link) = match action {
         Action::OidcBegin(i) => return managed::begin(state, account, i, &bytes).await,
         Action::OidcComplete(i) => {
@@ -147,7 +157,9 @@ pub(super) async fn handle(
         })
         .await;
     match audit_refusal(state, scope, result).await? {
-        PasswordLogin::Session(login) => complete_login(state, account, login, replaced).await,
+        PasswordLogin::Session(login) => {
+            complete_login(state, account, login, replaced, device).await
+        }
         PasswordLogin::MfaRequired(challenge) => {
             if state.mfa_key.is_none() && account.webauthn.is_none() {
                 return Err(denied());

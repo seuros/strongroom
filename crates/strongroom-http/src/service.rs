@@ -28,6 +28,7 @@ use strongroom_core::auth::account_control::{
     Closure, LiveSession, Reinstatement, Suspension, change_username, close_account, list_sessions,
     reinstate_account, revoke_session_family, revoke_user_sessions, suspend_account,
 };
+use strongroom_core::auth::device::{Device, list_devices, rename_device, revoke_device};
 use strongroom_core::auth::events::{Event, EventCursor, EventLimit, list_events};
 use strongroom_core::auth::provision::{ImportFields, ProvisionRequest, provision_password};
 use strongroom_core::auth::recovery::{RecoveryIssue, issue_recovery};
@@ -195,6 +196,12 @@ pub fn router(state: ServiceState) -> Router {
                 format!("{}/sessions/revocations", routes.prefix),
                 endpoint(Action::RevokeSession),
             )
+            .with_get(format!("{}/devices", routes.prefix), endpoint(Action::Devices))
+            .with_post(format!("{}/devices/labels", routes.prefix), endpoint(Action::LabelDevice))
+            .with_post(
+                format!("{}/devices/revocations", routes.prefix),
+                endpoint(Action::RevokeDevice),
+            )
             .with_get(format!("{}/events", routes.prefix), endpoint(Action::Events));
         if routes.delegation.is_some() {
             for (get, path, route) in delegation::Route::ALL {
@@ -240,6 +247,9 @@ enum Action {
     Rename,
     Sessions,
     RevokeSession,
+    Devices,
+    LabelDevice,
+    RevokeDevice,
     Import,
     ReplacePassword,
     Delegation(delegation::Route),
@@ -316,6 +326,17 @@ impl Service<Request> for Endpoint {
             Action::RevokeSession => {
                 let result = after(authorized, session_revocation(state, account, req)).await;
                 record(state, account, "session_revocation", result)
+            }
+            Action::Devices => after(authorized, devices(state, account, &req))
+                .await
+                .unwrap_or_else(IntoResponse::into_response),
+            Action::LabelDevice => {
+                let result = after(authorized, device_label(state, account, req)).await;
+                record(state, account, "device_label", result)
+            }
+            Action::RevokeDevice => {
+                let result = after(authorized, device_revocation(state, account, req)).await;
+                record(state, account, "device_revocation", result)
             }
             Action::Import => {
                 let result = after(authorized, import(state, account, req)).await;
@@ -483,6 +504,69 @@ struct SessionItem<'a> {
     rotated_at: Option<Timestamp>,
     expires_at: Timestamp,
     amr: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct DevicesResponse<'a> {
+    devices: Vec<DeviceItem<'a>>,
+}
+
+#[derive(Serialize)]
+struct DeviceItem<'a> {
+    device_id: Uuid,
+    external_id: &'a str,
+    label: &'a str,
+    kind: &'static str,
+    created_at: Timestamp,
+    last_seen_at: Timestamp,
+    sessions: u64,
+    grants: u64,
+}
+
+impl<'a> From<&'a Device> for DeviceItem<'a> {
+    fn from(device: &'a Device) -> Self {
+        Self {
+            device_id: device.device_id,
+            external_id: &device.external_id,
+            label: &device.label,
+            kind: device.kind.as_str(),
+            created_at: device.created_at,
+            last_seen_at: device.last_seen_at,
+            sessions: device.sessions,
+            grants: device.grants,
+        }
+    }
+}
+
+/// `{"user_id", "device_id", "label"}`: another label for a device.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceLabelBody {
+    user_id: Uuid,
+    device_id: Uuid,
+    label: String,
+}
+
+#[derive(Serialize)]
+struct DeviceLabelled {
+    changed: bool,
+}
+
+/// `{"user_id", "device_id"}`: one device to end.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceBody {
+    user_id: Uuid,
+    device_id: Uuid,
+}
+
+#[derive(Serialize)]
+struct DeviceRevoked {
+    revoked: bool,
+    revoked_sessions: u64,
+    revoked_grants: u64,
 }
 
 impl<'a> From<&'a LiveSession> for SessionItem<'a> {
@@ -494,6 +578,7 @@ impl<'a> From<&'a LiveSession> for SessionItem<'a> {
             rotated_at: live.rotated_at,
             expires_at: live.expires_at,
             amr: &live.amr,
+            device_id: live.device_id,
         }
     }
 }
@@ -751,19 +836,77 @@ async fn rename(
     Ok((json(StatusCode::OK, body, None), outcome))
 }
 
+/// The `?user_id=<uuid>` a listing is for: exactly that one parameter.
+fn queried_user(req: &Request) -> Result<Uuid, ApiError> {
+    const INVALID: ApiError = ApiError::Rejected(StatusCode::BAD_REQUEST, "invalid query");
+    let query = req.uri().query().map(QueryRef::as_encoded_str);
+    match query.as_deref().unwrap_or_default().split_once('=') {
+        Some(("user_id", id)) => Uuid::try_parse(id).map_err(|_| INVALID),
+        _ => Err(INVALID),
+    }
+}
+
+/// A user's active devices in the namespace, for a "your devices" page.
+async fn devices(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: &Request,
+) -> Result<Response, ApiError> {
+    account.control.admit()?;
+    let user_id = queried_user(req)?;
+    let found = state.db.run(|db| list_devices(db, account.scope, user_id)).await?;
+    let body = DevicesResponse { devices: found.iter().map(DeviceItem::from).collect() };
+    Ok(json(StatusCode::OK, body, None))
+}
+
+/// Gives one of a user's devices another label.
+async fn device_label(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: Request,
+) -> Result<(Response, AccountControlOutcome), ApiError> {
+    account.control.admit()?;
+    let body: DeviceLabelBody = parsed(req).await?;
+    let changed = state
+        .db
+        .run(|db| rename_device(db, account.scope, body.user_id, body.device_id, &body.label))
+        .await?;
+    let outcome =
+        if changed { AccountControlOutcome::Renamed } else { AccountControlOutcome::Unchanged };
+    Ok((json(StatusCode::OK, DeviceLabelled { changed }, None), outcome))
+}
+
+/// Ends one device of a user: its sessions and the grants issued to it.
+async fn device_revocation(
+    state: &ServiceState,
+    account: &ServiceAccount,
+    req: Request,
+) -> Result<(Response, AccountControlOutcome), ApiError> {
+    account.control.admit()?;
+    let body: DeviceBody = parsed(req).await?;
+    let done =
+        state.db.run(|db| revoke_device(db, account.scope, body.user_id, body.device_id)).await?;
+    let outcome = if done.revoked {
+        AccountControlOutcome::Revoked
+    } else {
+        AccountControlOutcome::Unchanged
+    };
+    let body = DeviceRevoked {
+        revoked: done.revoked,
+        revoked_sessions: done.revoked_sessions,
+        revoked_grants: done.revoked_grants,
+    };
+    Ok((json(StatusCode::OK, body, None), outcome))
+}
+
 /// A user's live sessions in the namespace, for a "where am I signed in" page.
 async fn sessions(
     state: &ServiceState,
     account: &ServiceAccount,
     req: &Request,
 ) -> Result<Response, ApiError> {
-    const INVALID: ApiError = ApiError::Rejected(StatusCode::BAD_REQUEST, "invalid query");
     account.control.admit()?;
-    let query = req.uri().query().map(QueryRef::as_encoded_str);
-    let user_id = match query.as_deref().unwrap_or_default().split_once('=') {
-        Some(("user_id", id)) => Uuid::try_parse(id).map_err(|_| INVALID)?,
-        _ => return Err(INVALID),
-    };
+    let user_id = queried_user(req)?;
     let live = state.db.run(|db| list_sessions(db, account.scope, user_id)).await?;
     let body = SessionsResponse { sessions: live.iter().map(SessionItem::from).collect() };
     Ok(json(StatusCode::OK, body, None))

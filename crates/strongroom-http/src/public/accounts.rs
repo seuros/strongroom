@@ -89,6 +89,8 @@ struct NamespacedBody<'a> {
     identity: Cow<'a, str>,
     #[serde(borrow)]
     password: Cow<'a, str>,
+    #[serde(default)]
+    device: Option<super::device::DeviceBody>,
 }
 
 impl<'a> LoginBody<'a> {
@@ -101,6 +103,7 @@ impl<'a> LoginBody<'a> {
                 identity_kind: body.identity_kind,
                 identity: body.identity,
                 password: body.password,
+                device: body.device,
             }
         } else {
             decode(bytes)?

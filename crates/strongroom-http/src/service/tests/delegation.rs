@@ -20,6 +20,13 @@ pub(super) fn delegating(extra: &str) -> Config {
     format!("{BASE}\n{ACCOUNTS}{DELEGATION}{extra}").parse().expect("delegating namespace")
 }
 
+/// [`delegating`] with TOTP on, its key read from `key_file`.
+pub(super) fn delegating_with_mfa(key_file: &std::path::Path) -> Config {
+    format!("mfa_key_file = {key_file:?}\n{BASE}\n{ACCOUNTS}{DELEGATION}")
+        .parse()
+        .expect("delegating namespace with MFA")
+}
+
 fn delegating_state(config: &Config) -> ServiceState {
     ServiceState::new(closed_pool(), config, &keys(), Arc::default()).expect("service state")
 }

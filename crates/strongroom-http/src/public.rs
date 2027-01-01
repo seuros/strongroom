@@ -31,6 +31,7 @@ use strongroom_core::auth::session::{
     load_session_in_scope, revoke_session_in_scope, rotate_session_in_scope,
 };
 use strongroom_core::config::{Config, PasswordPolicy, SessionConfig};
+use strongroom_core::domain::device::DeviceDeclaration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -493,6 +494,8 @@ struct LoginBody<'a> {
     identity: Cow<'a, str>,
     #[serde(borrow)]
     password: Cow<'a, str>,
+    #[serde(default)]
+    device: Option<device::DeviceBody>,
 }
 
 #[derive(Serialize)]
@@ -501,6 +504,9 @@ struct LoginResponse {
     user_id: Uuid,
     expires_at: Timestamp,
     identity_verified: bool,
+    /// Present when a device was declared; `null` when it was not linked.
+    #[serde(skip_serializing_if = "device::Link::is_undeclared")]
+    device_id: device::Link,
 }
 
 #[derive(Serialize)]
@@ -511,6 +517,8 @@ struct MeResponse {
     user_id: Uuid,
     expires_at: Timestamp,
     identity_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_id: Option<Uuid>,
 }
 
 async fn login(
@@ -526,6 +534,7 @@ async fn login(
     drop(reader);
     let body = LoginBody::decode(&bytes, account.scope)?;
     audit.identified(&body, &state.identity_tags);
+    let device = device::declared(body.device.as_ref())?;
     // Held through DB, hash waiting/work and response construction. A cancelled
     // handler drops its slot; already-running hashes remain bounded separately
     // by the core's cancellation-safe four-worker semaphore.
@@ -544,7 +553,7 @@ async fn login(
             ));
         }
     };
-    complete_login(state, account, login, replaced).await
+    complete_login(state, account, login, replaced, device).await
 }
 
 async fn complete_login(
@@ -552,6 +561,7 @@ async fn complete_login(
     account: &Account,
     login: LoginResult,
     replaced: Option<strongroom_core::auth::session::SessionToken>,
+    device: Option<DeviceDeclaration<'_>>,
 ) -> Result<Response, ApiError> {
     let cookie = account.cookie.issue(&login.token, login.expires_at)?;
     // Only a successful login retires it: a wrong password must never end the
@@ -559,9 +569,12 @@ async fn complete_login(
     if let Some(replaced) = replaced {
         revoke(state, account, &replaced).await?;
     }
-    Ok(json(StatusCode::OK, LoginResponse::from(&login), Some(cookie)))
+    let device_id = device::link(state, login.session_id, device).await?;
+    let body = LoginResponse { device_id, ..LoginResponse::from(&login) };
+    Ok(json(StatusCode::OK, body, Some(cookie)))
 }
 
+mod device;
 mod mfa;
 mod oidc;
 mod passkey;
@@ -706,6 +719,7 @@ impl From<&LoginResult> for LoginResponse {
             user_id: login.user_id,
             expires_at: login.expires_at,
             identity_verified: login.identity_verified,
+            device_id: device::Link::Undeclared,
         }
     }
 }
@@ -719,6 +733,7 @@ impl From<&SessionInfo> for MeResponse {
             user_id: session.user_id,
             expires_at: session.expires_at,
             identity_verified: session.identity_verified,
+            device_id: session.device_id,
         }
     }
 }

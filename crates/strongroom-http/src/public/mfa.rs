@@ -1,6 +1,7 @@
 use super::{
     Account, Action, ApiError, Deserialize, HeaderValue, IntoResponse, LoginPolicy, PublicState,
-    Request, Response, StatusCode, client, complete_login, header, json, read_body, step_up,
+    Request, Response, StatusCode, client, complete_login, device, header, json, read_body,
+    step_up,
 };
 use strongroom_core::auth::{
     login::redeem_mfa_code,
@@ -12,6 +13,8 @@ use strongroom_core::auth::{
 struct Proof {
     challenge: String,
     code: String,
+    #[serde(default)]
+    device: Option<device::DeviceBody>,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +43,7 @@ pub(super) async fn handle(
     if matches!(action, Action::Mfa) {
         let replaced = account.cookie.presented_cookie(req.headers());
         let body: Proof = decode(req).await?;
+        let device = device::declared(body.device.as_ref())?;
         let policy = LoginPolicy { ttl: state.sessions.ttl, unverified_grace: account.grace() };
         let result = state
             .db
@@ -54,7 +58,7 @@ pub(super) async fn handle(
                 )
             })
             .await?;
-        return complete_login(state, account, result, replaced).await;
+        return complete_login(state, account, result, replaced, device).await;
     }
     let key = state.mfa_key.as_ref().ok_or(ApiError::NOT_FOUND)?;
     let scope = account.scope.ok_or(ApiError::NOT_FOUND)?;
