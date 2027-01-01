@@ -132,8 +132,8 @@ impl ServiceState {
                     models: account
                         .webauthn
                         .iter()
-                        .flat_map(|passkeys| passkeys.models())
-                        .map(|(aaguid, name)| (aaguid, name.into()))
+                        .flat_map(|passkeys| &passkeys.authenticators)
+                        .map(|model| (model.aaguid, model.name.as_str().into()))
                         .collect(),
                     key,
                     register: account.register,

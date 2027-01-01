@@ -116,7 +116,7 @@ pub(super) async fn handle(
                     let new = passkey::NewPasskey {
                         display_name: body.display_name.as_deref(),
                         second_factor_only: body.second_factor_only.unwrap_or(false),
-                        attested_by: attested_by.clone(),
+                        attested_by,
                     };
                     passkey::begin_registration_named(db, scope, &rp, token, proof, new)
                 })

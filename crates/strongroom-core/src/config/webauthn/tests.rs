@@ -39,11 +39,14 @@ fn an_attested_namespace_names_each_model_once_with_a_root_that_parses() {
     assert!(matches!(config(Vec::new()).attestation(), Ok(None)), "no list, no attestation");
     let accepted = config(vec![model("Key A", 1, ROOT), model("Key B", 2, ROOT)]);
     let roots = accepted.attestation().expect("valid").expect("a list");
-    assert_eq!(roots.cas().len(), 1, "two models under one root");
-    assert_eq!(accepted.models().get(&Uuid::from_u128(2)), Some(&"Key B"));
+    let [root] = roots.cas().values().collect::<Vec<_>>()[..] else { panic!("one root") };
+    let models: Vec<_> =
+        root.aaguids().iter().map(|(id, model)| (id.as_u128(), model.description_en())).collect();
+    assert_eq!(models, [(1, "Key A"), (2, "Key B")], "two models under one root");
     for bad in [
         vec![model("Key A", 1, ROOT), model("Again", 1, ROOT)],
         vec![model(" ", 1, ROOT)],
+        vec![model("Key\u{0}", 1, ROOT)],
         vec![model("Key A", 0, ROOT)],
         vec![model("Key A", 1, "not a certificate")],
         (1..=65).map(|n| model("Key", n, ROOT)).collect(),

@@ -587,7 +587,9 @@ module Strongroom
                "last_used_at" => :timestamp_or_nil, "second_factor_only" => :boolean,
                "backup_eligible" => :boolean, "backed_up" => :boolean, "aaguid" => :uuid_or_nil,
                "model" => :string_or_nil}.freeze
-    private_constant :DEVICE, :PASSKEY
+    # What a kernel from before attested models leaves out.
+    UNATTESTED = {"aaguid" => nil, "model" => nil}.freeze
+    private_constant :DEVICE, :PASSKEY, :UNATTESTED
 
     # The active devices of `user_id` in the namespace, most recently seen
     # first, at most 100: a `Strongroom::Device` each.
@@ -598,7 +600,7 @@ module Strongroom
     # The user's active passkeys and security keys, oldest first, at most
     # 64: a `Strongroom::Passkey` each. Remove one with `remove_passkey`.
     def passkeys(user_id:)
-      listing("passkeys", user_id, PASSKEY, Passkey)
+      listing("passkeys", user_id, PASSKEY, Passkey, defaults: UNATTESTED)
     end
 
     # Gives a device another label (1 to 128 bytes). Whether it changed.
@@ -921,17 +923,19 @@ module Strongroom
     end
 
     # `GET <name>?user_id=`: `{<name> => [...]}`, at most 100 entries of
-    # exactly `schema`'s keys, each built into a `type`.
-    def listing(name, user_id, schema, type)
+    # exactly `schema`'s keys (`defaults` fills absent ones), each built into
+    # a `type`.
+    def listing(name, user_id, schema, type, defaults: {})
       raise InvalidRequest, "user_id must be a canonical UUID" unless canonical_uuid?(user_id)
       listed = parse(service_request(:get, "#{name}?user_id=#{user_id}", statuses: [200]))
-      unless listed.is_a?(Hash) && listed.keys == [name] && listed[name].is_a?(Array) && listed[name].size <= 100 &&
-          listed[name].all? { |entry|
-            entry.is_a?(Hash) && entry.keys.sort == schema.keys.sort && schema.all? { |key, kind| kind?(entry[key], kind) }
-          }
+      entries = listed[name].map { it.is_a?(Hash) ? defaults.merge(it) : it } if listed.is_a?(Hash) &&
+        listed.keys == [name] && listed[name].is_a?(Array) && listed[name].size <= 100
+      unless entries&.all? { |entry|
+        entry.is_a?(Hash) && entry.keys.sort == schema.keys.sort && schema.all? { |key, kind| kind?(entry[key], kind) }
+      }
         raise ProtocolError, "invalid service response"
       end
-      listed[name].map { |entry|
+      entries.map { |entry|
         type.new(**entry.to_h { |key, value|
           stamp = %i[timestamp timestamp_or_nil].include?(schema[key]) && !value.nil?
           [key.to_sym, stamp ? timestamp(value) : value.freeze]

@@ -1835,36 +1835,28 @@ async fn an_attested_registration_accepts_only_a_listed_model_under_its_root() {
             .expect("root");
         roots.build()
     };
-    // Each later registration spends one of the first one's recovery codes.
-    let mut codes: Vec<String> = Vec::new();
-    let mut enroll = async |device: &mut Device, aaguid, label: &str| {
-        let code = codes.pop();
-        let proof = rp::StepUp { code: code.as_deref(), ..password() };
+    let enroll = async |device: &mut Device, aaguid, label: &str| {
         let new = passkey::NewPasskey { attested_by: Some(listing(aaguid)), ..Default::default() };
-        let begun = passkey::begin_registration_named(&pool, SCOPE, &rp, &member.token, proof, new)
-            .await
-            .expect("begin");
+        let begun =
+            passkey::begin_registration_named(&pool, SCOPE, &rp, &member.token, password(), new)
+                .await
+                .expect("begin");
         assert_eq!(begun.options["publicKey"]["attestation"], "direct");
         let attestation = device.register(&begun.options);
-        let done = finish(&pool, &member.token, &begun.ceremony, &attestation, label).await;
-        if let Ok((_, issued)) = &done {
-            codes.extend(issued.0.iter().map(|code| code.as_str().to_owned()));
-        }
-        done.map(|(id, _)| id)
+        finish(&pool, &member.token, &begun.ceremony, &attestation, label).await.map(|(id, _)| id)
     };
 
-    let id = enroll(&mut device, AAGUID, "attested").await.expect("a listed model");
-    let listed = passkey::list(&pool, SCOPE, USER).await.expect("list");
-    assert_eq!(
-        listed.iter().map(|key| (key.credential_id, key.aaguid)).collect::<Vec<_>>(),
-        [(id, Some(AAGUID))]
-    );
     // The right root, another model.
     refused(enroll(&mut device, Uuid::from_u128(7), "other model").await);
     // The right model, under a root the namespace does not list.
     let mut stranger = Device::new();
     refused(enroll(&mut stranger, AAGUID, "other root").await);
-    assert_eq!(passkey::list(&pool, SCOPE, USER).await.expect("list").len(), 1);
+    assert_eq!(passkey::list(&pool, SCOPE, USER).await.expect("list"), []);
+
+    let id = enroll(&mut device, AAGUID, "attested").await.expect("a listed model");
+    let listed = passkey::list(&pool, SCOPE, USER).await.expect("list");
+    let listed: Vec<_> = listed.iter().map(|key| (key.credential_id, key.aaguid)).collect();
+    assert_eq!(listed, [(id, Some(AAGUID))]);
     cleanup(&pool, &schema).await;
 }
 

@@ -1,6 +1,6 @@
 //! Per-account relying-party and browser-origin policy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use url::Url;
@@ -84,19 +84,23 @@ impl PasskeyConfig {
     ///
     /// # Errors
     ///
-    /// Rejects a blank or oversized name, a repeated AAGUID, more than 64
-    /// models and a certificate that does not parse.
+    /// Rejects a blank, oversized or control-character name, a repeated
+    /// AAGUID, more than 64 models and a certificate that does not parse.
     pub fn attestation(&self) -> Result<Option<AttestationCaList>, ConfigError> {
         let bad = || invalid("accounts.webauthn.authenticators", "invalid name, AAGUID or CA");
         if self.authenticators.is_empty() {
             return Ok(None);
         }
-        if self.authenticators.len() > 64 || self.models().len() != self.authenticators.len() {
+        if self.authenticators.len() > 64 {
             return Err(bad());
         }
+        let mut seen = BTreeSet::new();
         let mut list = AttestationCaListBuilder::new();
         for model in &self.authenticators {
-            if model.name.trim().is_empty() || model.name.len() > 128 || model.aaguid.is_nil() {
+            if !crate::auth::passkey::display_name_valid(&model.name)
+                || model.aaguid.is_nil()
+                || !seen.insert(model.aaguid)
+            {
                 return Err(bad());
             }
             list.insert_device_pem(
@@ -108,12 +112,6 @@ impl PasskeyConfig {
             .map_err(|_| bad())?;
         }
         Ok(Some(list.build()))
-    }
-
-    /// The accepted models' names, by AAGUID.
-    #[must_use]
-    pub fn models(&self) -> BTreeMap<Uuid, &str> {
-        self.authenticators.iter().map(|model| (model.aaguid, model.name.as_str())).collect()
     }
 }
 

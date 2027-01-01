@@ -289,7 +289,7 @@ class ServiceClientTest < Minitest::Test
            "aaguid" => nil, "model" => nil}
     used = key.merge("last_used_at" => "2026-12-02T00:00:00Z", "second_factor_only" => false, "aaguid" => USER,
       "model" => "YubiKey 5 NFC")
-    c, service = registering(response(data: {"passkeys" => [key, used]}))
+    c, service = registering(response(data: {"passkeys" => [key.except("aaguid", "model"), used]}))
     first, second = c.passkeys(user_id: USER)
     assert_equal [DEVICE, "YubiKey", Time.utc(2026, 12, 1), nil, true, false, false, nil, nil], first.to_h.values
     assert_equal [Time.utc(2026, 12, 2), false, USER, "YubiKey 5 NFC"],

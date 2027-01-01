@@ -2231,7 +2231,9 @@ ca_pem = '''
 
 At most 64 models, each AAGUID once; several may share a root. Synced
 passkeys cannot register there: they do not attest. The list is checked at
-registration only. Keys enrolled before it was set keep working and show
+registration only, when the ceremony begins: one begun up to five minutes
+before a change to the list still finishes under the old one. Keys enrolled
+before it was set keep working and show
 `"aaguid": null` (`attested=no` in `strongroom-admin factors list`): revoke
 them so their owners enrol again. There is no metadata-service sync: you
 maintain the list.

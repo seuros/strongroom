@@ -18,7 +18,7 @@ use crate::auth::session::{SessionScope, SessionToken};
 enum Pending {
     SecondFactorOnly(PasskeyRegistration),
     Attested {
-        registration: Box<AttestedPasskeyRegistration>,
+        registration: AttestedPasskeyRegistration,
         second_factor_only: bool,
     },
     #[serde(untagged)]
@@ -123,7 +123,6 @@ pub async fn begin_registration_named(
         let (options, registration) = rp
             .start_attested_passkey_registration(user, &name, shown, Some(ids), roots, None)
             .map_err(|_| refused())?;
-        let registration = Box::new(registration);
         (options, Pending::Attested { registration, second_factor_only })
     } else {
         let (options, registration) =
