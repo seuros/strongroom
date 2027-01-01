@@ -212,6 +212,10 @@ async fn guarded_changes_present_the_session_and_their_proof() {
     members.begin_passkey_registration(&token, &proof, Some("Ada")).await.expect("options");
     sent_to("/auth/passkey/register/begin", with(json!({"display_name": "Ada"})));
 
+    script.queue(200, &options, &[]);
+    members.begin_security_key_registration(&token, &proof, None).await.expect("options");
+    sent_to("/auth/passkey/register/begin", with(json!({"second_factor_only": true})));
+
     script.queue(201, &json!({"credential_id": DEVICE, "recovery_codes": []}), &[]);
     let registration =
         PasskeyRegistration { ceremony: "cer", attestation: &proof_json, label: "Key" };

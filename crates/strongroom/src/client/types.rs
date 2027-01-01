@@ -172,6 +172,23 @@ pub struct Device {
     pub grants: u64,
 }
 
+/// One active passkey or security key of a member. A credential, not a
+/// device: a hardware key roams between them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Passkey {
+    /// What [`crate::public::PublicClient::remove_passkey`] takes.
+    pub credential_id: Uuid,
+    pub label: String,
+    pub created_at: Timestamp,
+    pub last_used_at: Option<Timestamp>,
+    /// A second factor and step-up proof only: it never signs in alone.
+    pub second_factor_only: bool,
+    /// Whether the authenticator may sync the credential to other devices.
+    pub backup_eligible: bool,
+    /// Whether it is synced now.
+    pub backed_up: bool,
+}
+
 /// What revoking a device ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct DeviceRevocation {

@@ -310,6 +310,17 @@ impl<T: Transport> ServiceClient<T> {
         decode(&self.call(Method::Get, path, None).await?)
     }
 
+    /// `GET /<name>?user_id=`: the member's list, under the key `name`.
+    async fn listed<R: DeserializeOwned>(
+        &self,
+        name: &str,
+        user_id: Uuid,
+    ) -> Result<Vec<R>, ServiceError> {
+        let answer = self.call(Method::Get, &format!("/{name}?user_id={user_id}"), None).await?;
+        let mut listed: std::collections::HashMap<String, Vec<R>> = decode(&answer)?;
+        listed.remove(name).ok_or(ServiceError::Unexpected { status: answer.status, code: None })
+    }
+
     /// A revocation's answer: whether anything live ended.
     async fn revoked(&self, path: &str, body: &serde_json::Value) -> Result<bool, ServiceError> {
         #[derive(serde::Deserialize)]
@@ -433,12 +444,7 @@ impl<T: Transport> ServiceClient<T> {
     ///
     /// `not_found`, `429`, `503`.
     pub async fn sessions(&self, user_id: Uuid) -> Result<Vec<LiveSession>, ServiceError> {
-        #[derive(serde::Deserialize)]
-        struct Listed {
-            sessions: Vec<LiveSession>,
-        }
-        let listed: Listed = self.get(&format!("/sessions?user_id={user_id}")).await?;
-        Ok(listed.sessions)
+        self.listed("sessions", user_id).await
     }
 
     /// `POST /sessions/revocations`: end one sign-in of the member, by the
@@ -467,12 +473,17 @@ impl<T: Transport> ServiceClient<T> {
     ///
     /// `not_found`, `429`, `503`.
     pub async fn devices(&self, user_id: Uuid) -> Result<Vec<Device>, ServiceError> {
-        #[derive(serde::Deserialize)]
-        struct Listed {
-            devices: Vec<Device>,
-        }
-        let listed: Listed = self.get(&format!("/devices?user_id={user_id}")).await?;
-        Ok(listed.devices)
+        self.listed("devices", user_id).await
+    }
+
+    /// `GET /passkeys`: the member's active passkeys and security keys,
+    /// oldest first, at most 64.
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, `429`, `503`.
+    pub async fn passkeys(&self, user_id: Uuid) -> Result<Vec<Passkey>, ServiceError> {
+        self.listed("passkeys", user_id).await
     }
 
     /// `POST /devices/labels`: give a device another label. Whether it changed.

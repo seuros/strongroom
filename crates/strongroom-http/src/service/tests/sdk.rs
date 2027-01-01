@@ -728,6 +728,33 @@ async fn postgres_sdk_declares_devices_ties_a_grant_to_one_and_revokes_it() {
     let phone = members.rotate(&phone, None).await.expect("rotated");
     assert_eq!(phone.session.device_id, Some(phone_device));
 
+    // A hardware key is listed with the member's passkeys, not their devices.
+    assert_eq!(client.passkeys(user()).await, Ok(Vec::new()));
+    sqlx::query(
+        "WITH identity AS (
+             INSERT INTO identities (org_id, user_id, kind, value, state)
+             SELECT org_id, user_id, 'webauthn', uuidv7()::text, 'Verified'
+             FROM accounts WHERE user_id = $1 RETURNING id
+         )
+         INSERT INTO credentials (user_id, identity_id, kind, state, secret_hash, passkey,
+                                  webauthn_id, sign_count, backup_eligible, backup_state,
+                                  label, discoverable)
+         SELECT $1, id, 'webauthn', 'Active', '', '{}'::jsonb, uuid_send(uuidv7()), 0,
+                false, false, 'YubiKey', false
+         FROM identity",
+    )
+    .bind(user())
+    .execute(&pool)
+    .await
+    .expect("security key");
+    let keys = client.passkeys(user()).await.expect("passkeys");
+    let [key] = keys.as_slice() else { panic!("one key: {keys:?}") };
+    assert_eq!(
+        (key.label.as_str(), key.second_factor_only, key.backed_up),
+        ("YubiKey", true, false)
+    );
+    assert_eq!(key.last_used_at, None);
+
     assert_eq!(client.rename_device(user(), phone_device, "My phone").await, Ok(true));
     let listed = client.devices(user()).await.expect("devices");
     let seen: Vec<_> = listed
@@ -798,7 +825,8 @@ fn totp_code(secret: &str) -> String {
     let now = jiff::Timestamp::now().as_second();
     (0..1_000_000)
         .map(|code| format!("{code:06}"))
-        .find(|code| strongroom_core::auth::totp::matching_step(&seed, now, code).is_some())
+        // The current step's code: it stays valid across one step boundary.
+        .find(|code| strongroom_core::auth::totp::matching_step(&seed, now, code) == Some(now / 30))
         .expect("a matching code")
 }
 

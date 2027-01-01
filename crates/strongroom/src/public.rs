@@ -532,14 +532,42 @@ impl<T: PublicTransport> PublicClient<T> {
         proof: &OidcStepUp<'_>,
         display_name: Option<&str>,
     ) -> Result<PasskeyOptions, PublicError> {
+        self.begin_registration(token, proof, display_name, false).await
+    }
+
+    /// [`PublicClient::begin_passkey_registration`] for a hardware key used
+    /// as a second factor only: it is asked for a non-resident credential
+    /// where it supports one, sparing its slots, and never signs in alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`PublicClient::begin_passkey_registration`].
+    pub async fn begin_security_key_registration(
+        &self,
+        token: &SessionToken,
+        proof: &OidcStepUp<'_>,
+        display_name: Option<&str>,
+    ) -> Result<PasskeyOptions, PublicError> {
+        self.begin_registration(token, proof, display_name, true).await
+    }
+
+    async fn begin_registration(
+        &self,
+        token: &SessionToken,
+        proof: &OidcStepUp<'_>,
+        display_name: Option<&str>,
+        second_factor_only: bool,
+    ) -> Result<PasskeyOptions, PublicError> {
         #[derive(Serialize)]
         struct Body<'a> {
             #[serde(flatten)]
             proof: &'a OidcStepUp<'a>,
             #[serde(skip_serializing_if = "Option::is_none")]
             display_name: Option<&'a str>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            second_factor_only: bool,
         }
-        let body = Body { proof, display_name };
+        let body = Body { proof, display_name, second_factor_only };
         self.member("/auth/passkey/register/begin", Some(&body), token).await
     }
 
