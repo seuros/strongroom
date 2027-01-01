@@ -263,11 +263,11 @@ async fn fragment_mode_survives_the_transaction_to_approval_and_denial() {
         AuthorizationTransaction::new(request, "b", transaction::DEFAULT_TTL).expect("tx");
     let issuer = "iss=https%3A%2F%2Frog.usaid.com";
     assert_eq!(
-        transaction::approve(&client, &config, &transaction, "sr1_SESSION").await,
+        transaction::approve(&client, &config, &transaction, "sr1_SESSION", None).await,
         Ok(format!("{REDIRECT}#code=sra1_CODE&state=xyz&{issuer}"))
     );
     assert_eq!(
-        transaction::approve(&client, &config, &transaction, "sr1_SESSION").await,
+        transaction::approve(&client, &config, &transaction, "sr1_SESSION", None).await,
         Ok(format!("{REDIRECT}#error=invalid_target&state=xyz&{issuer}"))
     );
     assert_eq!(
@@ -620,13 +620,15 @@ async fn approval_sends_the_transactions_fields_and_redirects_with_code_state_an
     let fake = Scripted::default();
     fake.answer(201, &json!({"code": "sra1_CODE", "expires_at": "2026-12-04T15:00:00Z"}))
         .answer(401, &json!({"error": "invalid_session"}))
+        .answer(400, &json!({"error": "invalid_device"}))
         .answer(400, &json!({"error": "invalid_target"}));
     let client = client(fake);
     let config = config();
     let transaction =
         AuthorizationTransaction::new(validated(), "b", transaction::DEFAULT_TTL).expect("tx");
-    let location =
-        transaction::approve(&client, &config, &transaction, "sr1_SESSION").await.expect("code");
+    let location = transaction::approve(&client, &config, &transaction, "sr1_SESSION", None)
+        .await
+        .expect("code");
     assert_eq!(
         location,
         format!("{REDIRECT}?code=sra1_CODE&state=xyz&iss=https%3A%2F%2Frog.usaid.com")
@@ -638,11 +640,18 @@ async fn approval_sends_the_transactions_fields_and_redirects_with_code_state_an
                "resource": RESOURCE, "code_challenge": CHALLENGE, "approved_scope": "mcp"})
     );
     assert_eq!(
-        transaction::approve(&client, &config, &transaction, "sr1_x").await,
+        transaction::approve(&client, &config, &transaction, "sr1_x", None).await,
         Err(transaction::ApprovalError::LoginRequired)
     );
-    let refused =
-        transaction::approve(&client, &config, &transaction, "sr1_x").await.expect("redirect");
+    // A device that is not the member's is the consent page's error: no redirect.
+    assert_eq!(
+        transaction::approve(&client, &config, &transaction, "sr1_x", Some(uuid::Uuid::max()))
+            .await,
+        Err(transaction::ApprovalError::InvalidDevice)
+    );
+    let refused = transaction::approve(&client, &config, &transaction, "sr1_x", None)
+        .await
+        .expect("redirect");
     assert!(refused.contains("error=invalid_target"));
     assert!(transaction::deny(&config, &transaction).contains("error=access_denied&state=xyz"));
 }

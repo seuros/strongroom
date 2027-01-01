@@ -48,6 +48,7 @@ fn secrets_and_keys_never_show_in_debug() {
         resource: Resources(&["https://a.test/mcp"]),
         code_challenge: "c",
         approved_scope: "read",
+        client_device_id: None,
     };
     assert!(!format!("{code:?}").contains("SECRET"));
     let registration = Registration {

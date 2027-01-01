@@ -8,14 +8,19 @@ use strongroom::client::{
     Disconnect, ExchangeRequest, Introspection, PageRequest, PersonalTokenRequest, Registration,
     Resources, ServiceClient, ServiceError, ServiceKey, operation_id,
 };
+use strongroom::login::OidcStepUp;
 use strongroom::oauth::authorize::{self, Decision};
 use strongroom::oauth::transaction::{
     self, AuthorizationTransaction, MemoryTransactionStore, TransactionStore,
 };
 use strongroom::oauth::{OAuthConfig, bearer, registration, revocation, token};
-use strongroom::public::{IdentityKind, Login, PublicClient, PublicError};
+use strongroom::public::{
+    DeviceDeclaration, DeviceKind, IdentityKind, Login, PublicClient, PublicError,
+};
 
-use super::delegation::{CHALLENGE, REDIRECT, RESOURCE, VERIFIER, delegating, session_token};
+use super::delegation::{
+    CHALLENGE, REDIRECT, RESOURCE, VERIFIER, delegating, delegating_with_mfa, session_token,
+};
 use super::postgres::{Apps, apps, drop_schema, prepared};
 use crate::Scope;
 
@@ -77,7 +82,7 @@ async fn postgres_sdk_drives_a_whole_connection_over_http() {
 
     let (client_id, consumed) = consented(&client, &oauth).await;
     let location =
-        transaction::approve(&client, &oauth, &consumed, &session).await.expect("approved");
+        transaction::approve(&client, &oauth, &consumed, &session, None).await.expect("approved");
     let code = location
         .split(['?', '&'])
         .find_map(|pair| pair.strip_prefix("code="))
@@ -105,7 +110,8 @@ async fn postgres_sdk_drives_a_whole_connection_over_http() {
     assert_eq!((replay.status, replay.body.as_str()), (400, r#"{"error":"invalid_grant"}"#));
 
     // The replay ended the grant; connect again with the typed client directly.
-    let again = transaction::approve(&client, &oauth, &consumed, &session).await.expect("again");
+    let again =
+        transaction::approve(&client, &oauth, &consumed, &session, None).await.expect("again");
     let code = again.split(['?', '&']).find_map(|pair| pair.strip_prefix("code=")).expect("code");
     let decoded: String = url::form_urlencoded::parse(format!("c={code}").as_bytes())
         .next()
@@ -271,7 +277,8 @@ async fn connected(
     session: &str,
 ) -> (String, String, String) {
     let (client_id, consumed) = consented(client, oauth).await;
-    let location = transaction::approve(client, oauth, &consumed, session).await.expect("approved");
+    let location =
+        transaction::approve(client, oauth, &consumed, session, None).await.expect("approved");
     let code =
         location.split(['?', '&']).find_map(|pair| pair.strip_prefix("code=")).expect("code");
     let answered = token::token(
@@ -688,6 +695,171 @@ async fn postgres_sdk_a_member_renames_and_keeps_both_their_session_and_their_ol
     client.suspend(bob.user_id).await.expect("suspended");
     assert_eq!(rename(bob.user_id, "robert").await, conflict("account_inactive"));
     drop((service, public));
+    drop_schema(pool, &config).await;
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_sdk_declares_devices_ties_a_grant_to_one_and_revokes_it() {
+    let mut config = delegating("");
+    let pool = prepared(&mut config).await;
+    let state = ServiceState::new(pool.clone(), &config, &keys(), Arc::default()).expect("state");
+    let service = listen(state, &config).await;
+    let public = listen_public(&pool, &config).await;
+    let client = sdk(&service);
+    let oauth = oauth();
+    let members = PublicClient::new(&public.base, "users").expect("client");
+    let members = &members;
+    let login = |id: &'static str, label: &'static str, kind| async move {
+        let device = Some(DeviceDeclaration { id, label, kind });
+        let login = members
+            .login_on(IdentityKind::Email, "same@example.test", "seeded-password", device, None)
+            .await;
+        match login {
+            Ok(Login::Session { token, issued }) => (token, issued.device_id.expect("linked")),
+            other => panic!("a session: {other:?}"),
+        }
+    };
+    let (laptop, laptop_device) = login("l1", "Work laptop", DeviceKind::Browser).await;
+    let (phone, phone_device) = login("p1", "Pixel 9", DeviceKind::Native).await;
+
+    // The device follows the session through `/me` and a rotation.
+    assert_eq!(members.me(&phone).await.expect("me").device_id, Some(phone_device));
+    let phone = members.rotate(&phone, None).await.expect("rotated");
+    assert_eq!(phone.session.device_id, Some(phone_device));
+
+    assert_eq!(client.rename_device(user(), phone_device, "My phone").await, Ok(true));
+    let listed = client.devices(user()).await.expect("devices");
+    let seen: Vec<_> = listed
+        .iter()
+        .map(|d| (d.device_id, d.label.as_str(), d.kind.as_str(), d.sessions))
+        .collect();
+    assert_eq!(
+        seen,
+        [(phone_device, "My phone", "native", 1), (laptop_device, "Work laptop", "browser", 1)]
+    );
+
+    // The consent names the phone: its grant says so and ends with it.
+    let (client_id, consumed) = consented(&client, &oauth).await;
+    let location =
+        transaction::approve(&client, &oauth, &consumed, laptop.expose(), Some(phone_device))
+            .await
+            .expect("approved");
+    let code = url::Url::parse(&location)
+        .expect("location")
+        .query_pairs()
+        .find_map(|(name, value)| (name == "code").then(|| value.into_owned()))
+        .expect("code");
+    let grant = client
+        .exchange(&ExchangeRequest {
+            client_id: &client_id,
+            code: &code,
+            code_verifier: VERIFIER,
+            redirect_uri: Some(REDIRECT),
+            resource: Resources(&[RESOURCE]),
+        })
+        .await
+        .expect("exchange");
+    let access = grant.access_token.expose();
+    let Introspection::Active(active) = client.introspect(access, RESOURCE).await.expect("live")
+    else {
+        panic!("active")
+    };
+    assert!(
+        matches!(active, strongroom::client::ActiveToken::Grant { device_id, .. } if device_id == Some(phone_device))
+    );
+
+    let ended = client.revoke_device(user(), phone_device).await.expect("revoked");
+    // Two session rows: the phone's rotated token and its successor.
+    assert_eq!((ended.revoked, ended.revoked_sessions, ended.revoked_grants), (true, 2, 1));
+    assert_eq!(members.me(&phone.token).await.err(), Some(PublicError::InvalidSession));
+    assert_eq!(client.introspect(access, RESOURCE).await, Ok(Introspection::Inactive));
+    members.me(&laptop).await.expect("the laptop stays signed in");
+    assert_eq!(client.devices(user()).await.expect("devices").len(), 1);
+
+    // A revoked device takes no new grant, and that is not the client's error.
+    let again =
+        transaction::approve(&client, &oauth, &consumed, laptop.expose(), Some(phone_device)).await;
+    assert_eq!(again, Err(transaction::ApprovalError::InvalidDevice));
+    drop((service, public));
+    drop_schema(pool, &config).await;
+}
+
+/// A current code for a base32 TOTP `secret`, found with the kernel's own check.
+fn totp_code(secret: &str) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut bits = secret.bytes().flat_map(|byte| {
+        let value = ALPHABET.iter().position(|&letter| letter == byte).expect("base32");
+        (0..5).rev().map(move |bit| u8::from(value >> bit & 1 == 1))
+    });
+    let seed: [u8; 20] = std::array::from_fn(|_| {
+        (0..8).fold(0, |byte, _| byte << 1 | bits.next().expect("160 bits"))
+    });
+    let now = jiff::Timestamp::now().as_second();
+    (0..1_000_000)
+        .map(|code| format!("{code:06}"))
+        .find(|code| strongroom_core::auth::totp::matching_step(&seed, now, code).is_some())
+        .expect("a matching code")
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL 18 at STRONGROOM_TEST_DATABASE_URL"]
+async fn postgres_sdk_enrols_totp_answers_the_second_factor_on_a_device_and_removes_it() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let key_file = std::env::temp_dir()
+        .join(format!("strongroom-mfa-{}.key", operation_id().expect("random")));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&key_file)
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, b"0123456789abcdef0123456789abcdef")
+        })
+        .expect("key file");
+    let mut config = delegating_with_mfa(&key_file);
+    std::fs::remove_file(&key_file).expect("the key was read");
+    let pool = prepared(&mut config).await;
+    let public = listen_public(&pool, &config).await;
+    let members = PublicClient::new(&public.base, "users").expect("client");
+    let login = || members.login(IdentityKind::Email, "same@example.test", "seeded-password", None);
+    let Ok(Login::Session { token, .. }) = login().await else { panic!("a session") };
+
+    let pending = members.begin_totp(&token).await.expect("a seed");
+    assert!(pending.otpauth_uri.expose().contains(pending.secret.expose()));
+    assert!(!format!("{pending:?}").contains(pending.secret.expose()));
+    let wrong = members.confirm_totp(&token, "000000x").await;
+    assert!(matches!(wrong, Err(PublicError::InvalidRequest { .. })), "{wrong:?}");
+    let codes = members
+        .confirm_totp(&token, &totp_code(pending.secret.expose()))
+        .await
+        .expect("enrolled")
+        .recovery_codes;
+    assert_eq!(codes.len(), 10);
+    assert_eq!(members.begin_totp(&token).await.err(), Some(PublicError::MfaEnrolled));
+
+    // The next login owes the factor, and the device is declared with it.
+    let Ok(Login::SecondFactor(owed)) = login().await else { panic!("a second factor") };
+    let device = DeviceDeclaration { id: "p1", label: "Pixel 9", kind: DeviceKind::Native };
+    let refused = members.second_factor(&owed.challenge, "000000x", Some(device), None).await;
+    assert_eq!(refused.err(), Some(PublicError::InvalidCredentials));
+    let Ok(Login::SecondFactor(owed)) = login().await else { panic!("a second factor") };
+    let answered =
+        members.second_factor(&owed.challenge, codes[0].expose(), Some(device), None).await;
+    let Ok(Login::Session { token: second, issued }) = answered else { panic!("{answered:?}") };
+    assert!(issued.device_id.is_some());
+    assert_eq!(members.me(&second).await.expect("me").device_id, issued.device_id);
+
+    // Removal needs the password and a factor; afterwards a login owes nothing.
+    let mut proof = OidcStepUp { password: Some("seeded-password"), ..OidcStepUp::default() };
+    assert_eq!(
+        members.remove_totp(&second, &proof).await.err(),
+        Some(PublicError::InvalidCredentials)
+    );
+    proof.code = Some(codes[1].expose());
+    members.remove_totp(&second, &proof).await.expect("removed");
+    assert!(matches!(login().await, Ok(Login::Session { .. })));
+    drop(public);
     drop_schema(pool, &config).await;
 }
 

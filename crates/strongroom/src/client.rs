@@ -459,6 +459,60 @@ impl<T: Transport> ServiceClient<T> {
         self.revoked("/sessions/revocations", &body).await
     }
 
+    /// `GET /devices`: the member's active devices in the namespace, most
+    /// recently seen first, at most 100. A device exists once a login
+    /// declared it (`"device": {"id", "label", "kind"}` on the public API).
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, `429`, `503`.
+    pub async fn devices(&self, user_id: Uuid) -> Result<Vec<Device>, ServiceError> {
+        #[derive(serde::Deserialize)]
+        struct Listed {
+            devices: Vec<Device>,
+        }
+        let listed: Listed = self.get(&format!("/devices?user_id={user_id}")).await?;
+        Ok(listed.devices)
+    }
+
+    /// `POST /devices/labels`: give a device another label. Whether it changed.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_label`, `not_found` (no such member), `429`, `503`.
+    pub async fn rename_device(
+        &self,
+        user_id: Uuid,
+        device_id: Uuid,
+        label: &str,
+    ) -> Result<bool, ServiceError> {
+        #[derive(serde::Deserialize)]
+        struct Labelled {
+            changed: bool,
+        }
+        let body =
+            serde_json::json!({ "user_id": user_id, "device_id": device_id, "label": label });
+        let answer: Labelled = self.post("/devices/labels", &body).await?;
+        Ok(answer.changed)
+    }
+
+    /// `POST /devices/revocations`: end a device for good, with its sessions,
+    /// the delegated grants issued to it and its pending codes. The same
+    /// identifier is never linked again.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` (no such member), `429`, `503` (one of its sessions was
+    /// being rotated or logged out at that moment: retry).
+    pub async fn revoke_device(
+        &self,
+        user_id: Uuid,
+        device_id: Uuid,
+    ) -> Result<DeviceRevocation, ServiceError> {
+        let body = serde_json::json!({ "user_id": user_id, "device_id": device_id });
+        self.post("/devices/revocations", &body).await
+    }
+
     /// `POST /revocations`: sign the member out everywhere (which also ends
     /// their delegated grants and personal tokens). How many sessions ended.
     ///
@@ -564,7 +618,7 @@ impl<T: Transport> ServiceClient<T> {
     ///
     /// # Errors
     ///
-    /// `invalid_session`, `invalid_client`, `invalid_target`,
+    /// `invalid_session`, `invalid_client`, `invalid_target`, `invalid_device`,
     /// `invalid_request`, `429`, `503`.
     pub async fn issue_code(&self, request: &CodeRequest<'_>) -> Result<IssuedCode, ServiceError> {
         self.post("/delegation/codes", request).await

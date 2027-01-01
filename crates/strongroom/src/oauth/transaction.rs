@@ -16,6 +16,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use base64ct::{Base64UrlUnpadded, Encoding as _};
+use uuid::Uuid;
 
 use super::authorize::{ValidatedAuthorization, redirect_back};
 use super::{OAuthConfig, OAuthError};
@@ -192,6 +193,9 @@ impl TransactionStore for MemoryTransactionStore {
 pub enum ApprovalError {
     /// The member's session is gone: log in again, then authorize afresh.
     LoginRequired,
+    /// The device named is not an active device of the member: the consent
+    /// page's mistake, not the client's, so never redirected.
+    InvalidDevice,
     /// Strongroom could not answer: show an error page.
     Unavailable,
 }
@@ -203,6 +207,8 @@ pub enum ApprovalError {
 /// send the browser to (`code`, `state`, `iss`, in the request's
 /// `response_mode`). A refusal Strongroom
 /// attributes to the request is redirected back as an OAuth error.
+/// `client_device_id` ties the grant to one of the member's devices, the one
+/// the tokens go to.
 ///
 /// # Errors
 ///
@@ -212,6 +218,7 @@ pub async fn approve<T: Transport>(
     config: &OAuthConfig,
     transaction: &AuthorizationTransaction,
     session_token: &str,
+    client_device_id: Option<Uuid>,
 ) -> Result<String, ApprovalError> {
     let request = &transaction.request;
     let resources = [request.resource.as_str()];
@@ -222,6 +229,7 @@ pub async fn approve<T: Transport>(
         resource: Resources(&resources),
         code_challenge: &request.code_challenge,
         approved_scope: &request.scope,
+        client_device_id,
     };
     let error = match client.issue_code(&code).await {
         Ok(issued) => {
@@ -234,6 +242,11 @@ pub async fn approve<T: Transport>(
             ));
         }
         Err(ServiceError::InvalidSession) => return Err(ApprovalError::LoginRequired),
+        Err(ServiceError::InvalidRequest { reason })
+            if reason.as_deref() == Some("invalid_device") =>
+        {
+            return Err(ApprovalError::InvalidDevice);
+        }
         Err(ServiceError::InvalidTarget { .. }) => "invalid_target",
         Err(ServiceError::InvalidClient | ServiceError::InvalidRequest { .. }) => "invalid_request",
         Err(_) => return Err(ApprovalError::Unavailable),

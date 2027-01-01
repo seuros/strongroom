@@ -25,7 +25,12 @@ use crate::client::{
     BaseUrlError, ErrorBody, HttpTransport, InvalidNamespace, Method, TransportError, WireRequest,
     WireResponse,
 };
-use crate::login::{LoginResponse, MfaRequired, SessionIssued};
+use crate::login::{
+    AudienceToken, LoginResponse, MfaRequired, OidcAssertion, OidcCallback, OidcLink, OidcLinked,
+    OidcRedirect, OidcStepUp, OidcUnlinkRequest, PasskeyAssertion, PasskeyOptions,
+    PasskeyRegistered, PasskeyRegistration, PasskeyRemove, RecoveryCodes, SessionIssued,
+    TotpEnrollment,
+};
 
 /// The header that marks intent on every `POST` and `DELETE`. Not a secret.
 pub const INTENT_HEADER: &str = "x-strongroom-request";
@@ -135,6 +140,9 @@ pub enum PublicError {
     /// password than the one a login now verifies. Log in again.
     #[error("credential_changed")]
     CredentialChanged,
+    /// `409 mfa_enrolled`: TOTP is active already; remove it first.
+    #[error("mfa_enrolled")]
+    MfaEnrolled,
     /// `422`: a new password the policy refuses, with its reason.
     #[error("invalid_password: {reason}")]
     InvalidPassword { reason: String },
@@ -183,6 +191,7 @@ impl PublicError {
             (403, _) => Self::Forbidden,
             (409, Some("identity_unverified")) => Self::IdentityUnverified,
             (409, Some("credential_changed")) => Self::CredentialChanged,
+            (409, Some("mfa_enrolled")) => Self::MfaEnrolled,
             (422, _) => Self::InvalidPassword { reason: reason.unwrap_or_default() },
             (429, _) => Self::RateLimited { retry_after: wait },
             (503, _) => Self::Busy { retry_after: wait },
@@ -210,6 +219,33 @@ pub struct SessionInfo {
     pub expires_at: Timestamp,
     /// `false` only for an unverified identity inside its namespace's grace.
     pub identity_verified: bool,
+    /// The device the sign-in was linked to, if the login declared one.
+    pub device_id: Option<Uuid>,
+}
+
+/// What a device is, as the application describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum DeviceKind {
+    Browser,
+    Native,
+    Cli,
+    Other,
+}
+
+/// The device a sign-in comes from, as the application declares it.
+///
+/// `id` is the application's own identifier: generate a random one per
+/// device and keep it there (a long-lived cookie, the keychain). Strongroom
+/// does not authenticate it, so a device is a label for listing and
+/// revocation, never a reason to trust a sign-in. `id` and `label` are 1 to
+/// 128 bytes without control characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DeviceDeclaration<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
+    pub kind: DeviceKind,
 }
 
 /// A session Strongroom just issued or rotated: the token to hand to the
@@ -220,14 +256,14 @@ pub struct Rotated {
     pub session: SessionInfo,
 }
 
-/// How a password login ended.
+/// How a sign-in request ended.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Login {
-    /// Logged in.
+    /// Signed in.
     Session { token: SessionToken, issued: SessionIssued },
-    /// The password was right and a second factor is owed: its challenge
-    /// goes to `/auth/mfa` or a passkey ceremony.
+    /// A second factor is owed: its challenge goes to
+    /// [`PublicClient::second_factor`] or [`PublicClient::begin_passkey`].
     SecondFactor(MfaRequired),
 }
 
@@ -293,14 +329,327 @@ impl<T: PublicTransport> PublicClient<T> {
         password: &str,
         visitor: Option<IpAddr>,
     ) -> Result<Login, PublicError> {
+        self.login_on(kind, identity, password, None, visitor).await
+    }
+
+    /// [`PublicClient::login`] on a device. When a second factor is owed,
+    /// the device counts on the request that answers it.
+    ///
+    /// # Errors
+    ///
+    /// As [`PublicClient::login`], and [`PublicError::InvalidRequest`] for a device
+    /// `id` or `label` out of bounds.
+    pub async fn login_on(
+        &self,
+        kind: IdentityKind,
+        identity: &str,
+        password: &str,
+        device: Option<DeviceDeclaration<'_>>,
+        visitor: Option<IpAddr>,
+    ) -> Result<Login, PublicError> {
         #[derive(Serialize)]
-        struct Body<'a> {
+        struct Fields<'a> {
             identity_kind: IdentityKind,
             identity: &'a str,
             password: &'a str,
         }
-        let body = Body { identity_kind: kind, identity, password };
-        let answer = self.call(Method::Post, "/auth/login", Some(&body), None, visitor).await?;
+        let fields = Fields { identity_kind: kind, identity, password };
+        self.sign_in("/auth/login", &fields, device, visitor).await
+    }
+
+    /// Answers the second factor a sign-in owes with a TOTP or recovery `code`.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidCredentials`] for a wrong code or a dead challenge.
+    pub async fn second_factor(
+        &self,
+        challenge: &str,
+        code: &str,
+        device: Option<DeviceDeclaration<'_>>,
+        visitor: Option<IpAddr>,
+    ) -> Result<Login, PublicError> {
+        let fields = serde_json::json!({ "challenge": challenge, "code": code });
+        self.sign_in("/auth/mfa", &fields, device, visitor).await
+    }
+
+    /// The WebAuthn request options of a passkey sign-in: passwordless
+    /// without a `challenge`, the second factor with the
+    /// [`MfaRequired::challenge`] of the sign-in that owes one. Run them in
+    /// the browser, then [`PublicClient::passkey`].
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidCredentials`] for a dead challenge.
+    pub async fn begin_passkey(
+        &self,
+        challenge: Option<&str>,
+        visitor: Option<IpAddr>,
+    ) -> Result<PasskeyOptions, PublicError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            challenge: Option<&'a str>,
+        }
+        let path =
+            if challenge.is_some() { "/auth/mfa/passkey/begin" } else { "/auth/passkey/begin" };
+        let answer =
+            self.call(Method::Post, path, Some(&Body { challenge }), None, visitor).await?;
+        parse(&answer.answer)
+    }
+
+    /// Signs in with the browser's passkey `assertion`: as the second factor
+    /// when it carries the `challenge` given to [`PublicClient::begin_passkey`],
+    /// passwordless without one.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidCredentials`] for an assertion that does not verify.
+    pub async fn passkey(
+        &self,
+        assertion: &PasskeyAssertion<'_>,
+        device: Option<DeviceDeclaration<'_>>,
+        visitor: Option<IpAddr>,
+    ) -> Result<Login, PublicError> {
+        let path = if assertion.challenge.is_some() {
+            "/auth/mfa/passkey/finish"
+        } else {
+            "/auth/passkey/finish"
+        };
+        self.sign_in(path, assertion, device, visitor).await
+    }
+
+    /// Signs in with an ID token the application obtained, whose `nonce` it
+    /// kept server-side. A member with a second factor owes it next.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidCredentials`] for a token that does not verify
+    /// or names no member.
+    pub async fn federated_login(
+        &self,
+        assertion: &OidcAssertion<'_>,
+        device: Option<DeviceDeclaration<'_>>,
+        visitor: Option<IpAddr>,
+    ) -> Result<Login, PublicError> {
+        self.sign_in("/auth/oidc", assertion, device, visitor).await
+    }
+
+    /// Starts a sign-in with a provider Strongroom manages: redirect the
+    /// browser, keep the transaction for [`PublicClient::complete_oidc_login`].
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidRequest`] for an invalid provider name.
+    pub async fn begin_oidc_login(
+        &self,
+        provider: &str,
+        visitor: Option<IpAddr>,
+    ) -> Result<OidcRedirect, PublicError> {
+        let path = managed_oidc(provider, "begin")?;
+        let body = serde_json::json!({});
+        parse(&self.call(Method::Post, &path, Some(&body), None, visitor).await?.answer)
+    }
+
+    /// Signs in with the provider's callback. A member with a second factor
+    /// owes it next.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidCredentials`] for a callback that does not
+    /// verify or names no member.
+    pub async fn complete_oidc_login(
+        &self,
+        provider: &str,
+        callback: &OidcCallback<'_>,
+        device: Option<DeviceDeclaration<'_>>,
+        visitor: Option<IpAddr>,
+    ) -> Result<Login, PublicError> {
+        self.sign_in(&managed_oidc(provider, "complete")?, callback, device, visitor).await
+    }
+
+    /// Begins TOTP enrolment; [`PublicClient::confirm_totp`] activates it.
+    /// Beginning again replaces a pending seed.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::MfaEnrolled`] when TOTP is active already.
+    pub async fn begin_totp(&self, token: &SessionToken) -> Result<TotpEnrollment, PublicError> {
+        self.member::<(), _>("/auth/mfa/begin", None, token).await
+    }
+
+    /// Activates the pending TOTP seed with a current `code`.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidRequest`] for a wrong code.
+    pub async fn confirm_totp(
+        &self,
+        token: &SessionToken,
+        code: &str,
+    ) -> Result<RecoveryCodes, PublicError> {
+        let body = serde_json::json!({ "code": code });
+        self.member("/auth/mfa/confirm", Some(&body), token).await
+    }
+
+    /// Removes TOTP. Existing sessions stay.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidCredentials`] for a proof that does not verify.
+    pub async fn remove_totp(
+        &self,
+        token: &SessionToken,
+        proof: &OidcStepUp<'_>,
+    ) -> Result<(), PublicError> {
+        self.change("/auth/mfa/remove", proof, token).await
+    }
+
+    /// The WebAuthn request options of a passkey step-up bound to the
+    /// session: its `ceremony` and the browser's assertion are an
+    /// [`OidcStepUp`] proof for one guarded change.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidSession`] when the session is not live.
+    pub async fn begin_passkey_step_up(
+        &self,
+        token: &SessionToken,
+    ) -> Result<PasskeyOptions, PublicError> {
+        let body = serde_json::json!({});
+        self.member("/auth/passkey/step-up/begin", Some(&body), token).await
+    }
+
+    /// The WebAuthn creation options for a new passkey. `display_name` is the
+    /// account name the authenticator shows.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidCredentials`] for a proof that does not verify.
+    pub async fn begin_passkey_registration(
+        &self,
+        token: &SessionToken,
+        proof: &OidcStepUp<'_>,
+        display_name: Option<&str>,
+    ) -> Result<PasskeyOptions, PublicError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(flatten)]
+            proof: &'a OidcStepUp<'a>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            display_name: Option<&'a str>,
+        }
+        let body = Body { proof, display_name };
+        self.member("/auth/passkey/register/begin", Some(&body), token).await
+    }
+
+    /// Registers the passkey the browser created.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidRequest`] for an attestation that does not verify.
+    pub async fn register_passkey(
+        &self,
+        token: &SessionToken,
+        registration: &PasskeyRegistration<'_>,
+    ) -> Result<PasskeyRegistered, PublicError> {
+        self.member("/auth/passkey/register/finish", Some(registration), token).await
+    }
+
+    /// Removes a passkey and ends the sessions it opened. Strongroom refuses
+    /// to remove the member's last login.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidCredentials`] for a proof that does not verify.
+    pub async fn remove_passkey(
+        &self,
+        token: &SessionToken,
+        removal: &PasskeyRemove<'_>,
+    ) -> Result<(), PublicError> {
+        self.change("/auth/passkey/remove", removal, token).await
+    }
+
+    /// Links a verified provider identity to the member: its `identity_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidCredentials`] for a proof or an ID token that
+    /// does not verify.
+    pub async fn link_oidc(
+        &self,
+        token: &SessionToken,
+        link: &OidcLink<'_>,
+    ) -> Result<Uuid, PublicError> {
+        let linked: OidcLinked = self.member("/oidc/link", Some(link), token).await?;
+        Ok(linked.identity_id)
+    }
+
+    /// Unlinks a provider identity and ends the sessions it authenticated.
+    /// Strongroom refuses to remove the member's last login.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidCredentials`] for a proof that does not verify.
+    pub async fn unlink_oidc(
+        &self,
+        token: &SessionToken,
+        unlink: &OidcUnlinkRequest<'_>,
+    ) -> Result<(), PublicError> {
+        self.change("/oidc/unlink", unlink, token).await
+    }
+
+    /// Mints a short-lived signed token for `audience` from the session.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicError::InvalidRequest`] for an audience the namespace does not list.
+    pub async fn audience_token(
+        &self,
+        token: &SessionToken,
+        audience: &str,
+    ) -> Result<AudienceToken, PublicError> {
+        let body = serde_json::json!({ "audience": audience });
+        self.member("/token", Some(&body), token).await
+    }
+
+    /// A request the session makes, answered with a body.
+    async fn member<B: Serialize + Sync, D: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<&B>,
+        token: &SessionToken,
+    ) -> Result<D, PublicError> {
+        parse(&self.call(Method::Post, path, body, Some(token), None).await?.answer)
+    }
+
+    /// A guarded change the session makes, answered with nothing.
+    async fn change<B: Serialize + Sync>(
+        &self,
+        path: &str,
+        body: &B,
+        token: &SessionToken,
+    ) -> Result<(), PublicError> {
+        self.call(Method::Post, path, Some(body), Some(token), None).await.map(|_| ())
+    }
+
+    /// One request that may issue a session, for `device` when given.
+    async fn sign_in<F: Serialize + Sync>(
+        &self,
+        path: &str,
+        fields: &F,
+        device: Option<DeviceDeclaration<'_>>,
+        visitor: Option<IpAddr>,
+    ) -> Result<Login, PublicError> {
+        #[derive(Serialize)]
+        struct Body<'a, F> {
+            #[serde(flatten)]
+            fields: &'a F,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            device: Option<DeviceDeclaration<'a>>,
+        }
+        let body = Body { fields, device };
+        let answer = self.call(Method::Post, path, Some(&body), None, visitor).await?;
         match parse(&answer.answer)? {
             LoginResponse::Mfa(owed) => Ok(Login::SecondFactor(owed)),
             LoginResponse::Session(issued) => {
@@ -403,6 +752,18 @@ impl<T: PublicTransport> PublicClient<T> {
 
 fn parse<D: serde::de::DeserializeOwned>(answer: &WireResponse) -> Result<D, PublicError> {
     serde_json::from_slice(&answer.body).map_err(|_| PublicError::Malformed)
+}
+
+/// `/auth/oidc/<provider>/<step>`, for a provider name safe in a path.
+fn managed_oidc(provider: &str, step: &str) -> Result<String, PublicError> {
+    let named = !provider.is_empty()
+        && provider.len() <= 255
+        && provider.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    if named {
+        Ok(format!("/auth/oidc/{provider}/{step}"))
+    } else {
+        Err(PublicError::InvalidRequest { reason: None })
+    }
 }
 
 fn rotated(answer: PublicResponse) -> Result<Rotated, PublicError> {

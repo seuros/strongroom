@@ -4,6 +4,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::client::Secret;
+
 #[derive(Deserialize)]
 pub struct PasskeyOptions {
     pub ceremony: String,
@@ -62,13 +64,68 @@ pub struct OidcUnlink {
     pub identity_id: Uuid,
 }
 
-/// Password and/or second factor submitted with a link or unlink.
+/// The step-up proof a guarded change needs: the current password when the
+/// member has one, plus a TOTP or recovery `code`, or a passkey `ceremony`
+/// and `assertion` together, when a second factor is active.
 #[derive(Default, Serialize)]
 pub struct OidcStepUp<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ceremony: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assertion: Option<&'a serde_json::Value>,
+}
+
+/// A pending TOTP seed: show `otpauth_uri` as a QR code, `secret` for manual
+/// entry. Both are the secret.
+#[derive(Debug, Deserialize)]
+pub struct TotpEnrollment {
+    pub secret: Secret,
+    pub otpauth_uri: Secret,
+}
+
+/// Recovery codes, shown once: ten, or none when another second factor
+/// already holds a set.
+#[derive(Debug, Deserialize)]
+pub struct RecoveryCodes {
+    pub recovery_codes: Vec<Secret>,
+}
+
+/// Where to send the browser for a provider Strongroom manages, and the
+/// `transaction` to keep server-side for the callback.
+#[derive(Deserialize)]
+pub struct OidcRedirect {
+    pub authorization_url: String,
+    pub transaction: Secret,
+}
+
+impl std::fmt::Debug for OidcRedirect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The URL carries the provider `state` and `nonce`.
+        f.debug_struct("OidcRedirect").finish_non_exhaustive()
+    }
+}
+
+/// The provider's callback: `state` with `code`, or with `error`.
+#[derive(Serialize)]
+pub struct OidcCallback<'a> {
+    pub transaction: &'a str,
+    pub state: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'a str>,
+}
+
+/// A short-lived signed token for one audience, minted from a session.
+#[derive(Debug, Deserialize)]
+pub struct AudienceToken {
+    pub token: Secret,
+    pub audience: String,
+    pub expires_at: Timestamp,
 }
 
 #[derive(Serialize)]
@@ -102,6 +159,9 @@ pub struct SessionIssued {
     pub user_id: Uuid,
     pub expires_at: Timestamp,
     pub identity_verified: bool,
+    /// The device the session was linked to. `None` when the login declared
+    /// none, or declared one Strongroom did not link (a revoked device).
+    pub device_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]

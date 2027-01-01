@@ -96,6 +96,8 @@ pub enum LocalError {
     TransactionInvalid,
     /// The member's Strongroom session ended before they approved.
     LoginRequired,
+    /// The consent named a device that is not an active device of the member.
+    InvalidDevice,
     /// Strongroom refused the request without a redirect URI to send it
     /// back to.
     InvalidRequest,
@@ -114,6 +116,7 @@ impl LocalError {
             Self::NoBrowserSession => "no_browser_session",
             Self::TransactionInvalid => "transaction_invalid",
             Self::LoginRequired => "login_required",
+            Self::InvalidDevice => "invalid_device",
             Self::InvalidRequest => "invalid_request",
         }
     }

@@ -24,6 +24,7 @@ use ::rama::http::body::CollectOptions;
 use ::rama::http::body::util::BodyExt as _;
 use ::rama::http::service::web::Router;
 use ::rama::http::{Body, HeaderValue, Request, Response, StatusCode};
+use uuid::Uuid;
 
 use crate::client::{ActiveToken, HttpTransport, ServiceClient, Transport};
 use crate::oauth::authorize::{self, Decision, LocalError};
@@ -52,7 +53,8 @@ pub trait ConsentApp: Send + Sync + 'static {
     /// unverified label unless `client_origin` is `preregistered`, beside the
     /// redirect host), or a login redirect that comes back here when no
     /// member is logged in. The form posts `transaction`, `decision` and
-    /// `csrf` to `POST /oauth/authorize`.
+    /// `csrf` to `POST /oauth/authorize`, and may post `device`: the
+    /// `device_id` of the member's device the tokens go to.
     fn consent(&self, req: &Request, transaction: &AuthorizationTransaction) -> Response;
 
     /// An error page: never a redirect to the client.
@@ -278,7 +280,7 @@ where
 }
 
 /// The consent form: the decision applies to the consumed transaction's own
-/// fields, never to anything else the form posted.
+/// fields. The form adds only the member's device, which Strongroom checks.
 async fn decide<A, S, T>(app: &OAuthApp<A, S, T>, req: Request) -> Response
 where
     A: ConsentApp,
@@ -305,6 +307,12 @@ where
     if !matches!(decision, "approve" | "deny") || !app.app.csrf_valid(&head, csrf) {
         return app.app.error_page(LocalError::TransactionInvalid);
     }
+    // An empty `device` is the form's "none" option.
+    let Ok(Ok(device)) = crate::oauth::single(&pairs, "device")
+        .map(|id| id.filter(|id| !id.is_empty()).map(Uuid::parse_str).transpose())
+    else {
+        return app.app.error_page(LocalError::TransactionInvalid);
+    };
     let Some(transaction) =
         app.store.consume(&TransactionId::from_form(id), &browser_session).await
     else {
@@ -316,10 +324,14 @@ where
     let Some(session_token) = session_token else {
         return app.app.error_page(LocalError::LoginRequired);
     };
-    match transaction::approve(&app.client, &app.config, &transaction, &session_token).await {
+    match transaction::approve(&app.client, &app.config, &transaction, &session_token, device).await
+    {
         Ok(location) => into_response(HttpAnswer::redirect(location)),
         Err(transaction::ApprovalError::LoginRequired) => {
             app.app.error_page(LocalError::LoginRequired)
+        }
+        Err(transaction::ApprovalError::InvalidDevice) => {
+            app.app.error_page(LocalError::InvalidDevice)
         }
         Err(transaction::ApprovalError::Unavailable) => app.app.error_page(LocalError::Unavailable),
     }

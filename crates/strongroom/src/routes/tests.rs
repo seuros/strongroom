@@ -126,7 +126,10 @@ async fn consent_round_trip_consumes_the_transaction_once() {
     assert_eq!(send(&router, get(&query, &[])).await.2, "no_browser_session");
     let (status, _, transaction) = send(&router, get(&query, &[("x-browser", "b1")])).await;
     assert_eq!(status, 200, "{transaction}");
-    let form = |csrf: &str| format!("transaction={transaction}&decision=approve&csrf={csrf}");
+    let device = "019b4f2e-7c1a-7d3e-9a10-5b6c7d8e9f00";
+    let form = |csrf: &str| {
+        format!("transaction={transaction}&decision=approve&csrf={csrf}&device={device}")
+    };
     let headers = [("x-browser", "b1"), ("x-session", "sr1_MEMBER")];
     // A failed CSRF proof leaves the transaction in place.
     assert_eq!(
@@ -143,6 +146,14 @@ async fn consent_round_trip_consumes_the_transaction_once() {
         "transaction_invalid",
         "another browser cannot use it"
     );
+    for bad in ["x".to_owned(), format!("&device={device}")] {
+        let form = format!("{}{bad}", form("csrf-ok"));
+        assert_eq!(
+            send(&router, post("/oauth/authorize", &headers, form)).await.2,
+            "transaction_invalid",
+            "a malformed or repeated device leaves the transaction in place"
+        );
+    }
     let (status, headers_out, _) =
         send(&router, post("/oauth/authorize", &headers, form("csrf-ok"))).await;
     assert_eq!(status, 302);
@@ -152,7 +163,13 @@ async fn consent_round_trip_consumes_the_transaction_once() {
     );
     let sent = app.client.transport().last().2.expect("codes body");
     assert_eq!(sent["session_token"], "sr1_MEMBER");
+    assert_eq!(sent["client_device_id"], device, "the device the consent form named");
     assert_eq!(sent["resource"], RESOURCE, "the default resource for a client that omitted it");
+    let (_, _, unnamed) = send(&router, get(&query, &[("x-browser", "b1")])).await;
+    let empty = format!("transaction={unnamed}&decision=approve&csrf=csrf-ok&device=");
+    assert_eq!(send(&router, post("/oauth/authorize", &headers, empty)).await.0, 302);
+    let sent = app.client.transport().last().2.expect("codes body");
+    assert!(sent.get("client_device_id").is_none(), "an empty device names none");
     assert_eq!(
         send(&router, post("/oauth/authorize", &headers, form("csrf-ok"))).await.2,
         "transaction_invalid"

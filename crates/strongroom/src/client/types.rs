@@ -148,6 +148,37 @@ pub struct LiveSession {
     pub expires_at: Timestamp,
     /// How it authenticated: `pwd`, then `otp` or `recovery` with a second factor.
     pub amr: Vec<String>,
+    /// The device the sign-in was linked to, if the login declared one.
+    #[serde(default)]
+    pub device_id: Option<Uuid>,
+}
+
+/// One active device of a member: where they sign in, as the application
+/// declared it at login. A label for listing and revocation, never proof.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Device {
+    pub device_id: Uuid,
+    /// The application's own identifier for it.
+    pub external_id: String,
+    pub label: String,
+    /// `browser`, `native`, `cli` or `other`.
+    pub kind: String,
+    pub created_at: Timestamp,
+    /// The last sign-in that declared it.
+    pub last_seen_at: Timestamp,
+    /// Live sessions linked to it.
+    pub sessions: u64,
+    /// Live delegated grants issued to it.
+    pub grants: u64,
+}
+
+/// What revoking a device ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct DeviceRevocation {
+    /// `false` for an unknown device, another member's, or one revoked already.
+    pub revoked: bool,
+    pub revoked_sessions: u64,
+    pub revoked_grants: u64,
 }
 
 /// One account event of the feed.
@@ -236,8 +267,12 @@ pub struct CodeRequest<'a> {
     pub resource: Resources<'a>,
     pub code_challenge: &'a str,
     pub approved_scope: &'a str,
+    /// The member's device the grant is for: the one that receives the
+    /// tokens, not the one that consented. Revoking the device ends the grant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_device_id: Option<Uuid>,
 }
-redacted!(CodeRequest { client_id, redirect_uri, resource, code_challenge, approved_scope } hides { session_token });
+redacted!(CodeRequest { client_id, redirect_uri, resource, code_challenge, approved_scope, client_device_id } hides { session_token });
 
 /// A code to send back to the client, once.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -296,6 +331,9 @@ pub enum ActiveToken {
         scope: String,
         expires_at: Timestamp,
         identity_verified: bool,
+        /// The device the grant was issued to, when its consent named one.
+        #[serde(default)]
+        device_id: Option<Uuid>,
     },
     /// A personal access token.
     Personal {
@@ -386,6 +424,9 @@ pub struct GrantItem {
     pub approved_scope: String,
     pub created_at: Timestamp,
     pub last_used_at: Option<Timestamp>,
+    /// The device the grant was issued to, when its consent named one.
+    #[serde(default)]
+    pub device_id: Option<Uuid>,
 }
 
 /// One page of a member's grants.

@@ -9,7 +9,7 @@
 //! | --- | --- | --- |
 //! | [`client_id`], [`redirect`], [`pkce`], [`resource`], [`scope`], [`secret`] | always | The shared rules, pure functions both sides apply |
 //! | `client` | `client` (default) | The typed service-API client, over a pluggable transport |
-//! | `public` | `client` (default) | The typed client for what a member does: login, logout, rotation, session lookup, password change |
+//! | `public` | `client` (default) | The typed client for what a member does: sign-in, the session, second factors, passkeys, providers |
 //! | `oauth` | `oauth` (default) | The framework-neutral OAuth 2.1 adapter: discovery, registration, authorization, transactions, tokens, bearer challenges |
 //! | `jwt` | `jwt` | Offline verification of audience tokens against the published JWK set |
 //! | `routes` | `rama` | rama routes for the OAuth endpoints and a bearer-introspection service |
