@@ -23,6 +23,8 @@ path = "/"
 # Explicit policy under test, not an approved production capacity.
 [login_limits]
 max_in_flight = 16
+# Every load user is in one org: it may fill every work slot.
+org_max_in_flight = 16
 max_body_readers = 16
 client_attempts = 4
 client_period_seconds = 1
