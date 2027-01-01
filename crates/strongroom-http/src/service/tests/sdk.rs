@@ -736,6 +736,11 @@ async fn postgres_sdk_declares_devices_ties_a_grant_to_one_and_revokes_it() {
 
     // A hardware key is listed with the member's passkeys, not their devices.
     assert_eq!(client.passkeys(user()).await, Ok(Vec::new()));
+    // Before the member holds a factor the password is proof enough.
+    // A namespace that lists models asks every registration for its attestation.
+    let proof = OidcStepUp { password: Some("seeded-password"), ..OidcStepUp::default() };
+    let begun = members.begin_passkey_registration(&laptop, &proof, None).await.expect("options");
+    assert_eq!(begun.options["publicKey"]["attestation"], "direct");
     add_security_key(&pool, model).await;
     let keys = client.passkeys(user()).await.expect("passkeys");
     let [key] = keys.as_slice() else { panic!("one key: {keys:?}") };
@@ -745,10 +750,6 @@ async fn postgres_sdk_declares_devices_ties_a_grant_to_one_and_revokes_it() {
     );
     assert_eq!(key.last_used_at, None);
     assert_eq!((key.aaguid, key.model.as_deref()), (Some(model), Some("Test key")));
-    // A namespace that lists models asks every registration for its attestation.
-    let proof = OidcStepUp { password: Some("seeded-password"), ..OidcStepUp::default() };
-    let begun = members.begin_passkey_registration(&laptop, &proof, None).await.expect("options");
-    assert_eq!(begun.options["publicKey"]["attestation"], "direct");
 
     assert_eq!(client.rename_device(user(), phone_device, "My phone").await, Ok(true));
     let listed = client.devices(user()).await.expect("devices");

@@ -112,11 +112,14 @@ async fn discovery_documents_are_served() {
 #[tokio::test]
 async fn consent_round_trip_consumes_the_transaction_once() {
     let fake = Scripted::default();
-    fake.answer(
-        200,
-        &json!({"redirect_uri": REDIRECT, "client_name": "Claude", "client_origin": "dynamic"}),
-    )
-    .answer(201, &json!({"code": "sra1_CODE", "expires_at": "2026-12-04T15:00:00Z"}));
+    // Two consents: each looks the client up, then mints a code.
+    for _ in 0..2 {
+        fake.answer(
+            200,
+            &json!({"redirect_uri": REDIRECT, "client_name": "Claude", "client_origin": "dynamic"}),
+        )
+        .answer(201, &json!({"code": "sra1_CODE", "expires_at": "2026-12-04T15:00:00Z"}));
+    }
     let app = app(fake);
     let router = oauth_router(&app);
     let query = format!(
